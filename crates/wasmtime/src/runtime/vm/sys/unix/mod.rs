@@ -15,6 +15,8 @@ pub mod vm;
 pub mod machports;
 #[cfg(has_native_signals)]
 pub mod signals;
+#[cfg(all(has_native_signals, has_virtual_memory, target_os = "linux", feature = "std"))]
+pub mod offscript_file_map;
 
 #[cfg(all(target_os = "linux", target_pointer_width = "64", feature = "std"))]
 mod pagemap;

@@ -20,6 +20,15 @@ use wasmtime_environ::{
     WasmRefType, WasmResult, WasmStorageType, WasmValType, copying::CopyingTypeLayouts,
 };
 
+/// Offscript: whether a dynamic-length array's size is computed in 64 bits
+/// and checked only on the allocation's slow path (`emit_inline_alloc`);
+/// `OFFSCRIPT_WIDE_ARRAY_SIZE=0` restores the two overflow traps of
+/// `emit_array_size`, for measurement.
+fn offscript_wide_array_size() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OFFSCRIPT_WIDE_ARRAY_SIZE").as_deref() != Ok("0"))
+}
+
 #[derive(Default)]
 pub struct CopyingCompiler {
     layouts: CopyingTypeLayouts,
@@ -62,17 +71,30 @@ impl CopyingCompiler {
     }
 
     /// Store the new bump pointer into the given `*mut VMCopyingHeapData`.
+    ///
+    /// Offscript: `end_of_object` is the `i64` end that the capacity check
+    /// compared, stored as its low 32 bits (it fits: it is at most the active
+    /// space's end). On x64 that stores the register's low half directly; an
+    /// `ireduce` would be folded into a second, 32-bit, addition.
     fn store_bump_pointer(
         func_env: &mut FuncEnvironment<'_>,
         builder: &mut FunctionBuilder<'_>,
         heap_data_ptr: ir::Value,
         end_of_object: ir::Value,
     ) {
-        func_env
+        let field = func_env
             .alias_regions
             .vm_copying_heap_data()
             .bump_ptr()
-            .store(&mut builder.cursor(), heap_data_ptr, end_of_object);
+            .to_deferred_load(&mut builder.func);
+        debug_assert_eq!(field.ty, ir::types::I32);
+        debug_assert_eq!(builder.func.dfg.value_type(end_of_object), ir::types::I64);
+        builder.ins().istore32(
+            field.flags,
+            end_of_object,
+            heap_data_ptr,
+            i32::try_from(field.offset).unwrap(),
+        );
     }
 
     /// Round `size` (an `i32`) up to `ALIGN`, returning the result as an `i64`.
@@ -91,6 +113,9 @@ impl CopyingCompiler {
     /// Emit inline bump allocation, falling back to `gc_alloc_raw` on failure.
     ///
     /// `size` must be an `i32` value >= `size_of(VMCopyingHeader)`.
+    /// Offscript: or an `i64` below 2^63 that may exceed `u32::MAX`, which
+    /// then traps with `TRAP_ALLOCATION_TOO_LARGE` on the slow path (the fast
+    /// path's bump-region check fails for any such size).
     ///
     /// Returns `(gc_ref, raw_ptr_to_object)` where `gc_ref` is the `i32` GC
     /// heap index and `raw_ptr_to_object` is a native pointer into the GC heap.
@@ -105,7 +130,8 @@ impl CopyingCompiler {
     ) -> WasmResult<(ir::Value, ir::Value)> {
         debug_assert_ne!(kind, VMGcKind::ExternRef);
         debug_assert!(!ty.is_reserved_value());
-        assert_eq!(builder.func.dfg.value_type(size), ir::types::I32);
+        let wide_size = builder.func.dfg.value_type(size) == ir::types::I64;
+        assert!(wide_size || builder.func.dfg.value_type(size) == ir::types::I32);
 
         let pointer_type = func_env.pointer_type();
         let current_block = builder.current_block().unwrap();
@@ -121,7 +147,23 @@ impl CopyingCompiler {
         let ptr_to_heap_data = Self::load_vmcopying_heap_data_ptr(func_env, builder);
         let (bump_ptr, active_space_end) =
             Self::load_bump_state(func_env, builder, ptr_to_heap_data);
-        let aligned_size_64 = Self::aligned_size(builder, size);
+        // Offscript: a constant size (every struct, and an array of constant
+        // length) is aligned here, and its header's object size is stored as
+        // a 32-bit immediate rather than through an `i64` constant (which x64
+        // materializes in a register first).
+        let constant_size = crate::bounds_checks::constant_u32(&builder.func, size)
+            .map(|size| u64::from(size).next_multiple_of(u64::from(ALIGN)))
+            .and_then(|size| u32::try_from(size).ok());
+        let aligned_size_64 = match constant_size {
+            Some(size) => builder.ins().iconst(ir::types::I64, i64::from(size)),
+            None if wide_size => {
+                let size_plus_mask = builder.ins().iadd_imm_u(size, i64::from(ALIGN - 1));
+                builder
+                    .ins()
+                    .band_imm_u(size_plus_mask, !i64::from(ALIGN - 1))
+            }
+            None => Self::aligned_size(builder, size),
+        };
 
         // Compute `end_of_object = bump_ptr + aligned_size` (in i64) and check
         // whether it fits within the active semi-space.
@@ -142,6 +184,13 @@ impl CopyingCompiler {
             builder.switch_to_block(slow_block);
             builder.seal_block(slow_block);
             builder.set_cold_block(slow_block);
+            let size = if wide_size {
+                let high = builder.ins().ushr_imm_u(size, 32);
+                func_env.trapnz(builder, high, crate::TRAP_ALLOCATION_TOO_LARGE);
+                builder.ins().ireduce(ir::types::I32, size)
+            } else {
+                size
+            };
             let gc_ref = emit_gc_raw_alloc(func_env, builder, kind, ty, size, ALIGN, reserved_bits);
             let base = func_env.get_gc_heap_base(builder)?;
             let heap_offset = uextend_i32_to_pointer_type(builder, pointer_type, gc_ref);
@@ -162,8 +211,7 @@ impl CopyingCompiler {
             let gc_ref = bump_ptr;
 
             // Update the bump pointer.
-            let end_of_object = builder.ins().ireduce(ir::types::I32, end_64);
-            Self::store_bump_pointer(func_env, builder, ptr_to_heap_data, end_of_object);
+            Self::store_bump_pointer(func_env, builder, ptr_to_heap_data, end_64);
 
             // Compute the raw pointer to the new object.
             let base = func_env.get_gc_heap_base(builder)?;
@@ -194,12 +242,18 @@ impl CopyingCompiler {
 
             // Write `VMCopyingHeader::object_size`.
             let size_flags = func_env.gc_memflags(&mut builder.func, GcAccess::CopyingObjectSize);
-            builder.ins().istore32(
-                size_flags,
-                aligned_size_64,
-                obj_ptr,
-                i32::try_from(wasmtime_environ::VM_GC_HEADER_SIZE).unwrap(),
-            );
+            let size_offset = i32::try_from(wasmtime_environ::VM_GC_HEADER_SIZE).unwrap();
+            match constant_size {
+                Some(size) => {
+                    let size = builder.ins().iconst(ir::types::I32, i64::from(size));
+                    builder.ins().store(size_flags, size, obj_ptr, size_offset);
+                }
+                None => {
+                    builder
+                        .ins()
+                        .istore32(size_flags, aligned_size_64, obj_ptr, size_offset);
+                }
+            }
 
             builder
                 .ins()
@@ -213,6 +267,11 @@ impl CopyingCompiler {
         let ptr_to_object = builder.append_block_param(merge_block, pointer_type);
         builder.seal_block(merge_block);
         builder.declare_value_needs_stack_map(gc_ref);
+        // Offscript: stores into the new object before the next safepoint
+        // need no card mark (`gc::elide_fresh_card_marks`).
+        if func_env.tunables.collector == Some(Collector::Generational) {
+            func_env.stacks.array_lengths.record_fresh(gc_ref, merge_block);
+        }
 
         Ok((gc_ref, ptr_to_object))
     }
@@ -234,6 +293,18 @@ impl GcCompiler for CopyingCompiler {
         array_type_index: TypeIndex,
         len: ir::Value,
     ) -> WasmResult<ir::Value> {
+        let (array_ref, _) =
+            self.alloc_uninit_array_raw(func_env, builder, array_type_index, len)?;
+        Ok(array_ref)
+    }
+
+    fn alloc_uninit_array_raw(
+        &mut self,
+        func_env: &mut FuncEnvironment<'_>,
+        builder: &mut FunctionBuilder<'_>,
+        array_type_index: TypeIndex,
+        len: ir::Value,
+    ) -> WasmResult<(ir::Value, Option<ir::Value>)> {
         let interned_type_index =
             func_env.module.types[array_type_index].unwrap_module_type_index();
 
@@ -242,7 +313,28 @@ impl GcCompiler for CopyingCompiler {
         let reserved_bits = InlineTraceInfo::array(&array_layout).encode();
 
         // First, compute the array's total size.
-        let size = emit_array_size(func_env, builder, &array_layout, len);
+        //
+        // Offscript: for a constant length, at compile time. Otherwise as
+        // an `i64`, which cannot overflow (`u32::MAX * 16 + base_size`):
+        // `emit_inline_alloc` checks that it fits in the bump region (so in
+        // 32 bits) on its fast path, and only its slow path traps on a size
+        // above `u32::MAX`, instead of two overflow traps on every
+        // allocation.
+        let constant_size = crate::bounds_checks::constant_u32(&builder.func, len)
+            .and_then(|len| array_layout.size_for_len(len));
+        let size = match constant_size {
+            Some(size) => builder.ins().iconst(ir::types::I32, i64::from(size)),
+            None if offscript_wide_array_size() => {
+                let len_64 = builder.ins().uextend(ir::types::I64, len);
+                let elems_size = builder
+                    .ins()
+                    .imul_imm_u(len_64, i64::from(array_layout.elem_size));
+                builder
+                    .ins()
+                    .iadd_imm_u(elems_size, i64::from(array_layout.base_size))
+            }
+            None => emit_array_size(func_env, builder, &array_layout, len),
+        };
 
         // Allocate inline (with fallback to libcall).
         let (array_ref, object_addr) = self.emit_inline_alloc(
@@ -256,8 +348,13 @@ impl GcCompiler for CopyingCompiler {
         let len_addr = builder.ins().iadd_imm_s(object_addr, i64::from(len_offset));
         let flags = func_env.gc_memflags(&mut builder.func, GcAccess::ArrayLength);
         builder.ins().store(flags, len, len_addr, 0);
+        if array_layout.offscript_wrapper {
+            let zero=builder.ins().iconst(ir::types::I32,0);
+            let flags=func_env.gc_memflags(&mut builder.func,GcAccess::ExnPayload {exn_ty:interned_type_index,field:u32::MAX});
+            builder.ins().store(flags,zero,object_addr,16);
+        }
 
-        Ok(array_ref)
+        Ok((array_ref, Some(object_addr)))
     }
 
     fn alloc_struct(

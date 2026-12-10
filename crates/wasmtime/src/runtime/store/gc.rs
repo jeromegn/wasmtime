@@ -16,6 +16,7 @@ use crate::{
     Engine, ExnRef, GcHeapOutOfMemory, Result, Rooted, Store, StoreContextMut, Tag,
     ThrownException, bail,
 };
+use alloc::{vec::Vec, string::String};
 use core::fmt;
 use core::mem::ManuallyDrop;
 use core::num::NonZeroU32;
@@ -26,6 +27,17 @@ use wasmtime_environ::packed_option::ReservedValue;
 
 #[derive(Default)]
 pub(crate) struct StoreGcData {
+    diagnostics: Option<GcDiagnostics>,
+    // Explicit non-owning cache groups. Handles/indices only, never GC roots.
+    // Instance removal unregisters its group before its slot can be reused.
+    cache_globals: HashMap<InstanceId, Vec<(wasmtime_environ::DefinedGlobalIndex, Option<i32>)>>,
+    cache_arrays: HashMap<InstanceId, Vec<(wasmtime_environ::DefinedGlobalIndex, wasmtime_environ::GcArrayLayout, Option<wasmtime_environ::DefinedGlobalIndex>)>>,
+    target_utilization_percent: Option<u8>,
+    target_utilization_min_capacity: usize,
+    growth_target_percent: Option<u8>,
+    live_policy: Option<LivePolicy>,
+    #[cfg(feature = "std")]
+    trace_context: Option<(usize, usize)>,
     gc_roots: RootSet,
     gc_roots_list: GcRootsList,
     // Types for which the embedder has created an allocator for.
@@ -67,7 +79,170 @@ pub(crate) struct StoreGcData {
     subtype_check_cache: HashMap<u64, bool, NopHasher>,
 }
 
+// Event-level accounting only: no instrumentation in the allocation fast path.
+#[derive(Default)]
+struct GcDiagnostics {
+    collections: u64,
+    reclaimed_bytes: u64,
+    last_before_bytes: u64,
+    peak_after_bytes: u64,
+    /// Sum of post-collection occupancy: for a copying collector, the bytes
+    /// each collection copied (the live set it traced).
+    surviving_bytes: u64,
+    growths: u64,
+    grown_bytes: u64,
+    #[cfg(feature = "std")]
+    collection_ns: u64,
+    #[cfg(feature = "std")]
+    max_collection_ns: u64,
+    #[cfg(feature = "std")]
+    growth_ns: u64,
+}
+
+/// Offscript: heap sizing from the live set (`Store::set_gc_heap_live_policy`).
+#[derive(Clone, Copy)]
+struct LivePolicy {
+    small_ratio_percent: u32,
+    small_live: usize,
+    large_ratio_percent: u32,
+    large_live: usize,
+    max_capacity: usize,
+}
+
+impl LivePolicy {
+    /// The target capacity, as a multiple (in percent) of the capacity the
+    /// live set `live` requires: `small_ratio_percent` up to `small_live`,
+    /// `large_ratio_percent` from `large_live`, and in between linear in
+    /// log(live).
+    fn ratio_percent(&self, live: usize) -> u32 {
+        if live <= self.small_live || self.large_live <= self.small_live {
+            return self.small_ratio_percent;
+        }
+        if live >= self.large_live {
+            return self.large_ratio_percent;
+        }
+        let position = ((live as f64).ln() - (self.small_live as f64).ln())
+            / ((self.large_live as f64).ln() - (self.small_live as f64).ln());
+        let small = f64::from(self.small_ratio_percent);
+        let large = f64::from(self.large_ratio_percent);
+        (small + (large - small) * position).round() as u32
+    }
+
+    /// The capacity to grow to for the live set `live`, which requires
+    /// `required` bytes of capacity (both semi-spaces for a copying heap).
+    fn target(&self, live: usize, required: usize) -> u64 {
+        (required as u64).saturating_mul(u64::from(self.ratio_percent(live))) / 100
+    }
+
+    /// Whether a heap of `capacity` should collect rather than grow: after
+    /// the allocation (`needed_required`: the capacity its `bytes_needed`
+    /// require, with collector reserves) it keeps at least half the target
+    /// headroom over the live set's requirement. At a ratio of 300% this is
+    /// Wasmtime's own rule at its default 50% utilization target.
+    fn collect_first(
+        &self,
+        bytes_needed: u64,
+        needed_required: u64,
+        capacity: usize,
+        live: usize,
+        required: usize,
+    ) -> bool {
+        if capacity == 0 {
+            return false;
+        }
+        if bytes_needed == 0 {
+            return true;
+        }
+        if bytes_needed > isize::MAX as u64 {
+            return false;
+        }
+        if self.max_capacity != 0 && capacity >= self.max_capacity {
+            return true;
+        }
+        let headroom = u64::from(self.ratio_percent(live).saturating_sub(100) / 2);
+        let enough = (required as u64).saturating_mul(100 + headroom) / 100;
+        enough.saturating_add(needed_required) < capacity as u64
+    }
+}
+
 impl<T> Store<T> {
+    /// Size the GC heap from the last collection's live set L: grow it to
+    /// `ratio(L)` times the capacity L requires (with collector reserves:
+    /// twice L for a copying heap, so a ratio of 300 makes each semi-space
+    /// three times L), where the ratio, in percent, is `small_ratio_percent`
+    /// for live sets up to `small_live` bytes, `large_ratio_percent` from
+    /// `large_live` bytes and linear in log(L) in between; and collect rather
+    /// than grow while the heap keeps at least half of that headroom. The
+    /// heap grows by at least a quarter of its size and never past
+    /// `max_capacity` bytes (0: no cap). Replaces the target utilization and
+    /// growth target while set; `None` restores them. Ratios must exceed 100.
+    pub fn set_gc_heap_live_policy(
+        &mut self,
+        policy: Option<(u32, usize, u32, usize, usize)>,
+    ) -> Result<()> {
+        self.inner.gc_data.live_policy = match policy {
+            None => None,
+            Some((small_ratio_percent, small_live, large_ratio_percent, large_live, max_capacity)) => {
+                ensure!(
+                    small_ratio_percent > 100 && large_ratio_percent > 100,
+                    "GC heap live ratios must exceed 100 percent"
+                );
+                Some(LivePolicy {
+                    small_ratio_percent,
+                    small_live,
+                    large_ratio_percent,
+                    large_live,
+                    max_capacity,
+                })
+            }
+        };
+        Ok(())
+    }
+
+    /// Enable/reset event counters. Counters exclude work before this call and
+    /// failed collections/growth. No object census or collection is performed.
+    pub fn enable_gc_diagnostics(&mut self) {
+        self.inner.gc_data.diagnostics = Some(GcDiagnostics::default());
+    }
+
+    /// Read event counters and the most recent post-collection occupancy.
+    /// Reclaimed bytes are an occupancy delta (including allocator padding),
+    /// not OS page reclamation. Timings include root tracing; growth timing
+    /// excludes any prerequisite collection. Last-live is historical, not a
+    /// measurement of the current live set. This performs no GC or heap walk.
+    pub fn gc_heap_diagnostics(&self) -> Vec<(&'static str, u64)> {
+        let mut result = Vec::new();
+        if let Some(gc) = &self.inner.gc_store {
+            if let Some(live) = gc.last_post_gc_allocated_bytes {
+                result.push(("last_post_gc_occupied_bytes", live as u64));
+            }
+            result.extend(gc.gc_heap.statistics());
+        }
+        if let Some(d) = &self.inner.gc_data.diagnostics {
+            result.extend([
+                ("collections", d.collections),
+                ("reclaimed_occupancy_bytes", d.reclaimed_bytes),
+                ("last_pre_gc_occupied_bytes", d.last_before_bytes),
+                ("peak_post_gc_occupied_bytes", d.peak_after_bytes),
+                ("surviving_bytes", d.surviving_bytes),
+                ("growths", d.growths),
+                ("grown_bytes", d.grown_bytes),
+            ]);
+            #[cfg(feature = "std")]
+            result.extend([
+                ("collection_nanoseconds", d.collection_ns),
+                ("max_collection_nanoseconds", d.max_collection_ns),
+                ("growth_nanoseconds", d.growth_ns),
+            ]);
+        }
+        result
+    }
+
+    /// Active and reserve semi-space (offset, length), for collectors exposing
+    /// this layout. Offsets can change at every collection; these are capacities.
+    pub fn gc_heap_space_ranges(&self) -> Option<[(usize, usize); 2]> {
+        self.inner.gc_store.as_ref()?.gc_heap.space_ranges()
+    }
     /// Perform garbage collection.
     ///
     /// Note that it is not required to actively call this function. GC will
@@ -93,6 +268,112 @@ impl<T> Store<T> {
     /// heap has not been initialized yet.
     pub fn gc_heap_capacity(&self) -> usize {
         self.inner.gc_heap_capacity()
+    }
+
+    /// Base virtual address for diagnostic attribution of resident GC pages.
+    /// This does not grant access to the memory. The address can change on growth.
+    pub fn gc_heap_base_address(&self) -> usize {
+        self.inner
+            .gc_store
+            .as_ref()
+            .map_or(0, |gc| gc.vmmemory_definition().base.as_ptr() as usize)
+    }
+
+    /// Diagnostic counts and sizes by engine-local GC type id. Only a census
+    /// immediately after `gc` describes live objects. Other collectors may return no data.
+    pub fn gc_heap_object_statistics(&self) -> Result<Vec<(u32, u64, u64)>> {
+        match &self.inner.gc_store {
+            Some(gc) => gc.gc_heap.object_statistics(),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Diagnostic only: shortest strong root path to every object of `type_id`.
+    /// Stops the world on the calling thread; allocates only host bookkeeping.
+    /// `names` supplies optional Wasm global names (including imported indices).
+    /// No tracing or bookkeeping is performed unless this method is called.
+    pub fn gc_retaining_paths(&mut self, type_id: u32,
+        names: &[(crate::Module, Vec<String>)]) -> Result<Vec<String>> {
+        self.inner.offscript_retaining_paths(type_id, names)
+    }
+
+    /// Diagnostic engine-local id for a concrete GC type from this Store's engine.
+    pub fn gc_heap_type_id(&self, ty: &crate::HeapType) -> Option<u32> {
+        match ty {
+            crate::HeapType::ConcreteStruct(ty) => Some(ty.type_index().bits()),
+            crate::HeapType::ConcreteArray(ty) => Some(ty.type_index().bits()),
+            _ => None,
+        }
+    }
+
+    /// Bytes allocated in the active GC heap space. Before a collection this
+    /// includes garbage; immediately after `gc(None)` it measures the live set.
+    /// Excludes the copying collector's inactive space and host allocations.
+    pub fn gc_heap_allocated_bytes(&self) -> usize {
+        self.inner
+            .gc_store
+            .as_ref()
+            .map_or(0, |gc| gc.gc_heap.allocated_bytes())
+    }
+
+    /// Set the live-capacity utilization at which growth is preferred to GC.
+    /// Includes collector reserves (both semi-spaces for copying). Defaults to
+    /// 50. Higher values trade more frequent collection for lower capacity.
+    /// This is a heuristic, not a memory limit. Accepts 1 through 99.
+    pub fn set_gc_heap_target_utilization(&mut self, percent: u8) -> Result<()> {
+        self.set_gc_heap_target_utilization_above(percent, 0)
+    }
+
+    /// Use `percent` once the heap has reached `minimum_capacity` bytes, and
+    /// the default 50% target below it. This allows an embedder to preserve
+    /// allocation headroom in small heaps while favoring utilization in larger
+    /// heaps. The threshold is logical capacity, including collector reserves.
+    pub fn set_gc_heap_target_utilization_above(
+        &mut self,
+        percent: u8,
+        minimum_capacity: usize,
+    ) -> Result<()> {
+        ensure!(
+            (1..=99).contains(&percent),
+            "GC target must be 1..=99 percent"
+        );
+        self.inner.gc_data.target_utilization_percent = Some(percent);
+        self.inner.gc_data.target_utilization_min_capacity = minimum_capacity;
+        Ok(())
+    }
+
+    /// Size each growth of the GC heap from the live set instead of doubling:
+    /// grow to the capacity at which the last collection's live set (with
+    /// collector reserves, as for the target utilization) uses `percent` of
+    /// it, and by at least a quarter of the current capacity and the
+    /// allocation that failed. Accepts 1 through 99; `None` restores doubling.
+    pub fn set_gc_heap_growth_target(&mut self, percent: Option<u8>) -> Result<()> {
+        ensure!(
+            percent.is_none_or(|percent| (1..=99).contains(&percent)),
+            "GC growth target must be 1..=99 percent"
+        );
+        self.inner.gc_data.growth_target_percent = percent;
+        Ok(())
+    }
+
+    /// Discard unused GC backing pages while retaining logical capacity.
+    /// Call `gc(None)` first to reclaim unreachable objects. This operation
+    /// preserves all allocated objects and roots. It is intended for idle
+    /// periods: subsequent allocation may incur page faults.
+    /// Returns bytes submitted for discard, not necessarily resident bytes.
+    /// Unsupported collectors/platforms return zero.
+    pub fn reclaim_gc_heap_pages(&mut self, keep_bytes: usize) -> Result<usize> {
+        match &mut self.inner.gc_store {
+            Some(gc) => gc.gc_heap.reclaim_unused_pages(keep_bytes),
+            None => Ok(0),
+        }
+    }
+
+    /// Enable diagnostic GC/growth records with the embedder's current
+    /// in-flight request/fetch counts. None disables recording (the default).
+    #[cfg(feature = "std")]
+    pub fn set_gc_trace_context(&mut self, context: Option<(usize, usize)>) {
+        self.inner.gc_data.trace_context = context;
     }
 
     /// Manually grow the GC heap by at least `bytes` bytes.
@@ -181,12 +462,37 @@ impl<T> Store<T> {
     }
 }
 
+impl<T> crate::StoreContext<'_, T> {
+    /// The GC backing mapping (base address, logical byte capacity), for
+    /// resident-page estimates. No permission to access its bytes is granted.
+    pub fn gc_heap_memory_range(&self) -> (usize, usize) {
+        self.0.gc_store.as_ref().map_or((0, 0), |gc| {
+            (gc.vmmemory_definition().base.as_ptr() as usize, gc.gc_heap_capacity())
+        })
+    }
+}
+
 impl<'a, T> StoreContextMut<'a, T> {
+    /// Same as [`Store::reclaim_gc_heap_pages`], including its requirement
+    /// to call between guest turns when used for idle maintenance.
+    pub fn reclaim_gc_heap_pages(&mut self, keep_bytes: usize) -> Result<usize> {
+        match &mut self.0.gc_store {
+            Some(gc) => gc.gc_heap.reclaim_unused_pages(keep_bytes),
+            None => Ok(0),
+        }
+    }
+
     /// Perform garbage collection.
     ///
     /// Same as [`Store::gc`].
     pub fn gc(&mut self, why: Option<&GcHeapOutOfMemory<()>>) -> Result<()> {
         let (mut limiter, store) = self.0.validate_sync_resource_limiter_and_store_opaque()?;
+        // Offscript: an explicit collection is a full one.
+        if why.is_none()
+            && let Some(gc) = store.optional_gc_store_mut()
+        {
+            gc.gc_heap.request_full_collection();
+        }
         vm::assert_ready(store.gc(
             limiter.as_mut(),
             None,
@@ -252,6 +558,10 @@ impl StoreOpaque {
         bytes_needed: Option<u64>,
         asyncness: Asyncness,
     ) -> Result<Option<VMGcRef>> {
+        // Numeric-only continuations may exist before any GC heap. Retire
+        // abandoned stacks even when collection itself will be a no-op.
+        #[cfg(feature = "stack-switching")]
+        self.trim_owned_continuations();
         let mut scope = crate::OpaqueRootScope::new(self);
         scope.trim_gc_liveness_flags(true);
         let store_id = scope.id();
@@ -293,7 +603,7 @@ impl StoreOpaque {
         if let Some(n) = bytes_needed
             && n > u64::try_from(self.gc_heap_capacity())?.saturating_sub(
                 self.gc_store.as_ref().map_or(0, |gc| {
-                    u64::try_from(gc.last_post_gc_allocated_bytes.unwrap_or(0)).unwrap()
+                    u64::try_from(gc.last_post_gc_capacity_required()).unwrap()
                 }),
             )
         {
@@ -323,6 +633,7 @@ impl StoreOpaque {
             return Ok(());
         }
 
+        self.trace_gc_event("grow-start", bytes_needed, self.gc_heap_capacity());
         // If the GC heap needs a collection before growth (e.g. the copying
         // collector's active space is the second half), do a GC first.
         if self
@@ -344,6 +655,31 @@ impl StoreOpaque {
         self.ensure_gc_store(limiter.as_deref_mut()).await?;
 
         let page_size = self.engine().tunables().gc_heap_memory_type().page_size();
+        // Offscript: the capacity at which the last live set (with collector
+        // reserves) would use the configured growth target, if any, or the
+        // live policy's target.
+        let required = self
+            .gc_store
+            .as_ref()
+            .map_or(0, |gc| gc.last_post_gc_capacity_required());
+        let live = self
+            .gc_store
+            .as_ref()
+            .map_or(0, |gc| gc.last_post_gc_allocated_bytes.unwrap_or(0));
+        let live_policy = self.gc_data.live_policy;
+        let growth_target_bytes = match (live_policy, self.gc_data.growth_target_percent) {
+            (Some(policy), _) => Some(policy.target(live, required)),
+            (None, Some(percent)) => {
+                Some(u64::try_from(required)?.saturating_mul(100) / u64::from(percent))
+            }
+            (None, None) => None,
+        };
+        #[cfg(feature = "std")]
+        let diagnostic_start = self
+            .gc_data
+            .diagnostics
+            .as_ref()
+            .map(|_| std::time::Instant::now());
 
         // Take the GC heap's underlying memory out of the GC heap, attempt to
         // grow it, then replace it.
@@ -355,7 +691,16 @@ impl StoreOpaque {
         // Aim to double the heap size, amortizing the cost of growth.
         let doubled_size_in_pages = current_size_in_pages.saturating_mul(2);
         assert!(doubled_size_in_pages >= current_size_in_pages);
-        let delta_pages_for_doubling = doubled_size_in_pages - current_size_in_pages;
+        let mut delta_pages_for_doubling = doubled_size_in_pages - current_size_in_pages;
+        // Offscript: or toward a capacity proportional to the live set, by
+        // at least a quarter of the current size so growth stays amortized.
+        if let Some(target) = growth_target_bytes {
+            delta_pages_for_doubling = target
+                .div_ceil(page_size)
+                .saturating_sub(current_size_in_pages)
+                .max(current_size_in_pages / 4)
+                .max(1);
+        }
 
         // When doubling our size, saturate at the maximum memory size in pages.
         //
@@ -375,8 +720,19 @@ impl StoreOpaque {
         // their allocation.
         let pages_needed = bytes_needed.div_ceil(page_size);
         assert!(pages_needed > 0);
-        let delta_pages_for_alloc = delta_pages_for_alloc.max(pages_needed);
+        let mut delta_pages_for_alloc = delta_pages_for_alloc.max(pages_needed);
         assert!(delta_pages_for_alloc > 0);
+        // Offscript: the live policy's cap on the heap's capacity.
+        if let Some(policy) = live_policy
+            && policy.max_capacity != 0
+        {
+            let cap_pages = (policy.max_capacity as u64) / page_size;
+            let room = cap_pages.saturating_sub(current_size_in_pages);
+            if room < pages_needed {
+                bail!(GcHeapGrowthFailed);
+            }
+            delta_pages_for_alloc = delta_pages_for_alloc.min(room);
+        }
 
         // Safety: we pair growing the GC heap with updating its associated
         // `VMMemoryDefinition` in the `VMStoreContext` immediately
@@ -403,6 +759,16 @@ impl StoreOpaque {
             "  -> grew GC heap by {:#x} bytes: new size is {new_size_in_bytes:#x} bytes",
             heap.delta_bytes_grown
         );
+        drop(heap);
+        if let Some(d) = &mut self.gc_data.diagnostics {
+            d.growths += 1;
+            d.grown_bytes += new_size_in_bytes - current_size_in_bytes;
+            #[cfg(feature = "std")]
+            {
+                d.growth_ns += diagnostic_start.unwrap().elapsed().as_nanos() as u64;
+            }
+        }
+        self.trace_gc_event("grow-end", bytes_needed, current_size_in_bytes as usize);
         return Ok(());
 
         struct TakenGcHeap<'a> {
@@ -453,10 +819,12 @@ impl StoreOpaque {
     /// grow-or-collect heuristic and retry.
     ///
     /// The heuristic is:
-    /// - If the last post-collection heap usage is less than half the current
-    ///   capacity, collect first, then retry. If that still fails, grow and
+    /// - If the last post-collection heap usage is below the configured target
+    ///   utilization (50% by default), collect first, then retry. If that still fails, grow and
     ///   retry one final time.
     /// - Otherwise, grow first and retry.
+    /// If growth itself requires a collection, refresh the heuristic after that
+    /// collection before committing to growth.
     pub(crate) async fn retry_after_gc_async<T, U>(
         &mut self,
         mut limiter: Option<&mut StoreResourceLimiter<'_>>,
@@ -484,18 +852,64 @@ impl StoreOpaque {
                         .gc_store
                         .as_ref()
                         .map_or(0, |gc_store| gc_store.gc_heap_capacity());
-                    let last_gc_heap_usage = store.gc_store.as_ref().map_or(0, |gc_store| {
-                        gc_store.last_post_gc_allocated_bytes.unwrap_or(0)
-                    });
+                    let mut last_gc_heap_usage = store
+                        .gc_store
+                        .as_ref()
+                        .map_or(0, |gc_store| gc_store.last_post_gc_capacity_required());
+                    let target = if gc_heap_capacity < store.gc_data.target_utilization_min_capacity
+                    {
+                        50
+                    } else {
+                        store.gc_data.target_utilization_percent.unwrap_or(50)
+                    };
+                    // Offscript: with a live policy, its rule decides.
+                    let live_policy = store.gc_data.live_policy;
+                    let collect_first = |store: &StoreOpaque, required: usize| match live_policy {
+                        Some(policy) => policy.collect_first(
+                            bytes_needed,
+                            store.gc_store.as_ref().map_or(bytes_needed, |gc| {
+                                gc.capacity_required_for_bytes(
+                                    usize::try_from(bytes_needed).unwrap_or(usize::MAX),
+                                ) as u64
+                            }),
+                            gc_heap_capacity,
+                            store.gc_store.as_ref().map_or(0, |gc| {
+                                gc.last_post_gc_allocated_bytes.unwrap_or(0)
+                            }),
+                            required,
+                        ),
+                        None => should_collect_first(bytes_needed, gc_heap_capacity, required, target),
+                    };
 
-                    if should_collect_first(bytes_needed, gc_heap_capacity, last_gc_heap_usage) {
+                    // Copying may already require a collection before growing.
+                    // Reconsider the growth decision using that fresh live set:
+                    // a previous busy collection can substantially overestimate
+                    // retention after requests/continuations have completed.
+                    let collected = !collect_first(&store, last_gc_heap_usage) && store
+                        .gc_store
+                        .as_ref()
+                        .is_some_and(|gc| gc.gc_heap.needs_gc_before_next_growth());
+                    if collected {
+                        store
+                            .gc(limiter.as_deref_mut(), None, None, asyncness)
+                            .await?;
+                        last_gc_heap_usage = store
+                            .gc_store
+                            .as_ref()
+                            .map_or(0, |gc| gc.last_post_gc_capacity_required());
+                        store.trace_gc_event("growth-recheck", bytes_needed, gc_heap_capacity);
+                    }
+
+                    if collect_first(&store, last_gc_heap_usage) {
                         log::trace!(
                             "Collecting first, then retrying; growing GC heap if collecting didn't \
                              free up enough space, then retrying again"
                         );
-                        store
-                            .gc(limiter.as_deref_mut(), None, None, asyncness)
-                            .await?;
+                        if !collected {
+                            store
+                                .gc(limiter.as_deref_mut(), None, None, asyncness)
+                                .await?;
+                        }
 
                         match alloc_func(&mut store, value) {
                             Ok(x) => Ok(x),
@@ -659,11 +1073,50 @@ impl StoreOpaque {
         }
     }
 
+    fn trace_gc_event(&self, event: &str, requested: u64, old_capacity: usize) {
+        #[cfg(feature = "std")]
+        if let Some((requests, fetches)) = self.gc_data.trace_context {
+            if let Some(gc) = &self.gc_store {
+                std::eprintln!(
+                    "OFFSCRIPT_GC {{\"event\":\"{event}\",\"thread\":\"{:?}\",\"old_capacity\":{old_capacity},\"capacity\":{},\"allocated\":{},\"last_live\":{},\"requested\":{requested},\"requests\":{requests},\"fetches\":{fetches}}}",
+                    std::thread::current().id(),
+                    gc.gc_heap_capacity(),
+                    gc.gc_heap.allocated_bytes(),
+                    gc.last_post_gc_allocated_bytes.unwrap_or(0)
+                );
+                if event == "gc" && std::env::var_os("OFFSCRIPT_HTTP_GC_CENSUS").is_some() {
+                    if let Ok(rows) = gc.gc_heap.object_statistics() {
+                        let rows = rows
+                            .iter()
+                            .map(|(ty, n, b)| format!("[{ty},{n},{b}]"))
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        std::eprintln!(
+                            "OFFSCRIPT_GC_CENSUS {{\"thread\":\"{:?}\",\"live\":{},\"requests\":{requests},\"fetches\":{fetches},\"types\":[{rows}]}}",
+                            std::thread::current().id(),
+                            gc.gc_heap.allocated_bytes()
+                        );
+                    }
+                }
+            }
+        }
+        let _ = (event, requested, old_capacity);
+    }
+
     async fn do_gc(&mut self, asyncness: Asyncness) -> Result<()> {
+        debug_assert_eq!(*self.vm_store_context.non_collecting_depth.get_mut(), 0,
+            "collection reached from a non-safepoint callee");
         // If the GC heap hasn't been initialized, there is nothing to collect.
         if self.gc_store.is_none() {
             return Ok(());
         }
+        let diagnostic_before = self
+            .gc_data
+            .diagnostics
+            .as_ref()
+            .map(|_| self.gc_store.as_ref().unwrap().gc_heap.allocated_bytes() as u64);
+        #[cfg(feature = "std")]
+        let diagnostic_start = diagnostic_before.map(|_| std::time::Instant::now());
 
         if log::log_enabled!(log::Level::Trace) {
             let gc_store = self.gc_store.as_ref().unwrap();
@@ -676,6 +1129,38 @@ impl StoreOpaque {
                  \tlast post-GC live-set size = {live_set_size:#010x} bytes\n\
                  \t       GC heap utilization = {utilization:.02}%",
             );
+        }
+
+        // Caches are disposable, not owners. Clear their nullable references
+        // and validity words before roots are traced, including moving/minor GC.
+        // Locals already loaded from a cache remain ordinary stack-map roots.
+        if !self.gc_data.cache_globals.is_empty() {
+        let caches = core::mem::take(&mut self.gc_data.cache_globals);
+        let result = (|| -> Result<()> {
+            for (&id, globals) in &caches {
+                for &(index, reset) in globals {
+                    let value=reset.map_or(crate::Val::AnyRef(None),crate::Val::I32);
+                    // SAFETY: registration validated the mutable global's reset type;
+                    // instance release unregisters the group before slot reuse.
+                    unsafe {crate::Global::new_instance(self,id,index).set_unchecked(self,&value)?;}
+                }
+            }
+            Ok(())
+        })();
+        self.gc_data.cache_globals = caches;
+        result?;
+        }
+        if !self.gc_data.cache_arrays.is_empty() {
+        let arrays=core::mem::take(&mut self.gc_data.cache_arrays);
+        let result=(||->Result<()>{
+            for (&id,globals) in &arrays {for (index,layout,epoch) in globals {
+                crate::Global::new_instance(self,id,*index).offscript_clear_cache_array(self,layout)?;
+                if let Some(epoch)=epoch {crate::Global::new_instance(self,id,*epoch).offscript_bump_cache_epoch(self);}
+            }}
+            Ok(())
+        })();
+        self.gc_data.cache_arrays=arrays;
+        result?;
         }
 
         // Take the GC roots out of `self` so we can borrow it mutably but still
@@ -702,6 +1187,23 @@ impl StoreOpaque {
         // Restore the GC roots for the next GC.
         roots.clear();
         self.gc_data.gc_roots_list = roots;
+        // The collector may just have finalized abandoned reaction tokens.
+        #[cfg(feature = "stack-switching")]
+        self.trim_owned_continuations();
+        if let Some(d) = &mut self.gc_data.diagnostics {
+            let after = self.gc_store.as_ref().unwrap().gc_heap.allocated_bytes() as u64;
+            d.collections += 1;
+            d.last_before_bytes = diagnostic_before.unwrap();
+            d.reclaimed_bytes += d.last_before_bytes.saturating_sub(after);
+            d.peak_after_bytes = d.peak_after_bytes.max(after);
+            d.surviving_bytes += after;
+            #[cfg(feature = "std")]
+            {
+                let ns = diagnostic_start.unwrap().elapsed().as_nanos() as u64;
+                d.collection_ns += ns;
+                d.max_collection_ns = d.max_collection_ns.max(ns);
+            }
+        }
 
         if log::log_enabled!(log::Level::Trace) {
             let gc_store = self.gc_store.as_ref().unwrap();
@@ -715,6 +1217,7 @@ impl StoreOpaque {
                  \t  GC heap utilization = {utilization:.02}%",
             );
         }
+        self.trace_gc_event("gc", 0, self.gc_heap_capacity());
         Ok(())
     }
 
@@ -753,6 +1256,14 @@ impl StoreOpaque {
         }
 
         self.trace_pending_exception_roots(gc_roots_list);
+        if let Some(weak_refs) = self.gc_store.as_mut().and_then(|gc| gc.weak_refs.as_mut()) {
+            weak_refs.trace_kept(gc_roots_list);
+        }
+
+        #[cfg(feature = "gc-copying")]
+        if let Some(tables) = self.gc_store.as_mut().and_then(|gc| gc.ephemerons.as_deref_mut()) {
+            tables.trace_empty(gc_roots_list);
+        }
 
         log::trace!("End trace GC roots")
     }
@@ -843,6 +1354,39 @@ impl StoreOpaque {
     }
 
     #[cfg(feature = "stack-switching")]
+    pub(crate) fn suspended_continuation_gc_slots(&self, at: usize) -> Result<alloc::boxed::Box<[SendSyncPtr<u32>]>> {
+        use crate::vm::VMStackState;
+        let cont = &self.continuations[at];
+        ensure!(cont.common_stack_information.state == VMStackState::Suspended,
+            "continuation is not suspended");
+        let mut list = GcRootsList::default();
+        let payload = &cont.values.buffer;
+        if let Some(types) = cont.values.gc_ref_data {
+            let data = payload.data.context("missing continuation payload")?;
+            for index in 0..payload.length as usize {
+                // SAFETY: the private adapter's live payload comes from the
+                // validated suspend tag and is bounded by its result arity.
+                unsafe {
+                    if types.as_ptr().add(index).read() == wasmtime_environ::CONTINUATION_PAYLOAD_GC_REF {
+                        Self::trace_wasm_stack_slot(&mut list, data.as_ptr().add(index).cast());
+                    }
+                }
+            }
+        }
+        const MAX_ROOTS: usize = 16 * 1024;
+        Backtrace::trace_suspended_continuation(self, cont, |frame| {
+            Self::trace_wasm_stack_frame(self.modules(), &mut list, frame);
+            if list.len() > MAX_ROOTS {
+                core::ops::ControlFlow::Break(())
+            } else {
+                core::ops::ControlFlow::Continue(())
+            }
+        });
+        ensure!(list.len() <= MAX_ROOTS, "suspended continuation root limit exceeded");
+        list.into_stack_slots()
+    }
+
+    #[cfg(feature = "stack-switching")]
     fn trace_wasm_continuation_roots(&mut self, gc_roots_list: &mut GcRootsList) {
         use crate::vm::{VMPayloads, VMStackState, ValRaw};
 
@@ -907,7 +1451,9 @@ impl StoreOpaque {
 
     fn trace_vmctx_roots(&mut self, gc_roots_list: &mut GcRootsList) {
         log::trace!("Begin trace GC roots :: vmctx");
-        self.for_each_global(|store, global| global.trace_root(store, gc_roots_list));
+        // SAFETY: the collection has exclusive access to the Store. The
+        // iterator only borrows the index, and yields each definition once.
+        self.for_each_reference_global(|global| unsafe { global.trace_root(self, gc_roots_list) });
         self.for_each_table(|store, table| table.trace_roots(store, gc_roots_list));
         log::trace!("End trace GC roots :: vmctx");
     }
@@ -964,6 +1510,19 @@ impl StoreOpaque {
         self.gc_data
             .gc_host_alloc_types
             .insert(ty.index(), (ty, trace_info));
+    }
+
+    /// Offscript: keep the type `index` registered, with its tracing
+    /// information, for the rest of this store's life, as a module's types
+    /// are while the module is registered (`release_instances`).
+    pub(crate) fn offscript_root_type(&mut self, index: wasmtime_environ::VMSharedTypeIndex) -> Result<()> {
+        if self.gc_data.gc_host_alloc_types.contains_key(&index) {
+            return Ok(());
+        }
+        let ty = RegisteredType::try_root(self.engine(), index)
+            .context("released module's type is not registered")?;
+        self.insert_gc_host_alloc_type(ty);
+        Ok(())
     }
 
     /// Performs a lazy allocation of the `GcStore` within this store, returning
@@ -1153,6 +1712,7 @@ fn should_collect_first(
     bytes_needed: u64,
     gc_heap_capacity: usize,
     last_gc_heap_usage: usize,
+    target_percent: u8,
 ) -> bool {
     debug_assert!(last_gc_heap_usage <= gc_heap_capacity);
 
@@ -1194,14 +1754,57 @@ fn should_collect_first(
 
     // Common case: to balance collection frequency (and its time overhead) with
     // GC heap growth (and its space overhead), only prefer growing first if the
-    // predicted GC heap utilization is greater than half the GC heap's
-    // capacity.
-    predicted_usage < gc_heap_capacity / 2
+    // predicted GC heap utilization exceeds the configured target.
+    let target = gc_heap_capacity / 100 * usize::from(target_percent)
+        + (gc_heap_capacity % 100) * usize::from(target_percent) / 100;
+    predicted_usage < target
+}
+
+#[cfg(test)]
+mod live_policy_tests {
+    use super::LivePolicy;
+
+    const MIB: usize = 1 << 20;
+
+    fn policy(max_capacity: usize) -> LivePolicy {
+        LivePolicy {
+            small_ratio_percent: 300,
+            small_live: 8 * MIB,
+            large_ratio_percent: 150,
+            large_live: 128 * MIB,
+            max_capacity,
+        }
+    }
+
+    #[test]
+    fn ratio_falls_with_the_log_of_the_live_set() {
+        let p = policy(0);
+        assert_eq!(p.ratio_percent(MIB), 300);
+        assert_eq!(p.ratio_percent(8 * MIB), 300);
+        assert_eq!(p.ratio_percent(32 * MIB), 225);
+        assert_eq!(p.ratio_percent(128 * MIB), 150);
+        assert_eq!(p.ratio_percent(1024 * MIB), 150);
+        assert_eq!(p.target(MIB, 2 * MIB), 6 * MIB as u64);
+    }
+
+    #[test]
+    fn collects_while_half_the_headroom_remains_or_at_the_cap() {
+        let p = policy(0);
+        // Live 1 MiB needs 2 MiB; half the 200% headroom makes 4 MiB enough,
+        // plus the allocation with its reserve (8 KiB for 4 KiB).
+        assert!(p.collect_first(4096, 8192, 4 * MIB + 8193, MIB, 2 * MIB));
+        assert!(!p.collect_first(4096, 8192, 4 * MIB + 8192, MIB, 2 * MIB));
+        assert!(!p.collect_first(4096, 8192, 0, 0, 0));
+        assert!(p.collect_first(0, 0, MIB, 0, 0));
+        assert!(policy(4 * MIB).collect_first(4096, 8192, 4 * MIB, MIB, 2 * MIB));
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::should_collect_first;
+    fn should_collect_first(bytes: u64, capacity: usize, live: usize) -> bool {
+        super::should_collect_first(bytes, capacity, live, 50)
+    }
     use crate::{AsContextMut, Config, Engine, ExternRef, Result, Store};
 
     #[test]
@@ -1252,5 +1855,277 @@ mod tests {
         let gc_store = store.as_context_mut().0.unwrap_gc_store();
         assert_eq!(gc_store.gc_heap_capacity(), 1 << 20);
         Ok(())
+    }
+}
+
+impl StoreOpaque {
+    pub(crate) fn offscript_instance_retention_statistics(&self) -> crate::offscript::InstanceRetentionStatistics {
+        use alloc::collections::BTreeSet;
+        let mut result=crate::offscript::InstanceRetentionStatistics::default();
+        result.host_globals=self.host_globals.len();
+        result.host_reference_globals=self.host_reference_globals.len();
+        self.for_each_reference_global(|_| result.reference_global_scan_candidates += 1);
+        result.host_global_bytes=result.host_globals*core::mem::size_of::<crate::trampoline::VMHostGlobalContext>();
+        let mut images=BTreeSet::new();
+        for (_,instance) in &self.instances {
+            let crate::store::StoreInstanceKind::Real{module_id}=instance.kind else {continue};
+            result.instances+=1;
+            result.private_i32_imports += instance.private_i32_imports.as_ref()
+                .map_or(0, |imports| imports.get().len());
+            result.instance_allocation_bytes+=instance.handle.get().offscript_allocation_bytes();
+            if let Some(module)=self.modules.module_by_id(module_id) {
+                let image=module.image_range();
+                if images.insert(image.start as usize) {
+                    result.native_image_bytes+=image.end as usize-image.start as usize;
+                    if let Some(code)=self.modules.store_code(module.engine_code()) {result.native_text_bytes+=code.text().len();}
+                }
+            }
+        }
+        result.cache_groups=self.gc_data.cache_globals.len();
+        for entries in self.gc_data.cache_globals.values() {
+            result.cache_entries+=entries.len();
+            result.cache_entry_capacity_bytes+=entries.capacity()*core::mem::size_of::<(wasmtime_environ::DefinedGlobalIndex,Option<i32>)>();
+        }
+        result
+    }
+
+    pub(crate) fn offscript_register_gc_cache_globals(&mut self, instance: crate::Instance,
+        globals: &[(u32, Option<i32>)]) -> Result<()> {
+        use wasmtime_environ::{DefinedGlobalIndex, GlobalIndex};
+        instance.id.assert_belongs_to(self.id());
+        let id=instance.id.instance();
+        let mut entries=Vec::with_capacity(globals.len());
+        for &(index, reset) in globals {
+            let index=self.instance(id).env_module().defined_global_index(GlobalIndex::from_u32(index))
+                .ok_or_else(||crate::format_err!("cache must be a defined global"))?;
+            let global=crate::Global::new_instance(self,id,index);
+            let ty=global._ty(self);
+            ensure!(ty.mutability().is_var(),"cache global must be mutable");
+            match reset {
+                None=>ensure!(matches!(ty.content(),crate::ValType::Ref(r) if r.is_nullable() && r.heap_type().top()==crate::HeapTopType::Any),"cache must be a nullable GC reference"),
+                Some(_)=>ensure!(matches!(ty.content(),crate::ValType::I32),"cache validity must be i32"),
+            }
+            entries.push((DefinedGlobalIndex::from_u32(index.as_u32()),reset));
+        }
+        if !entries.is_empty() {
+            let group=self.gc_data.cache_globals.entry(id).or_default();group.extend(entries);
+            group.sort_unstable_by_key(|(index,_)|index.as_u32());group.dedup_by_key(|(index,_)|index.as_u32());
+        }
+        Ok(())
+    }
+    pub(crate) fn offscript_register_struct_gc_caches(&mut self,instance:crate::Instance,ty:&crate::StructType)->Result<usize> {
+        use wasmtime_environ::DefinedGlobalIndex;
+        instance.id.assert_belongs_to(self.id());let id=instance.id.instance();let mut globals=Vec::new();
+        for index in 0..self.instance(id).env_module().num_defined_globals() {
+            let index=DefinedGlobalIndex::from_u32(index as u32);
+            let global=crate::Global::new_instance(self,id,index);let global_ty=global._ty(self);
+            if global_ty.mutability().is_var() && matches!(global_ty.content(),crate::ValType::Ref(r)if r.is_nullable() && matches!(r.heap_type(),crate::HeapType::ConcreteStruct(s)if crate::StructType::eq(s,ty))) {
+                globals.push((self.instance(id).env_module().global_index(index).as_u32(),None));
+            }
+        }
+        let count=globals.len();self.offscript_register_gc_cache_globals(instance,&globals)?;Ok(count)
+    }
+
+    pub(crate) fn offscript_register_gc_cache_arrays(&mut self,instance:crate::Instance,names:&[(&str,Option<&str>)])->Result<()> {
+        use wasmtime_environ::EntityIndex;
+        instance.id.assert_belongs_to(self.id());let id=instance.id.instance();
+        let mut entries=Vec::new();
+        for &(name,epoch_name) in names {
+            let env=self.instance(id).env_module();
+            let index=env.strings.get_atom(name).and_then(|name|env.exports.get(&name)).and_then(|entity|match entity {EntityIndex::Global(index)=>Some(*index),_=>None})
+                .and_then(|index|env.defined_global_index(index)).ok_or_else(||crate::format_err!("cache array must be an owned exported global"))?;
+            let ty=crate::Global::new_instance(self,id,index)._ty(self);
+            let crate::ValType::Ref(reference)=ty.content()else{crate::bail!("cache array global must be reference")};
+            let crate::HeapType::ConcreteArray(array)=reference.heap_type()else{crate::bail!("cache array global must have concrete array type")};
+            ensure!(array.mutability().is_var(),"cache array must be mutable");
+            ensure!(matches!(array.element_type(),crate::StorageType::ValType(crate::ValType::Ref(r))if r.is_nullable()&&r.heap_type().top()==crate::HeapTopType::Any),"cache array must contain nullable GC references");
+            let layout=self.engine().signatures().layout(array.type_index()).ok_or_else(||crate::format_err!("cache array layout"))?.unwrap_array().clone();
+            let epoch=if let Some(name)=epoch_name {
+                let env=self.instance(id).env_module();
+                let index=env.strings.get_atom(name).and_then(|name|env.exports.get(&name)).and_then(|entity|match entity{EntityIndex::Global(index)=>Some(*index),_=>None}).and_then(|index|env.defined_global_index(index)).ok_or_else(||crate::format_err!("cache epoch must be an owned exported global"))?;
+                let ty=crate::Global::new_instance(self,id,index)._ty(self);
+                ensure!(ty.mutability().is_var()&&matches!(ty.content(),crate::ValType::I32),"cache epoch must be mutable i32");Some(index)
+            }else{None};
+            entries.push((index,layout,epoch));
+        }
+        if !entries.is_empty(){let group=self.gc_data.cache_arrays.entry(id).or_default();for entry in entries {if !group.iter().any(|(index,_,_)|*index==entry.0){group.push(entry);}}}
+        Ok(())
+    }
+
+    pub(crate) fn offscript_unregister_gc_cache_globals(&mut self, id: InstanceId) {
+        self.gc_data.cache_globals.remove(&id);
+        self.gc_data.cache_arrays.remove(&id);
+    }
+
+    pub(crate) fn offscript_retaining_paths(&mut self, target: u32,
+        names: &[(crate::Module, Vec<String>)]) -> Result<Vec<String>> {
+        use crate::offscript::PathEdge;
+        Ok(self.offscript_path_snapshot(target, names, false)?.into_iter().map(|path| {
+            let mut parts = Vec::with_capacity(path.len()+1);
+            let mut previous = None;
+            let mut last = 0;
+            for (at, ty, edge) in path {
+                parts.push(match edge {
+                    PathEdge::Root(label, ..) => label,
+                    PathEdge::Field(i) => alloc::format!("type {}.field[{i}]", previous.unwrap()),
+                    PathEdge::Element(i) => alloc::format!("type {}.element[{i}]", previous.unwrap()),
+                    PathEdge::Private(label) => label.into(),
+                });
+                previous = ty;
+                last = at;
+            }
+            parts.push(alloc::format!("type {target} @ {last:#x}"));
+            parts.join(" -> ")
+        }).collect())
+    }
+
+    pub(crate) fn offscript_path_snapshot(&mut self, target: u32,
+        names: &[(crate::Module, Vec<String>)], identify_host_slots: bool
+    ) -> Result<Vec<Vec<(u32, Option<u32>, crate::offscript::PathEdge)>>> {
+        use crate::offscript::PathEdge;
+        use alloc::{collections::{BTreeMap, VecDeque}, format};
+        use wasmtime_environ::{DefinedGlobalIndex, EntityIndex, GcLayout};
+        self.trim_gc_liveness_flags(true);
+        // Snapshot exactly the collector's root sources without rooting anything
+        // new, executing guest code, allocating in its heap or moving objects.
+        let mut roots = Vec::new();
+        let host = identify_host_slots.then(|| self.gc_roots().diagnostic_indices(self.id()));
+        let mut take = |list: &mut GcRootsList, label: &str, global: Option<(u32,u32)>| -> Result<()> {
+            for (i, root) in unsafe { list.iter() }.enumerate() {
+                let slot = if label == "host root" { host.as_ref().and_then(|ids| ids.get(i)).copied() } else { None };
+                roots.push((root.get()?.as_raw_u32(), PathEdge::Root(format!("{label}[{i}]"), global, slot)));
+            }
+            list.clear(); Ok(())
+        };
+        let mut list = GcRootsList::default();
+        self.trace_wasm_stack_roots(&mut list); take(&mut list,"Wasm stack",None)?;
+        #[cfg(feature = "stack-switching")]
+        { self.trace_wasm_continuation_roots(&mut list); take(&mut list,"continuation stack/payload",None)?; }
+        self.trace_user_roots(&mut list); take(&mut list,"host root",None)?;
+        if let Some(weak_refs) = self.gc_store.as_mut().and_then(|gc| gc.weak_refs.as_mut()) {
+            weak_refs.trace_kept(&mut list);
+            take(&mut list,"WeakRef kept object",None)?;
+        }
+        #[cfg(feature = "gc-copying")]
+        if let Some(tables) = self.gc_store.as_mut().and_then(|gc| gc.ephemerons.as_deref_mut()) {
+            tables.trace_empty(&mut list);
+            take(&mut list,"weak table empty backing",None)?;
+        }
+        self.trace_pending_exception_roots(&mut list); take(&mut list,"pending exception",None)?;
+        for id in self.instances.keys() {
+            let env = self.instance(id).env_module().clone();
+            let supplied = names.iter().find(|(module, _)|
+                core::ptr::eq(module.env_module().as_ref(), env.as_ref()));
+            // A linked unit can have tens of thousands of scalar relocations.
+            // Resolve names only for globals the collector actually traces.
+            let mut exports = BTreeMap::new();
+            for (name, entity) in env.exports.iter() {
+                if let EntityIndex::Global(index) = entity {
+                    exports.entry(*index).or_insert(name);
+                }
+            }
+            for i in 0..env.num_defined_globals() {
+                let defined = DefinedGlobalIndex::from_u32(i as u32);
+                // SAFETY: exclusive Store access; drain this temporary list
+                // before the next instance or any GC operation.
+                unsafe { crate::Global::new_instance(self, id, defined).trace_root(self, &mut list); }
+                if list.is_empty() { continue; }
+                let index = env.global_index(defined);
+                let name = supplied.and_then(|(_, names)| names.get(index.as_u32() as usize).filter(|s| !s.is_empty()).cloned())
+                    .or_else(|| exports.get(&index).map(|name| format!("{}", &env.strings[**name])))
+                    .unwrap_or_else(|| format!("global[{}]", index.as_u32()));
+                take(&mut list, &format!("instance {id:?}.{name}"), Some((id.as_u32(), index.as_u32())))?;
+            }
+        }
+        // Host-created globals are not in an instance's defined-global range.
+        for &id in &self.host_reference_globals {
+            let global=crate::Global::new_host(self,id);
+            // SAFETY: exclusive Store access and a single-use root list.
+            unsafe {global.trace_root(self,&mut list);}
+            take(&mut list,&format!("host global {global:?}"),None)?;
+        }
+        self.for_each_table(|store,table| {
+            roots.extend(table.offscript_gc_root_slots(store).into_iter().map(|(at, label)| (at, PathEdge::Root(label,None,None))));
+        });
+        self.trace_instance_roots(&mut list);
+        for (i,root) in unsafe {list.iter()}.enumerate() {
+            roots.push((root.get()?.as_raw_u32(),PathEdge::Root(format!("passive element segment root[{i}]"),None,None)));
+        }
+        let Some(gc)=self.gc_store.as_ref() else {return Ok(Vec::new())};
+        let heap=gc.gc_heap.heap_slice();
+        let mut types=BTreeMap::new();
+        ensure!(gc.gc_heap.visit_objects(&mut |at,ty|{types.insert(at,ty);})?,"collector cannot enumerate heap");
+        // Once all conditional owners are known, an ordinary BFS returns
+        // shortest paths independently of the order in which owners arrived.
+        let mut allowed: Option<alloc::collections::BTreeSet<u32>> = None;
+        loop {
+        let mut saw_weak = false;
+        let mut parents=BTreeMap::<u32,(u32,PathEdge)>::new();let mut queue=VecDeque::new();
+        for (raw,label) in &roots {
+            if types.contains_key(raw) && !parents.contains_key(raw) {
+                parents.insert(*raw,(0,label.clone()));queue.push_back(*raw);
+            }
+        }
+        let mut paths=Vec::new();
+        let mut waiting = BTreeMap::<u32, Vec<(u32,u32,PathEdge)>>::new();
+        while let Some(at)=queue.pop_front() {
+            let ty=types[&at];
+            if ty.is_some_and(|ty|ty.bits()==target) {
+                let mut path=Vec::new();let mut node=at;
+                while node!=0 {let (parent,label)=&parents[&node];path.push((node, types[&node].map(|t| t.bits()), label.clone()));node=*parent;}
+                path.reverse();paths.push(path);
+            }
+            let word=|offset:u32|->Result<u32>{
+                let i=at as usize+offset as usize;
+                Ok(u32::from_le_bytes(heap.get(i..i+4).ok_or_else(||crate::format_err!("diagnostic edge outside heap"))?.try_into().unwrap()))
+            };
+            let mut edges=Vec::new();
+            let mut conditional = waiting.remove(&at).unwrap_or_default();
+            if let Some(layout)=ty.and_then(|ty|self.engine().signatures().layout(ty)) {
+                match layout {
+                    GcLayout::Struct(layout)=>for (i,field) in layout.fields.iter().enumerate() {
+                        if field.is_gc_ref {edges.push((word(field.offset)?,PathEdge::Field(i as u32)));}
+                    },
+                    GcLayout::Array(layout)=>{
+                        if layout.offscript_wrapper {edges.push((word(16)?,PathEdge::Private("private array wrapper")));}
+                        if layout.elems_are_gc_refs {
+                            let raw=VMGcRef::from_raw_u32(at).unwrap();
+                            let array=raw.as_arrayref(&*gc.gc_heap).ok_or_else(||crate::format_err!("array layout on non-array"))?;
+                            let n = gc.gc_heap.array_len(array)?;
+                            #[cfg(not(feature = "gc-copying"))]
+                            let weak = false;
+                            #[cfg(feature = "gc-copying")]
+                            let weak = gc.ephemerons.as_ref().is_some_and(|tables| Some(tables.array_ty) == ty)
+                                && raw.gc_header(&*gc.gc_heap).is_some_and(|h| h.reserved_u26() == wasmtime_environ::copying::InlineTraceInfo::NO_GC_EDGES.encode());
+                            if weak {
+                                saw_weak = true;
+                                for i in (0..n).step_by(2) {
+                                    let owner = word(layout.elem_offset(i).unwrap())?;
+                                    let child = word(layout.elem_offset(i+1).unwrap())?;
+                                    if !types.contains_key(&child) { continue; }
+                                    let edge = (at, child, PathEdge::Element(i+1));
+                                    if allowed.as_ref().map_or_else(|| parents.contains_key(&owner), |live| live.contains(&owner)) {
+                                        conditional.push(edge);
+                                    } else if allowed.is_none() { waiting.entry(owner).or_default().push(edge); }
+                                }
+                            } else {
+                                for i in 0..n {edges.push((word(layout.elem_offset(i).unwrap())?,PathEdge::Element(i)));}
+                            }
+                        }
+                    }
+                }
+            } else if VMGcRef::from_raw_u32(at).unwrap().gc_header(&*gc.gc_heap).is_some_and(|h|h.offscript_js_box()) {
+                edges.push((word(16)?,PathEdge::Private("private JS box payload")));
+            }
+            for (parent,raw,label) in edges.into_iter().map(|(r,l)| (at,r,l)).chain(conditional) {if types.contains_key(&raw) && !parents.contains_key(&raw) {
+                parents.insert(raw,(parent,label));queue.push_back(raw);
+            }}
+        }
+        if saw_weak && allowed.is_none() {
+            allowed = Some(parents.keys().copied().collect());
+        } else {
+            return Ok(paths);
+        }
+        }
     }
 }

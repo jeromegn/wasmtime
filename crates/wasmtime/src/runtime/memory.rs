@@ -14,6 +14,24 @@ use wasmtime_environ::DefinedMemoryIndex;
 
 pub use crate::runtime::vm::WaitResult;
 
+/// One store's exposure reservation for a foreign shared allocation.
+#[cfg(feature = "threads")]
+#[doc(hidden)]
+pub struct OffscriptSharedCharge(pub(crate) std::sync::Mutex<crate::runtime::offscript_quota::ResourceCharge>);
+
+/// Optional agent-cluster wait queue for a shared allocation. Installed before
+/// publication; loads and RMW operations never consult this hook.
+#[cfg(feature = "threads")]
+#[doc(hidden)]
+pub trait OffscriptSharedWait: Send + Sync + 'static {
+    fn as_any(&self)->&dyn core::any::Any;
+    fn wait(&self, address: u64, expected: u64, wide: bool,
+        timeout: Option<Duration>, load: &mut dyn FnMut() -> u64,
+        poll: &mut dyn FnMut() -> Result<()>) -> Result<u32>;
+    fn notify(&self, address: u64, count: u32) -> u32;
+}
+
+
 /// Error for out of bounds [`Memory`] access.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -483,6 +501,82 @@ impl Memory {
             .as_ptr()
     }
 
+    /// Offscript: maps `len` bytes of `file` from `file_offset` over this
+    /// memory's bytes `offset..offset + len`, copy-on-write
+    /// (`MAP_PRIVATE | MAP_FIXED`), instead of copying them in: pages are
+    /// read from the page cache and copied only when written.
+    ///
+    /// The range must already be accessible (grow the memory first), and
+    /// `offset`, `file_offset` and `len` must be multiples of the host page
+    /// size. Returns `Ok(Err(reason))` without mapping when anything does not
+    /// allow it (not Linux, no signal-based traps, a shared or pooled memory,
+    /// misaligned arguments, a range beyond the memory or the file, too many
+    /// mapped ranges, a failed `mmap`); the caller then writes the bytes
+    /// itself, and the range's previous contents are unspecified (unchanged
+    /// or zero).
+    ///
+    /// A later `grow` keeps the mapping; dropping the memory removes it.
+    ///
+    /// # Safety
+    ///
+    /// The file must not be modified in place while the memory lives: pages
+    /// not yet written show the file's current contents. A truncation does
+    /// not crash the process: each page beyond the new end reads as zeros,
+    /// [`Memory::offscript_file_map_damaged`] turns true and
+    /// [`offscript_file_map_faults`] counts the page.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this memory doesn't belong to `store`.
+    #[cfg(all(feature = "std", unix))]
+    pub unsafe fn offscript_map_file_private(
+        &self,
+        mut store: impl AsContextMut,
+        offset: usize,
+        file: &std::fs::File,
+        file_offset: u64,
+        len: usize,
+    ) -> Result<Result<(), &'static str>> {
+        #[cfg(all(has_native_signals, has_virtual_memory, target_os = "linux"))]
+        {
+            use std::os::fd::AsRawFd;
+            let store = store.as_context_mut().0;
+            if !store.engine().tunables().signals_based_traps {
+                return Ok(Err("no signal-based traps"));
+            }
+            let instance = self.instance.get_mut(store);
+            // SAFETY: forwarded to the caller. The memory's base and length
+            // do not change, so its `VMMemoryDefinition` stays valid.
+            return unsafe {
+                instance
+                    .get_defined_memory_mut(self.index)
+                    .offscript_map_file_private(offset, file.as_raw_fd(), file_offset, len)
+            };
+        }
+        #[allow(unreachable_code)]
+        {
+            let _ = (&mut store, offset, file, file_offset, len);
+            Ok(Err("unsupported platform"))
+        }
+    }
+
+    /// Offscript: whether a page of a file range mapped into this memory
+    /// with [`Memory::offscript_map_file_private`] faulted beyond its
+    /// file's end (the file was truncated) and now reads as zeros. The data
+    /// is then wrong: the embedder should fail the store's script and stop
+    /// trusting the cache entry.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this memory doesn't belong to `store`.
+    pub fn offscript_file_map_damaged(&self, mut store: impl AsContextMut) -> bool {
+        let store = store.as_context_mut().0;
+        self.instance
+            .get_mut(store)
+            .get_defined_memory_mut(self.index)
+            .offscript_file_map_damaged()
+    }
+
     /// Returns the byte length of this memory.
     ///
     /// WebAssembly memories are made up of a whole number of pages, so the byte
@@ -705,6 +799,25 @@ impl Memory {
         store.id() == self.instance.store_id()
     }
 
+    /// Successful unshared growth, including grow(0), for buffer detachment.
+    #[doc(hidden)]
+    pub fn offscript_growth_generation(&self, store: impl AsContext) -> u64 {
+        let context = store.as_context(); let store = context.0;
+        assert!(self.comes_from_same_store(store));
+        store[self.instance].get_defined_memory(self.index).offscript_growth_generation()
+    }
+
+    /// Private identity key for Offscript's per-store WebAssembly wrapper cache.
+    /// The key identifies the definition, including re-exported imports, and
+    /// remains stable when a linear memory grows. Never expose it to JavaScript.
+    #[doc(hidden)]
+    pub fn offscript_identity(&self, store: impl AsContext) -> usize {
+        let context = store.as_context();
+        let store = context.0;
+        assert!(self.comes_from_same_store(store));
+        store[self.instance].memory_ptr(self.index).as_ptr().addr()
+    }
+
     /// Returns a stable identifier for this memory within its store.
     ///
     /// This allows distinguishing memories when introspecting them
@@ -885,6 +998,71 @@ impl SharedMemory {
             vm: memory,
             engine: engine.clone(),
         })
+    }
+
+    #[cfg(feature = "threads")]
+    #[doc(hidden)]
+    pub fn offscript_attach_quota(&self,quota:alloc::sync::Arc<crate::OffscriptResourceQuota>)
+        ->Result<Option<alloc::sync::Arc<OffscriptSharedCharge>>> {self.vm.offscript_attach_quota(quota)}
+
+    #[cfg(feature = "threads")]
+    #[doc(hidden)]
+    pub fn offscript_growth_generation(&self)->u64 {self.vm.offscript_growth_generation()}
+
+    /// Coherent fixed-buffer length and generation, including concurrent growth.
+    #[cfg(feature = "threads")]
+    #[doc(hidden)]
+    pub fn offscript_buffer_snapshot(&self)->(usize,u64) {self.vm.offscript_buffer_snapshot()}
+
+    /// Store-counted allocation with the current resource limiter and quota.
+    #[cfg(feature = "threads")]
+    #[doc(hidden)]
+    pub fn offscript_new_in_store(mut context:impl AsContextMut, ty:MemoryType)->Result<Self> {
+        ensure!(ty.is_shared(),"expected a shared memory type");
+        let (mut limiter,store)=context.as_context_mut().0.validate_sync_resource_limiter_and_store_opaque()?;
+        let engine=store.engine().clone();
+        store.offscript_reserve_host_memory()?;
+        let memory=match vm::assert_ready(generate_memory_export(store,limiter.as_mut(),&ty,None)) {
+            Ok(export)=>export.shared().unwrap(),
+            Err(error)=>{store.offscript_rollback_host_memory();return Err(error);}
+        };
+        Ok(Self{vm:memory,engine})
+    }
+
+    #[cfg(feature = "threads")]
+    #[doc(hidden)]
+    pub fn offscript_grow_in_store(&self,mut context:impl AsContextMut,delta:u64)->Result<Option<u64>> {
+        let (mut limiter,store)=context.as_context_mut().0.validate_sync_resource_limiter_and_store_opaque()?;
+        ensure!(Engine::same(&self.engine,store.engine()),"shared memory belongs to a different engine");
+        match vm::assert_ready(self.vm.offscript_grow(delta,limiter.as_mut()))? {
+            Some((old,_))=>{store.offscript_shared_memory_grew();Ok(Some(old as u64/self.page_size()))},
+            None=>Ok(None),
+        }
+    }
+
+    #[cfg(feature = "threads")]
+    #[doc(hidden)]
+    pub fn offscript_grow_to_in_store(&self,mut context:impl AsContextMut,target:usize)->Result<bool> {
+        let (mut limiter,store)=context.as_context_mut().0.validate_sync_resource_limiter_and_store_opaque()?;
+        ensure!(Engine::same(&self.engine,store.engine()),"shared memory belongs to a different engine");
+        let grew=vm::assert_ready(self.vm.offscript_grow_to(target,limiter.as_mut()))?.is_some();
+        if grew {store.offscript_shared_memory_grew();}
+        Ok(grew)
+    }
+
+    #[cfg(feature = "threads")]
+    #[doc(hidden)]
+    pub fn offscript_identity(&self)->usize {self.vm.vmmemory_ptr().as_ptr().addr()}
+
+    #[cfg(feature = "threads")]
+    #[doc(hidden)]
+    pub fn offscript_wait_queue(&self)->Option<alloc::sync::Arc<dyn OffscriptSharedWait>> {self.vm.offscript_wait_queue()}
+
+    /// Install a cluster queue exactly once, before this memory is published.
+    #[cfg(feature = "threads")]
+    #[doc(hidden)]
+    pub fn offscript_set_wait_queue(&self, queue: alloc::sync::Arc<dyn OffscriptSharedWait>) -> Result<()> {
+        self.vm.offscript_set_wait_queue(queue)
     }
 
     /// Return the type of the shared memory.
@@ -1164,3 +1342,64 @@ mod tests {
         Ok(())
     }
 }
+
+/// Offscript: pages of file ranges mapped with
+/// [`Memory::offscript_map_file_private`] that faulted beyond their file's
+/// end (the file was truncated) and read as zeros instead, since the process
+/// started. An embedder that sees it rise should distrust the run and the
+/// cache entry.
+pub fn offscript_file_map_faults() -> u64 {
+    crate::runtime::vm::offscript_file_map_faults()
+}
+
+/// Offscript: whether host memory `start..start + len` overlaps a file
+/// range mapped with [`Memory::offscript_map_file_private`]. Code that
+/// discards linear-memory pages with `MADV_DONTNEED` expecting zeros must not
+/// do so there: a private file mapping would read the file again.
+pub fn offscript_file_mapped(start: *const u8, len: usize) -> bool {
+    crate::runtime::vm::offscript_file_mapped(start as usize, len)
+}
+
+/// A host byte mapping covered by the same SIGBUS repair as placed data.
+/// Truncation repairs a faulting page with zeros and poisons this guard.
+/// This is for bytes, never executable code or retained UTF-8 references.
+pub struct OffscriptFileMappingGuard { slot: usize }
+
+impl OffscriptFileMappingGuard {
+    /// # Safety
+    /// `start..start+len` must be a live, page-aligned private byte mapping.
+    /// Drop the guard before unmapping it. Do not retain typed/UTF-8 views
+    /// whose invariants zero-page repair could violate; check damage after
+    /// reading/decoding and before acting on the result. Also validate file
+    /// length: truncation inside the last page need not signal. All guards
+    /// must be dropped before `Engine::unload_process_handlers` is called.
+    pub unsafe fn new(start: *mut u8, len: usize) -> Option<Self> {
+        #[cfg(all(has_native_signals, target_os = "linux", feature = "std"))]
+        {
+            let page = crate::runtime::vm::host_page_size();
+            if start.is_null() || start.addr() % page != 0 || len == 0
+                || start.addr().checked_add(len).is_none() { return None; }
+            crate::runtime::vm::init_traps(false);
+            let slot = crate::runtime::vm::offscript_file_map::register(start.addr(), len, page)?;
+            return Some(Self { slot });
+        }
+        #[cfg(not(all(has_native_signals, target_os = "linux", feature = "std")))]
+        { let _ = (start, len); None }
+    }
+
+    /// Whether truncation has replaced any mapped page with zeros.
+    pub fn damaged(&self) -> bool {
+        #[cfg(all(has_native_signals, target_os = "linux", feature = "std"))]
+        { return crate::runtime::vm::offscript_file_map::damaged(self.slot); }
+        #[cfg(not(all(has_native_signals, target_os = "linux", feature = "std")))]
+        { false }
+    }
+}
+
+impl Drop for OffscriptFileMappingGuard {
+    fn drop(&mut self) {
+        #[cfg(all(has_native_signals, target_os = "linux", feature = "std"))]
+        crate::runtime::vm::offscript_file_map::unregister(self.slot);
+    }
+}
+

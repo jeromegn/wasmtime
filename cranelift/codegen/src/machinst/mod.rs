@@ -60,7 +60,7 @@ use core::fmt::Debug;
 use core::num::NonZeroU8;
 use cranelift_control::ControlPlane;
 use cranelift_entity::PrimaryMap;
-use regalloc2::VReg;
+use regalloc2::{PRegSet, VReg};
 use smallvec::{SmallVec, smallvec};
 
 #[cfg(feature = "enable-serde")]
@@ -386,6 +386,14 @@ pub trait MachInst: Clone + Debug {
 
     /// Is this a safepoint?
     fn is_safepoint(&self) -> bool;
+
+    /// Offscript: for a call in a cold block, the registers its callee may
+    /// clobber that the register allocator was not told about
+    /// (`CallInfo::cold_saves`); emission saves the live ones around it.
+    /// Empty for every other instruction.
+    fn cold_call_saves(&self) -> PRegSet {
+        PRegSet::empty()
+    }
 
     /// Generate an instruction that must appear at the beginning of a basic
     /// block, if any. Note that the return value must not be subject to

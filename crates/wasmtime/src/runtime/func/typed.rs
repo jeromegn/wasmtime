@@ -10,7 +10,7 @@ use core::ffi::c_void;
 use core::marker;
 use core::mem::{self, MaybeUninit};
 use core::ptr::{self, NonNull};
-use wasmtime_environ::VMSharedTypeIndex;
+
 
 /// A statically typed WebAssembly function.
 ///
@@ -23,6 +23,7 @@ use wasmtime_environ::VMSharedTypeIndex;
 pub struct TypedFunc<Params, Results> {
     _a: marker::PhantomData<fn(Params) -> Results>,
     ty: FuncType,
+    concrete_params: bool,
     func: Func,
 }
 
@@ -31,6 +32,7 @@ impl<Params, Results> Clone for TypedFunc<Params, Results> {
         Self {
             _a: marker::PhantomData,
             ty: self.ty.clone(),
+            concrete_params: self.concrete_params,
             func: self.func,
         }
     }
@@ -55,16 +57,19 @@ where
     /// an error then the returned `TypedFunc` is memory unsafe to invoke.
     pub unsafe fn new_unchecked(store: impl AsContext, func: Func) -> TypedFunc<Params, Results> {
         let store = store.as_context().0;
-        unsafe { Self::_new_unchecked(store, func) }
+        let ty = func.load_ty(store);
+        if cfg!(debug_assertions) {
+            Self::debug_typecheck(store, &ty);
+        }
+        Self::from_checked_type(func, ty)
     }
 
-    pub(crate) unsafe fn _new_unchecked(
-        store: &StoreOpaque,
-        func: Func,
-    ) -> TypedFunc<Params, Results> {
-        let ty = func.load_ty(store);
+    // The signature of a store-owned core function is immutable.
+    pub(super) fn from_checked_type(func: Func, ty: FuncType) -> Self {
+        let concrete_params = ty.params().any(|t| t.as_ref().is_some_and(|r| r.heap_type().is_concrete()));
         TypedFunc {
             _a: marker::PhantomData,
+            concrete_params,
             ty,
             func,
         }
@@ -101,7 +106,7 @@ where
         let mut store = store.as_context_mut();
         store.0.validate_sync_call()?;
         let func = self.func.vm_func_ref(store.0);
-        unsafe { Self::call_raw(&mut store, &self.ty, func, params) }
+        unsafe { Self::call_checked_raw(&mut store, self.concrete_params.then_some(&self.ty), func, params) }
     }
 
     /// Invokes this WebAssembly function with the specified parameters.
@@ -140,7 +145,7 @@ where
         store
             .on_fiber(|store| {
                 let func = self.func.vm_func_ref(store.0);
-                unsafe { Self::call_raw(store, &self.ty, func, params) }
+                unsafe { Self::call_checked_raw(store, self.concrete_params.then_some(&self.ty), func, params) }
             })
             .await?
     }
@@ -157,17 +162,20 @@ where
         func: ptr::NonNull<VMFuncRef>,
         params: Params,
     ) -> Result<Results> {
-        // double-check that params/results match for this function's type in
-        // debug mode.
-        //
-        // SAFETY: this function requires that `ptr` is a valid function
-        // pointer.
-        unsafe {
-            if cfg!(debug_assertions) {
-                Self::debug_typecheck(store.0, func.as_ref().type_index);
-            }
+        if cfg!(debug_assertions) {
+            debug_assert_eq!(ty.type_index(), unsafe { func.as_ref().type_index });
+            Self::debug_typecheck(store.0, ty);
         }
+        unsafe { Self::call_checked_raw(store, Some(ty), func, params) }
+    }
 
+    #[inline]
+    unsafe fn call_checked_raw<T>(
+        store: &mut StoreContextMut<'_, T>,
+        ty: Option<&FuncType>,
+        func: ptr::NonNull<VMFuncRef>,
+        params: Params,
+    ) -> Result<Results> {
         // Validate that all runtime values flowing into this store indeed
         // belong within this store, otherwise it would be unsafe for store
         // values to cross each other.
@@ -182,7 +190,7 @@ where
         };
 
         {
-            let mut store = AutoAssertNoGc::new(store.0);
+            let mut store = AutoAssertNoGc::for_typed_lanes(store.0, Params::NEEDS_GC_SCOPE);
             // SAFETY: it's safe to use a union field here as the field itself
             // is `MaybeUninit<_>` meaning nothing is accidentally considered
             // initialized.
@@ -214,7 +222,7 @@ where
         let (_, storage) = captures;
         result?;
 
-        let mut store = AutoAssertNoGc::new(store.0);
+        let mut store = AutoAssertNoGc::for_typed_lanes(store.0, Results::NEEDS_GC_SCOPE);
         // SAFETY: this function is itself unsafe to ensure that the result type
         // ascription is correct for `Results` and matches the actual function.
         // Additionally given the correct type ascription all of the `results`
@@ -223,8 +231,7 @@ where
     }
 
     /// Purely a debug-mode assertion, not actually used in release builds.
-    fn debug_typecheck(store: &StoreOpaque, func: VMSharedTypeIndex) {
-        let ty = FuncType::from_shared_type_index(store.engine(), func).unwrap();
+    fn debug_typecheck(store: &StoreOpaque, ty: &FuncType) {
         Params::typecheck(store.engine(), ty.params(), TypeCheckPosition::Param)
             .expect("params should match");
         Results::typecheck(store.engine(), ty.results(), TypeCheckPosition::Result)
@@ -248,6 +255,10 @@ pub enum TypeCheckPosition {
 ///
 /// For more information see [`Func::wrap`] and [`Func::typed`]
 pub unsafe trait WasmTy: Send {
+    /// False only for primitive lanes whose conversion cannot touch a GC root.
+    #[doc(hidden)]
+    const NEEDS_GC_SCOPE: bool = true;
+
     // Do a "static" (aka at time of `func.typed::<P, R>()`) ahead-of-time type
     // check for this type at the given position. You probably don't need to
     // override this trait method.
@@ -391,6 +402,7 @@ pub unsafe trait WasmTy: Send {
 macro_rules! integers {
     ($($primitive:ident/$get_primitive:ident => $ty:ident)*) => ($(
         unsafe impl WasmTy for $primitive {
+            const NEEDS_GC_SCOPE: bool = false;
             #[inline]
             fn valtype() -> ValType {
                 ValType::$ty
@@ -426,6 +438,7 @@ integers! {
 macro_rules! floats {
     ($($float:ident/$int:ident/$get_float:ident => $ty:ident)*) => ($(
         unsafe impl WasmTy for $float {
+            const NEEDS_GC_SCOPE: bool = false;
             #[inline]
             fn valtype() -> ValType {
                 ValType::$ty
@@ -630,6 +643,10 @@ pub unsafe trait WasmParams: Send {
     #[doc(hidden)]
     type ValRawStorage: Copy;
 
+    /// True unless all lanes convert by copying primitive numeric bits.
+    #[doc(hidden)]
+    const NEEDS_GC_SCOPE: bool = true;
+
     #[doc(hidden)]
     fn typecheck(
         engine: &Engine,
@@ -644,7 +661,7 @@ pub unsafe trait WasmParams: Send {
     fn store(
         self,
         store: &mut AutoAssertNoGc<'_>,
-        func_ty: &FuncType,
+        func_ty: Option<&FuncType>,
         dst: &mut MaybeUninit<Self::ValRawStorage>,
     ) -> Result<()>;
 }
@@ -656,6 +673,8 @@ where
     T: WasmTy,
 {
     type ValRawStorage = <(T,) as WasmParams>::ValRawStorage;
+
+    const NEEDS_GC_SCOPE: bool = T::NEEDS_GC_SCOPE;
 
     fn typecheck(
         engine: &Engine,
@@ -670,11 +689,11 @@ where
         T::is_vmgcref_and_points_to_object(self) as usize
     }
 
-    #[inline]
+    #[inline(always)]
     fn store(
         self,
         store: &mut AutoAssertNoGc<'_>,
-        func_ty: &FuncType,
+        func_ty: Option<&FuncType>,
         dst: &mut MaybeUninit<Self::ValRawStorage>,
     ) -> Result<()> {
         <(T,) as WasmParams>::store((self,), store, func_ty, dst)
@@ -686,6 +705,8 @@ macro_rules! impl_wasm_params {
         #[allow(non_snake_case, reason = "macro-generated code")]
         unsafe impl<$($t: WasmTy,)*> WasmParams for ($($t,)*) {
             type ValRawStorage = [ValRaw; $n];
+
+            const NEEDS_GC_SCOPE: bool = false $( || $t::NEEDS_GC_SCOPE )*;
 
             fn typecheck(
                 _engine: &Engine,
@@ -722,11 +743,11 @@ macro_rules! impl_wasm_params {
             }
 
 
-            #[inline]
+            #[inline(always)]
             fn store(
                 self,
                 _store: &mut AutoAssertNoGc<'_>,
-                _func_ty: &FuncType,
+                _func_ty: Option<&FuncType>,
                 _ptr: &mut MaybeUninit<Self::ValRawStorage>,
             ) -> Result<()> {
                 let ($($t,)*) = self;
@@ -737,8 +758,8 @@ macro_rules! impl_wasm_params {
                         bail!("attempt to pass cross-`Store` value to Wasm as function argument");
                     }
 
-                    if $t::valtype().is_ref() {
-                        let param_ty = _func_ty.param(_i).unwrap();
+                    if let Some(ty) = _func_ty && $t::valtype().is_ref() {
+                        let param_ty = ty.param(_i).unwrap();
                         let ref_ty = param_ty.unwrap_ref();
                         let heap_ty = ref_ty.heap_type();
                         if heap_ty.is_concrete() {

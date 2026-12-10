@@ -73,6 +73,9 @@ pub(crate) struct Elaborator<'a> {
     /// turn, which would be quadratic in the depth of the loop nest because
     /// `LoopAnalysis::is_in_loop` itself walks the loop tree.
     loop_stack_index: SecondaryMap<Loop, u32>,
+    /// Offscript: blocks per loop (`loop_blocks`), computed when the first
+    /// loop header is reached.
+    loop_block_counts: Option<SecondaryMap<Loop, u32>>,
     /// The current block into which we are elaborating.
     cur_block: Block,
     /// Values that opt rules have indicated should be rematerialized
@@ -139,6 +142,28 @@ struct LoopStackEntry {
     hoist_block: Block,
     /// The depth in the scope map.
     scope_depth: u32,
+    /// Offscript: the loop has more than `licm_max_loop_blocks()` blocks,
+    /// so nothing is hoisted out of it (see `Elaborator::loop_blocks`).
+    huge: bool,
+}
+
+/// The largest loop, in blocks, that loop-invariant values are hoisted out
+/// of (`OFFSCRIPT_LICM_MAX_LOOP_BLOCKS`; 0: no limit). A value hoisted out
+/// of a loop is live across the whole loop. In a loop of thousands of blocks
+/// that is a register or spill slot held for the whole body, and a function
+/// whose entire body is one such loop gets thousands of them: its unit-data
+/// addresses (immutable imported globals in a relocatable unit, each a load
+/// that every use shares) were all computed ahead of the loop, and the
+/// register allocator took 18 s on one 22,000-block function for 0.5 s with
+/// the same addresses as constants.
+fn licm_max_loop_blocks() -> u32 {
+    static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("OFFSCRIPT_LICM_MAX_LOOP_BLOCKS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(1024)
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -194,6 +219,7 @@ impl<'a> Elaborator<'a> {
             loop_stack: smallvec![],
             active_loop_depth: 0,
             loop_stack_index: SecondaryMap::with_default(NOT_ON_LOOP_STACK),
+            loop_block_counts: None,
             cur_block: Block::reserved_value(),
             remat_values,
             elab_stack: vec![],
@@ -222,6 +248,10 @@ impl<'a> Elaborator<'a> {
         // and loop depths will not match.
         if let Some(idom) = idom {
             if let Some(lp) = self.loop_analysis.is_loop_header(block) {
+                let huge = {
+                    let limit = licm_max_loop_blocks();
+                    limit != 0 && self.loop_blocks(lp) > limit
+                };
                 self.loop_stack.push(LoopStackEntry {
                     lp,
                     // Any code hoisted out of this loop will have code
@@ -230,6 +260,7 @@ impl<'a> Elaborator<'a> {
                     // level.
                     hoist_block: idom,
                     scope_depth: (self.value_to_elaborated_value.depth() - 1) as u32,
+                    huge,
                 });
 
                 debug_assert_eq!(self.loop_stack_index[lp], NOT_ON_LOOP_STACK);
@@ -255,6 +286,23 @@ impl<'a> Elaborator<'a> {
         );
 
         self.cur_block = block;
+    }
+
+    /// The number of blocks in `lp`, nested loops included; counted for
+    /// every loop on the first request.
+    fn loop_blocks(&mut self, lp: Loop) -> u32 {
+        if self.loop_block_counts.is_none() {
+            let mut counts: SecondaryMap<Loop, u32> = SecondaryMap::with_default(0);
+            for block in self.func.layout.blocks() {
+                let mut current = self.loop_analysis.innermost_loop(block);
+                while let Some(inner) = current {
+                    counts[inner] += 1;
+                    current = self.loop_analysis.loop_parent(inner);
+                }
+            }
+            self.loop_block_counts = Some(counts);
+        }
+        self.loop_block_counts.as_ref().unwrap()[lp]
     }
 
     /// Find the active loop depth for a new block.
@@ -642,6 +690,14 @@ impl<'a> Elaborator<'a> {
                         })
                         .max()
                         .unwrap_or(active_loop_depth.saturating_sub(1));
+                    // Offscript: nothing leaves a huge loop.
+                    let loop_hoist_level = match self.loop_stack[..active_loop_depth]
+                        .iter()
+                        .rposition(|loop_entry| loop_entry.huge)
+                    {
+                        Some(huge) => loop_hoist_level.max(huge + 1),
+                        None => loop_hoist_level,
+                    };
                     trace!(
                         " -> loop hoist level: {:?}; cur loop depth: {:?}, loop_stack: {:?}",
                         loop_hoist_level, active_loop_depth, self.loop_stack,

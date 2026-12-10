@@ -117,6 +117,10 @@ impl FuncTranslator {
 
         parse_function_body(validator, reader, &mut builder, environ)?;
 
+        // Offscript: before `finalize`, whose safepoint pass must see the
+        // hoisted loads' uses of GC references.
+        crate::func_environ::gc::hoist_loop_array_lengths(environ, &mut builder);
+
         builder.finalize(environ.target_config());
         crate::alias_region::debug_assert_all_mem_insts_have_alias_regions(func);
         log::trace!("translated Wasm to CLIF:\n{}", func.display());
@@ -372,6 +376,24 @@ fn validate_op_and_get_operand_types<'a>(
         }
         Some(&operand_types[..])
     });
+
+    // Offscript: casts compare their operand's validated type with the
+    // target in the validator's canonical form (`cast_facts.rs`).
+    if matches!(
+        op,
+        wasmparser::Operator::RefTestNonNull { .. }
+            | wasmparser::Operator::RefTestNullable { .. }
+            | wasmparser::Operator::RefCastNonNull { .. }
+            | wasmparser::Operator::RefCastNullable { .. }
+            | wasmparser::Operator::BrOnCast { .. }
+            | wasmparser::Operator::BrOnCastFail { .. }
+            | wasmparser::Operator::RefAsNonNull
+    ) {
+        environ.stacks.cast_facts.operand = match validator.get_operand_type(0) {
+            Some(Some(wasmparser::ValType::Ref(ty))) => Some(ty),
+            _ => None,
+        };
+    }
 
     validator.op(pos, &op)?;
 

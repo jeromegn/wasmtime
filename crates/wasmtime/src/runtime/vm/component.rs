@@ -621,6 +621,7 @@ impl ComponentInstance {
                 wasm_call: Some(wasm_call.into()),
                 array_call: array_call.into(),
                 type_index,
+                non_collecting: 0,
                 vmctx: vmctx.into(),
             };
         }
@@ -642,6 +643,7 @@ impl ComponentInstance {
                 wasm_call: Some(wasm_call.into()),
                 array_call: array_call.into(),
                 type_index,
+                non_collecting: 0,
                 vmctx: vmctx.into(),
             };
         }

@@ -596,6 +596,7 @@ impl ABIMachineSpec for Riscv64MachineDeps {
                 callee_pop_size: 0,
                 try_call_info: None,
                 patchable: false,
+                cold_saves: PRegSet::empty(),
             }),
         });
         insts

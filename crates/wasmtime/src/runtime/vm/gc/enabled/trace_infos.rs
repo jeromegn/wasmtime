@@ -42,7 +42,7 @@ impl TraceInfos {
         ty: &VMSharedTypeIndex,
         state: &'a GcStoreTraceState<'_>,
     ) -> Result<&'a TraceInfo> {
-        match self.trace_info_(ty, state) {
+        match self.trace_info_(ty, state)? {
             Some(info) => Ok(info),
             None => bail_bug!("failed to find trace information for {ty:?}"),
         }
@@ -52,24 +52,26 @@ impl TraceInfos {
         &mut self,
         ty: &VMSharedTypeIndex,
         state: &'a GcStoreTraceState<'_>,
-    ) -> Option<&'a TraceInfo> {
+    ) -> Result<Option<&'a TraceInfo>> {
         // Determine where the trace information for `ty` is stored. This lookup
         // is cached within `self.map` to avoid hitting `find_trace_info` too
         // often.
         let loc = match self.map.entry(*ty) {
             Entry::Occupied(e) => e.into_mut(),
-            Entry::Vacant(e) => e.insert(find_trace_info(ty, state)?),
+            Entry::Vacant(e) => {
+                let Some(loc) = find_trace_info(ty, state)? else {return Ok(None)};
+                e.insert(loc)
+            },
         };
 
         // Use `loc` to, relatively quickly, go to the trace information as
         // stored within `state`.
-        Some(match loc {
-            TraceInfoLoc::HostType(ty) => state.gc_host_alloc_types[ty].1.as_ref()?,
-            TraceInfoLoc::Module(module_id, ty) => state
-                .modules
-                .module_by_id(*module_id)?
-                .signatures()
-                .trace_info(*ty)?,
+        Ok(match loc {
+            TraceInfoLoc::HostType(ty) => state.gc_host_alloc_types[ty].1.as_ref(),
+            TraceInfoLoc::Module(module_id, ty) => {
+                let Some(module) = state.modules.module_by_id(*module_id) else {return Ok(None)};
+                module.signatures().trace_info(*ty)?
+            },
         })
     }
 }
@@ -80,18 +82,18 @@ impl TraceInfos {
 /// exactly trace information can be found. This is structured to notably be
 /// relatively cheap to compute but additionally require zero up-front compute
 /// in terms of instantiation or when a store is created.
-fn find_trace_info(ty: &VMSharedTypeIndex, state: &GcStoreTraceState<'_>) -> Option<TraceInfoLoc> {
+fn find_trace_info(ty: &VMSharedTypeIndex, state: &GcStoreTraceState<'_>) -> Result<Option<TraceInfoLoc>> {
     if state.gc_host_alloc_types.contains_key(ty) {
-        return Some(TraceInfoLoc::HostType(*ty));
+        return Ok(Some(TraceInfoLoc::HostType(*ty)));
     }
 
     // It's expected that most stores have a small number of modules, hence the
     // linear iteration here.
     for (id, module) in state.modules.all_modules() {
-        if let Some(module_ty) = module.signatures().shared_type_with_trace_info(*ty) {
-            return Some(TraceInfoLoc::Module(id, module_ty));
+        if let Some(module_ty) = module.signatures().shared_type_with_trace_info(*ty)? {
+            return Ok(Some(TraceInfoLoc::Module(id, module_ty)));
         }
     }
 
-    None
+    Ok(None)
 }

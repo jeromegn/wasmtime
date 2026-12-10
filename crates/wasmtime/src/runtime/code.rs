@@ -125,6 +125,13 @@ pub struct EngineCode {
 }
 
 impl EngineCode {
+    pub(crate) fn offscript_trap_source(&self) {
+        self.original_code.offscript_trap_source.store(true, core::sync::atomic::Ordering::Release);
+    }
+    pub(crate) fn offscript_trap_boundary(&self, tag: u32) {
+        self.original_code.offscript_trap_boundary.store(tag, core::sync::atomic::Ordering::Release);
+    }
+
     pub fn new(
         mmap: Arc<CodeMemory>,
         signatures: TypeCollection,
@@ -324,6 +331,21 @@ enum StoreCodeStorage {
 }
 
 impl StoreCode {
+    /// Whether this engine requires a store-specific copy of executable code.
+    /// Keep code selection for existing instances tied to allocation's policy.
+    #[inline]
+    fn needs_private_copy(engine: &Engine) -> bool {
+        #[cfg(feature = "debug")]
+        {
+            engine.tunables().debug_guest
+        }
+        #[cfg(not(feature = "debug"))]
+        {
+            let _ = engine;
+            false
+        }
+    }
+
     /// Create a new StoreCode for a given Store from a given
     /// EngineCode, given the engine's settings (tunables).
     pub fn new(engine: &Engine, engine_code: &Arc<EngineCode>) -> Result<Self> {
@@ -332,7 +354,7 @@ impl StoreCode {
         // of breakpoints (by code patching) independently in each
         // one.
         #[cfg(feature = "debug")]
-        let code = if engine.tunables().debug_guest {
+        let code = if Self::needs_private_copy(engine) {
             // TODO(#12104): we should be able to clone only `.text`;
             // this clones the whole image.
             let mut private_copy = engine_code.original_code.deep_clone(engine)?;
@@ -401,12 +423,19 @@ impl Drop for StoreCode {
     }
 }
 
-/// A wrapper for a Module together with a StoreCode. Allows fetching
-/// code pointers, ready to call.
+/// A wrapper for a Module together with its selected code memory. Allows
+/// fetching code pointers, ready to call.
 pub struct ModuleWithCode<'a> {
     module: &'a Module,
-    store_code: &'a StoreCode,
+    code_memory: &'a CodeMemory,
 }
+
+// Keep this transient view (and its nullable return value) at the original
+// two-pointer layout rather than returning a three-word module/text-slice pair.
+const _: () = {
+    assert!(core::mem::size_of::<ModuleWithCode<'_>>() == 2 * core::mem::size_of::<usize>());
+    assert!(core::mem::size_of::<Option<ModuleWithCode<'_>>>() == 2 * core::mem::size_of::<usize>());
+};
 
 impl<'a> ModuleWithCode<'a> {
     /// Find the StoreCode in a given store for a module and wrap it
@@ -416,11 +445,39 @@ impl<'a> ModuleWithCode<'a> {
         module: &'a Module,
     ) -> Option<ModuleWithCode<'a>> {
         let store_code = registry.store_code(module.engine_code())?;
-        Some(ModuleWithCode { module, store_code })
+        Some(Self::from_raw(module, store_code))
     }
 
     pub(crate) fn from_raw(module: &'a Module, store_code: &'a StoreCode) -> ModuleWithCode<'a> {
-        ModuleWithCode { module, store_code }
+        ModuleWithCode {
+            module,
+            code_memory: store_code.code_memory(),
+        }
+    }
+
+    /// Select code for a module already owned by an initialized Instance.
+    ///
+    /// Instance allocation registers its module with the store before any
+    /// funcref can be requested. When allocation's immutable policy uses shared
+    /// code, that instance's owned Module already pins the identical code bytes;
+    /// repeating the store's two registry lookups per ref.func is unnecessary.
+    /// Private debugging code must still be selected from the store registry.
+    pub(crate) fn for_instance(
+        registry: &'a ModuleRegistry,
+        module: &'a Module,
+    ) -> Option<ModuleWithCode<'a>> {
+        if StoreCode::needs_private_copy(module.engine()) {
+            return Self::in_store(registry, module);
+        }
+        let code_memory = module.engine_code().original_code.as_ref();
+        debug_assert_eq!(
+            registry
+                .store_code(module.engine_code())
+                .map(|code| code.text().as_ptr()),
+            Some(code_memory.text().as_ptr()),
+            "instance must own the module registered with its store",
+        );
+        Some(ModuleWithCode { module, code_memory })
     }
 
     /// Provide the Module wrapped in this tuple.
@@ -433,6 +490,13 @@ impl<'a> ModuleWithCode<'a> {
     #[inline]
     pub fn function(&self, key: FuncKey) -> &[u8] {
         let range = self.module.compiled_module().function_range(key);
-        &self.store_code.text()[range]
+        &self.code_memory.text()[range]
+    }
+
+    /// `function`, for a key that may have no compiled function.
+    #[inline]
+    pub fn try_function(&self, key: FuncKey) -> Option<&[u8]> {
+        let range = self.module.compiled_module().try_function_range(key)?;
+        Some(&self.code_memory.text()[range])
     }
 }

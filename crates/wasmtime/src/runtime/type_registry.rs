@@ -7,7 +7,7 @@ use crate::Engine;
 use crate::error::OutOfMemory;
 use crate::hash_map::HashMap;
 use crate::prelude::*;
-use crate::sync::RwLock;
+use crate::sync::{OnceLock, RwLock};
 use crate::vm::{GcRuntime, TraceInfo};
 use alloc::sync::Arc;
 use core::cell::Cell;
@@ -22,6 +22,7 @@ use core::{
         Ordering::{AcqRel, Acquire, Release},
     },
 };
+use foldhash::fast::RandomState as TypeHashState;
 use wasmtime_core::slab::{Id as SlabId, Slab};
 use wasmtime_environ::{
     EngineOrModuleTypeIndex, EntityRef, GcLayout, ModuleInternedTypeIndex, ModuleTypes, TypeTrace,
@@ -92,8 +93,12 @@ pub struct TypeCollection {
     rec_groups: TryVec<RecGroupEntry>,
     types: TryPrimaryMap<ModuleInternedTypeIndex, VMSharedTypeIndex>,
     trampolines: TrySecondaryMap<VMSharedTypeIndex, PackedOption<ModuleInternedTypeIndex>>,
+    trace_metadata: OnceLock<TraceMetadata>,
+}
+
+struct TraceMetadata {
     trace_info: TryPrimaryMap<ModuleInternedTypeIndex, Option<TraceInfo>>,
-    types_with_trace_info: HashMap<VMSharedTypeIndex, ModuleInternedTypeIndex>,
+    types_with_trace_info: HashMap<VMSharedTypeIndex, ModuleInternedTypeIndex, TypeHashState>,
 }
 
 impl Debug for TypeCollection {
@@ -103,14 +108,12 @@ impl Debug for TypeCollection {
             rec_groups,
             types,
             trampolines,
-            trace_info,
-            types_with_trace_info: _,
+            trace_metadata: _,
         } = self;
         f.debug_struct("TypeCollection")
             .field("rec_groups", rec_groups)
             .field("types", types)
             .field("trampolines", trampolines)
-            .field("trace_info", trace_info)
             .finish_non_exhaustive()
     }
 }
@@ -144,10 +147,10 @@ impl Engine {
         let gc_runtime = engine.gc_runtime().map(|rt| &**rt);
 
         // First, register these types in this engine's registry.
-        let (rec_groups, types, trace_info) = registry
+        let (rec_groups, types) = registry
             .0
             .write()
-            .register_module_types(gc_runtime, module_types)?;
+            .register_module_types(gc_runtime, module_types, module_types.offscript_author_gc)?;
 
         // Wrap rec_groups in an Undo guard so that if any of the
         // following fallible operations fail before we construct the
@@ -161,27 +164,40 @@ impl Engine {
             }
         });
 
-        // Build up the map of vm indices to module indices for when types have
-        // trace info associated with them.
-        let mut types_with_trace_info = TryHashMap::new();
-        for (module_ty, info) in trace_info.iter() {
-            if info.is_some() {
-                types_with_trace_info.insert(types[module_ty], module_ty)?;
-            }
-        }
-
         // Then build our map from each function type's engine index to the
         // module-index of its trampoline. Trampoline functions are queried by
         // module-index in a compiled module, and doing this engine-to-module
         // resolution now means we don't need to do it on the function call hot
         // path.
         let mut trampolines = TrySecondaryMap::with_capacity(types.len())?;
-        for (module_ty, module_trampoline_ty) in module_types.trampoline_types() {
-            let shared_ty = types[module_ty];
-            let trampoline_shared_ty = registry.trampoline_type(shared_ty);
-            trampolines
-                .insert(trampoline_shared_ty, Some(module_trampoline_ty).into())
-                .expect("reserved space");
+        trampolines.resize(types.len())?;
+        {
+            // One immutable registry snapshot for the whole module, rather
+            // than taking a read lock and growing a sparse map per signature.
+            // Live rec_groups above keep every referenced type registered.
+            let inner = registry.0.read();
+            for (module_ty, module_trampoline_ty) in module_types.trampoline_types() {
+                let shared_ty = types[module_ty];
+                inner.debug_assert_registered(shared_ty);
+                let trampoline_shared_ty = inner.type_to_trampoline.get(shared_ty)
+                    .and_then(|x| x.expand()).unwrap_or(shared_ty);
+                // The builder also registers each trampoline as its own
+                // trampoline. Skip duplicates only when its Engine ID agrees:
+                // equal ABIs in different recursion groups or shared domains
+                // may have distinct IDs and still need the general mapping.
+                if module_ty != module_trampoline_ty && trampoline_shared_ty == types[module_trampoline_ty] {
+                    debug_assert_eq!(module_types.trampoline_type(module_trampoline_ty), module_trampoline_ty);
+                    continue;
+                }
+                let value = Some(module_trampoline_ty).into();
+                if let Some(slot) = trampolines.get_mut(trampoline_shared_ty) {
+                    *slot = value;
+                } else {
+                    // An Engine can already contain unrelated modules. Their
+                    // IDs may put this module's types beyond its own length.
+                    trampolines.insert(trampoline_shared_ty, value)?;
+                }
+            }
         }
 
         // Finally, to ensure that no matter which API from which layer
@@ -202,8 +218,7 @@ impl Engine {
             rec_groups,
             types,
             trampolines,
-            trace_info,
-            types_with_trace_info: types_with_trace_info.into(),
+            trace_metadata: OnceLock::new(),
         })
     }
 }
@@ -244,8 +259,8 @@ impl TypeCollection {
     /// Returns the `TraceInfo`, if any, for the `index` provided.
     #[inline]
     #[cfg(feature = "gc")]
-    pub fn trace_info(&self, index: ModuleInternedTypeIndex) -> Option<&TraceInfo> {
-        self.trace_info.get(index).and_then(|s| s.as_ref())
+    pub fn trace_info(&self, index: ModuleInternedTypeIndex) -> Result<Option<&TraceInfo>, OutOfMemory> {
+        Ok(self.trace_metadata()?.trace_info.get(index).and_then(|s| s.as_ref()))
     }
 
     /// If `index` has `TraceInfo` associated with it then the corresponding
@@ -254,8 +269,37 @@ impl TypeCollection {
     pub fn shared_type_with_trace_info(
         &self,
         index: VMSharedTypeIndex,
-    ) -> Option<ModuleInternedTypeIndex> {
-        self.types_with_trace_info.get(&index).copied()
+    ) -> Result<Option<ModuleInternedTypeIndex>, OutOfMemory> {
+        Ok(self.trace_metadata()?.types_with_trace_info.get(&index).copied())
+    }
+
+    // A loaded module need not collect. Keep this immutable, module-owned
+    // tracing index absent until a collector actually needs it. Registration
+    // owns all referenced layouts for the TypeCollection's lifetime.
+    fn trace_metadata(&self) -> Result<&TraceMetadata, OutOfMemory> {
+        self.trace_metadata.get_or_try_init(|| self.build_trace_metadata())
+    }
+
+    /// Complete fallible native allocations before a moving collection starts.
+    pub(crate) fn prepare_trace_metadata(&self) -> Result<(), OutOfMemory> {
+        self.trace_metadata().map(|_| ())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn build_trace_metadata(&self) -> Result<TraceMetadata, OutOfMemory> {
+        let registry = self.engine.signatures().0.read();
+        let mut trace_info = TryPrimaryMap::new();
+        trace_info.reserve(self.types.len())?;
+        let mut reverse = TryHashMap::with_hasher(TypeHashState::default());
+        for (module_ty, shared_ty) in self.types.iter() {
+            let info = registry.type_to_gc_layout.get(*shared_ty)
+                .and_then(|layout| layout.as_ref()).map(TraceInfo::new);
+            if info.is_some() { reverse.insert(*shared_ty, module_ty)?; }
+            let index = trace_info.push(info).expect("reserved capacity");
+            debug_assert_eq!(index, module_ty);
+        }
+        Ok(TraceMetadata {trace_info, types_with_trace_info: reverse.into()})
     }
 }
 
@@ -395,6 +439,11 @@ impl Hash for RegisteredType {
 }
 
 impl RegisteredType {
+    /// Scalar adapters declare a standalone final function signature.
+    pub(crate) fn offscript_plain_signature(&self)->bool {
+        self.entry.0.hash_consing_key.types.len()==1 && self.ty.is_final && self.ty.supertype.is_none()
+    }
+
     /// Constructs a new `RegisteredType`, registering the given type with the
     /// engine's `TypeRegistry`.
     pub fn new(engine: &Engine, ty: WasmSubType) -> Result<RegisteredType, OutOfMemory> {
@@ -547,6 +596,7 @@ impl Debug for RecGroupEntry {
 struct RecGroupEntryInner {
     /// The Wasm rec group, canonicalized for hash consing.
     hash_consing_key: WasmRecGroup,
+    author_gc: bool,
 
     /// The shared type indices for each type in this rec group.
     shared_type_indices: Box<[VMSharedTypeIndex]>,
@@ -589,6 +639,15 @@ impl Borrow<WasmRecGroup> for RecGroupEntry {
     }
 }
 
+impl Borrow<[WasmSubType]> for RecGroupEntry {
+    #[inline]
+    fn borrow(&self) -> &[WasmSubType] {
+        // WasmRecGroup's derived Hash/Eq forward to this sole slice field,
+        // including its length and the order of recursion-group members.
+        &self.0.hash_consing_key.types
+    }
+}
+
 impl RecGroupEntry {
     /// Allocate a new, default `RecGroupEntryInner`.
     ///
@@ -596,6 +655,7 @@ impl RecGroupEntry {
     fn new_inner() -> Result<Arc<RecGroupEntryInner>, OutOfMemory> {
         try_new(RecGroupEntryInner {
             hash_consing_key: Default::default(),
+            author_gc: false,
             shared_type_indices: Default::default(),
             registrations: AtomicUsize::new(0),
             unregistered: AtomicBool::new(false),
@@ -608,11 +668,13 @@ impl RecGroupEntry {
         mut inner: Arc<RecGroupEntryInner>,
         key: WasmRecGroup,
         shared_types: Box<[VMSharedTypeIndex]>,
+        author_domain: bool,
     ) -> Self {
         debug_assert!(key.is_canonicalized_for_hash_consing());
 
         let RecGroupEntryInner {
             hash_consing_key,
+            author_gc,
             shared_type_indices,
             registrations: _,
             unregistered: _,
@@ -623,6 +685,7 @@ impl RecGroupEntry {
 
         debug_assert!(hash_consing_key.types.is_empty());
         *hash_consing_key = key;
+        *author_gc = author_domain;
 
         RecGroupEntry(inner)
     }
@@ -653,7 +716,13 @@ struct TypeRegistryInner {
     // registered. Before registering new rec groups, we first check this map to
     // see if we've already registered an identical rec group that we should
     // reuse instead.
-    hash_consing_map: TryHashSet<RecGroupEntry>,
+    // Loading cached modules hashes every member of each recursion group.
+    // Use a per-table randomized fast hasher rather than SipHash for these
+    // structural keys. Full structural equality still determines identity;
+    // the table and its seed live only as long as this engine's registry.
+    hash_consing_map: TryHashSet<RecGroupEntry, TypeHashState>,
+    // Author GC types share structurally with each other, never with the JS runtime.
+    author_gc_map: Option<TryHashSet<RecGroupEntry, TypeHashState>>,
 
     // A map from `VMSharedTypeIndex::bits()` to the type index's associated
     // Wasm type.
@@ -710,6 +779,14 @@ struct TypeRegistryInner {
 }
 
 impl TypeRegistryInner {
+    #[inline(always)]
+    fn rec_group_map(&self,author:bool)->&TryHashSet<RecGroupEntry,TypeHashState> {
+        if author {self.author_gc_map.as_ref().expect("author map prepared before registration")}else{&self.hash_consing_map}
+    }
+    #[inline(always)]
+    fn rec_group_map_mut(&mut self,author:bool)->&mut TryHashSet<RecGroupEntry,TypeHashState> {
+        if author {self.author_gc_map.as_mut().expect("registered author group map")}else{&mut self.hash_consing_map}
+    }
     #[inline]
     #[track_caller]
     fn debug_assert_registered(&self, index: VMSharedTypeIndex) {
@@ -745,15 +822,18 @@ impl TypeRegistryInner {
         &mut self,
         gc_runtime: Option<&dyn GcRuntime>,
         types: &ModuleTypes,
+        author_gc: bool,
     ) -> Result<
         (
             TryVec<RecGroupEntry>,
             TryPrimaryMap<ModuleInternedTypeIndex, VMSharedTypeIndex>,
-            TryPrimaryMap<ModuleInternedTypeIndex, Option<TraceInfo>>,
         ),
         OutOfMemory,
     > {
         log::trace!("Start registering module types");
+        // Prepare once, only for a module that opted into the author GC domain.
+        // Ordinary groups then use the original hash-cons lookup directly.
+        if author_gc {self.author_gc_map.get_or_insert_with(Default::default);}
 
         // The engine's type registry entries for these module types.
         let mut entries = TryVec::new();
@@ -761,14 +841,12 @@ impl TypeRegistryInner {
         // The map from a module type index to an engine type index for these
         // module types.
         let mut map = TryPrimaryMap::<ModuleInternedTypeIndex, VMSharedTypeIndex>::new();
-        let mut trace_info = TryPrimaryMap::new();
-
         if let Err(e) = self.register_module_types_impl(
             gc_runtime,
             types,
+            author_gc,
             &mut entries,
             &mut map,
-            &mut trace_info,
         ) {
             for entry in entries {
                 if entry.decref("register_module_types cleanup") {
@@ -780,27 +858,35 @@ impl TypeRegistryInner {
 
         log::trace!("End registering module types");
 
-        Ok((entries, map, trace_info))
+        Ok((entries, map))
     }
 
     fn register_module_types_impl(
         &mut self,
         gc_runtime: Option<&dyn GcRuntime>,
         types: &ModuleTypes,
+        author_gc: bool,
         entries: &mut TryVec<RecGroupEntry>,
         map: &mut TryPrimaryMap<ModuleInternedTypeIndex, VMSharedTypeIndex>,
-        trace_info: &mut TryPrimaryMap<ModuleInternedTypeIndex, Option<TraceInfo>>,
     ) -> Result<(), OutOfMemory> {
         entries.reserve(types.rec_groups().len())?;
         map.reserve(types.wasm_types().len())?;
-        trace_info.reserve(types.wasm_types().len())?;
 
         for (_rec_group_index, module_group) in types.rec_groups() {
+            let original_singleton = (iter_entity_range(module_group.clone()).len() == 1)
+                .then(|| &types[module_group.start]);
             let entry = self.register_rec_group(
                 gc_runtime,
+                author_gc && iter_entity_range(module_group.clone()).any(|i| matches!(types[i].composite_type.inner, wasmtime_environ::WasmCompositeInnerType::Struct(_) | wasmtime_environ::WasmCompositeInnerType::Array(_))),
                 map,
                 module_group.clone(),
+                original_singleton,
                 iter_entity_range(module_group.clone()).map(|ty| types[ty].try_clone()),
+                || {
+                    iter_entity_range(module_group.clone())
+                        .map(|ty| Ok((ty, types[ty].try_clone()?)))
+                        .try_collect()
+                },
             )?;
 
             // Update the module-to-engine map with this rec group's
@@ -810,14 +896,6 @@ impl TypeRegistryInner {
             {
                 let module_ty2 = map.push(*engine_ty).expect("reserved capacity");
                 assert_eq!(module_ty, module_ty2);
-
-                let info = self
-                    .type_to_gc_layout
-                    .get(*engine_ty)
-                    .and_then(|l| l.as_ref())
-                    .map(TraceInfo::new);
-                let module_ty3 = trace_info.push(info).expect("reserved capacity");
-                assert_eq!(module_ty, module_ty3);
             }
 
             entries.push(entry).expect("reserved capacity");
@@ -847,57 +925,88 @@ impl TypeRegistryInner {
     ///   group. This is used to determine which type references inside this rec
     ///   group are inter- vs intra-group.
     ///
+    /// * `original_singleton`: When supplied, this must be the original sole
+    ///   type yielded by `types`. A key with no indexed type references can be
+    ///   borrowed directly because canonicalization would leave it unchanged.
+    ///
     /// * `types`: The types defined within this rec group. Must have the same
     ///   length as `range`.
+    /// * `non_canon_types`: Produces the original types and their module indices
+    ///   for runtime canonicalization, but only if registration misses.
     ///
     /// The returned entry will have already had its reference count incremented
     /// on behalf of callers.
     fn register_rec_group(
         &mut self,
         gc_runtime: Option<&dyn GcRuntime>,
+        author_gc: bool,
         map: &TryPrimaryMap<ModuleInternedTypeIndex, VMSharedTypeIndex>,
         range: Range<ModuleInternedTypeIndex>,
+        original_singleton: Option<&WasmSubType>,
         types: impl ExactSizeIterator<Item = Result<WasmSubType, OutOfMemory>>,
+        non_canon_types: impl FnOnce() -> Result<
+            TryVec<(ModuleInternedTypeIndex, WasmSubType)>,
+            OutOfMemory,
+        >,
     ) -> Result<RecGroupEntry, OutOfMemory> {
         log::trace!("registering rec group of length {}", types.len());
         debug_assert_eq!(iter_entity_range(range.clone()).len(), types.len());
+        debug_assert!(original_singleton.is_none() || types.len() == 1);
 
         // We need two different canonicalization of this rec group: one for
         // hash-consing and another for runtime usage within this
         // engine. However, we only need the latter if this is a new rec group
-        // that hasn't been registered before. Therefore, we only eagerly create
-        // the hash-consing canonicalized version, and while we lazily
-        // canonicalize for runtime usage in this engine, we must still eagerly
-        // clone and set aside the original, non-canonicalized types for that
-        // potential engine canonicalization eventuality.
-        let mut non_canon_types = TryVec::with_capacity(types.len())?;
-        let hash_consing_key = WasmRecGroup {
-            types: types
-                .zip(iter_entity_range(range.clone()))
-                .map(|(ty, module_index)| {
-                    let mut ty = ty?;
-                    non_canon_types
-                        .push((module_index, ty.try_clone()?))
-                        .expect("reserved capacity");
-                    ty.canonicalize_for_hash_consing(range.clone(), &mut |idx| {
-                        debug_assert!(idx < range.clone().start);
-                        map[idx]
-                    });
-                    Ok(ty)
-                })
-                .try_collect::<Box<[_]>, OutOfMemory>()?,
+        // that hasn't been registered before. Borrow the originals until the
+        // lookup completes, so a hit needs neither a second deep copy of the
+        // types nor a temporary vector to hold that copy. In particular, unique
+        // modules can share most of their types with already-loaded modules.
+        // A singleton needs no heap allocation for the key's outer slice on a
+        // hit. This scratch enum is local to registration; retained entries and
+        // the hash table's element layout remain unchanged.
+        enum Key<'a> {
+            Borrowed(&'a WasmSubType),
+            Singleton(WasmSubType),
+            Multiple(Box<[WasmSubType]>),
+        }
+        let mut canonical_types = types.map(|ty| {
+            let mut ty = ty?;
+            ty.canonicalize_for_hash_consing(range.clone(), &mut |idx| {
+                debug_assert!(idx < range.start);
+                map[idx]
+            });
+            Ok(ty)
+        });
+        // TypeTrace covers supertypes and all nested concrete type references.
+        // Reject every indexed reference, regardless of its index domain. With
+        // none, hash-cons canonicalization is the identity operation, so borrow
+        // the exact existing key without copying its signature/field buffer.
+        // This is a transient borrow of ModuleTypes, not a registry cache.
+        let key = if let Some(ty) = original_singleton
+            .filter(|ty| ty.trace::<_, ()>(&mut |_| Err(())).is_ok())
+        {
+            Key::Borrowed(ty)
+        } else if canonical_types.len() == 1 {
+            Key::Singleton(canonical_types.next().unwrap()?)
+        } else {
+            Key::Multiple(canonical_types.try_collect::<Box<[_]>, OutOfMemory>()?)
+        };
+        let key_types: &[WasmSubType] = match &key {
+            Key::Borrowed(ty) => core::slice::from_ref(*ty),
+            Key::Singleton(ty) => core::slice::from_ref(ty),
+            Key::Multiple(types) => types,
         };
 
         // Any references in the hash-consing key to types outside of this rec
         // group may only be to fully-registered types.
         if cfg!(debug_assertions) {
-            hash_consing_key
-                .trace_engine_indices::<_, ()>(&mut |index| Ok(self.debug_assert_registered(index)))
-                .unwrap();
+            for ty in key_types {
+                ty.trace_engine_indices::<_, ()>(&mut |index| Ok(self.debug_assert_registered(index)))
+                    .unwrap();
+            }
         }
 
         // If we've already registered this rec group before, reuse it.
-        if let Some(entry) = self.hash_consing_map.get(&hash_consing_key) {
+        if let Some(entry) = self.rec_group_map(author_gc).get(key_types) {
             log::trace!("hash-consing map hit: reusing {entry:?}");
             assert_eq!(entry.0.unregistered.load(Acquire), false);
             self.debug_assert_all_registered(entry);
@@ -905,7 +1014,19 @@ impl TypeRegistryInner {
             Ok(entry.clone())
         } else {
             log::trace!("hash-consing map miss: making new registration");
-            self.register_new_rec_group(gc_runtime, map, range, hash_consing_key, non_canon_types)
+            let hash_consing_key = WasmRecGroup {
+                types: match key {
+                    Key::Borrowed(ty) => try_new::<Box<_>>([ty.try_clone()?])?,
+                    Key::Singleton(ty) => try_new::<Box<_>>([ty])?,
+                    Key::Multiple(types) => types,
+                },
+            };
+            // Keep the original module reference domain for runtime
+            // canonicalization. All fallible copies happen before registration
+            // mutates the registry, just as on the previous eager-copy path.
+            let non_canon_types = non_canon_types()?;
+            debug_assert_eq!(non_canon_types.len(), iter_entity_range(range.clone()).len());
+            self.register_new_rec_group(gc_runtime, author_gc, map, range, hash_consing_key, non_canon_types)
         }
     }
 
@@ -913,13 +1034,14 @@ impl TypeRegistryInner {
     fn register_new_rec_group(
         &mut self,
         gc_runtime: Option<&(dyn GcRuntime + 'static)>,
+        author_gc: bool,
         map: &TryPrimaryMap<ModuleInternedTypeIndex, VMSharedTypeIndex>,
         range: Range<ModuleInternedTypeIndex>,
         hash_consing_key: WasmRecGroup,
         mut non_canon_types: TryVec<(ModuleInternedTypeIndex, WasmSubType)>,
     ) -> Result<RecGroupEntry, OutOfMemory> {
         debug_assert!(hash_consing_key.is_canonicalized_for_hash_consing());
-        debug_assert_eq!(self.hash_consing_map.contains(&hash_consing_key), false);
+        debug_assert_eq!(self.rec_group_map(author_gc).contains(&hash_consing_key), false);
 
         // XXX: Do not write new entries to `self` or its arenas in this block
         // of code, as we will not rollback those changes on OOM.
@@ -927,7 +1049,7 @@ impl TypeRegistryInner {
             // First, pre-allocate capacity in our arenas for this rec group, as
             // much as possible.
             let num_types = non_canon_types.len();
-            self.reserve_capacity_for_rec_group(num_types)?;
+            self.reserve_capacity_for_rec_group(num_types, author_gc)?;
             let mut shared_type_indices = TryVec::new();
             shared_type_indices.reserve_exact(num_types)?;
             let entry_inner = RecGroupEntry::new_inner()?;
@@ -937,7 +1059,7 @@ impl TypeRegistryInner {
                 self.assign_shared_type_indices(&non_canon_types, shared_type_indices);
 
             // Initialize the rec group entry, now that we have all its parts.
-            RecGroupEntry::init(entry_inner, hash_consing_key, shared_type_indices)
+            RecGroupEntry::init(entry_inner, hash_consing_key, shared_type_indices, author_gc)
         };
 
         // XXX: From the creation of the `Undo` and afterwards, we can write to
@@ -970,7 +1092,7 @@ impl TypeRegistryInner {
         registry.insert_entry_trampolines(gc_runtime, &entry)?;
         registry.insert_entry_gc_layouts(gc_runtime, &entry)?;
 
-        let is_new_entry = registry.hash_consing_map.insert(entry.clone())?;
+        let is_new_entry = registry.rec_group_map_mut(author_gc).insert(entry.clone())?;
         debug_assert!(is_new_entry);
 
         // We successfully registered the rec group! Commit our changes,
@@ -1001,7 +1123,7 @@ impl TypeRegistryInner {
 
         // Perform the removals in the opposite order as the insertions in
         // `register_new_rec_group`.
-        self.hash_consing_map.remove(&entry.0.hash_consing_key);
+        self.rec_group_map_mut(entry.0.author_gc).remove(&entry.0.hash_consing_key);
         self.remove_entry_gc_layouts(&entry);
         self.remove_entry_trampolines(&entry);
         self.remove_entry_supertypes(&entry);
@@ -1219,7 +1341,7 @@ impl TypeRegistryInner {
             let sub_ty = self.types[id].as_ref().unwrap();
             assert!(!sub_ty.composite_type.shared);
 
-            let gc_layout = match &sub_ty.composite_type.inner {
+            let mut gc_layout: GcLayout = match &sub_ty.composite_type.inner {
                 wasmtime_environ::WasmCompositeInnerType::Func(_) => continue,
                 wasmtime_environ::WasmCompositeInnerType::Array(a) => {
                     gc_runtime.layouts().array_layout(a).into()
@@ -1232,6 +1354,8 @@ impl TypeRegistryInner {
                 }
                 wasmtime_environ::WasmCompositeInnerType::Cont(_) => continue, // FIXME: #10248 stack switching support.
             };
+
+            if entry.0.author_gc {gc_layout=gc_layout.offscript_author_wrapper()?;}
 
             debug_assert!(self.type_to_gc_layout.capacity() <= self.types.capacity());
             if self.type_to_gc_layout.capacity() < self.types.capacity() {
@@ -1325,13 +1449,14 @@ impl TypeRegistryInner {
 
     /// Pre-allocate capacity for a rec group of size `num_types` in our various
     /// arenas.
-    fn reserve_capacity_for_rec_group(&mut self, num_types: usize) -> Result<(), OutOfMemory> {
+    fn reserve_capacity_for_rec_group(&mut self, num_types: usize, author_gc: bool) -> Result<(), OutOfMemory> {
         log::trace!("Reserving capacity for rec group of {num_types} types");
 
         // NB: Destructure to make sure we are considering every field in
         // `self`.
         let TypeRegistryInner {
             hash_consing_map,
+            author_gc_map,
             types,
             type_to_rec_group,
             drop_stack,
@@ -1349,7 +1474,7 @@ impl TypeRegistryInner {
         // This map contains rec groups, not types, so only reserve space for
         // one additional entry.
         log::trace!("    hash_consing_map.reserve(1)");
-        hash_consing_map.reserve(1)?;
+        (if author_gc {author_gc_map.as_mut().expect("author map prepared before reservation")} else {hash_consing_map}).reserve(1)?;
 
         log::trace!("    types.reserve({num_types})");
         types.reserve(num_types)?;
@@ -1465,7 +1590,9 @@ impl TypeRegistryInner {
         let range = ModuleInternedTypeIndex::from_bits(u32::MAX - 1)
             ..ModuleInternedTypeIndex::from_bits(u32::MAX);
 
-        self.register_rec_group(gc_runtime, &map, range, iter::once(Ok(ty)))
+        self.register_rec_group(gc_runtime, false, &map, range.clone(), None, iter::once(ty.try_clone()), || {
+            iter::once(Ok((range.start, ty))).try_collect()
+        })
     }
 
     /// Unregister all of a type collection's rec groups.
@@ -1658,6 +1785,7 @@ impl Drop for TypeRegistryInner {
     fn drop(&mut self) {
         let TypeRegistryInner {
             hash_consing_map,
+            author_gc_map,
             types,
             type_to_rec_group,
             type_to_supertypes,
@@ -1667,7 +1795,7 @@ impl Drop for TypeRegistryInner {
             draining_drop_stack: _,
         } = self;
         assert!(
-            hash_consing_map.is_empty(),
+            hash_consing_map.is_empty() && author_gc_map.as_ref().is_none_or(|map|map.is_empty()),
             "type registry not empty: hash consing map is not empty: {hash_consing_map:#?}"
         );
         assert!(

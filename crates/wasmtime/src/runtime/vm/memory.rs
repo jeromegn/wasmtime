@@ -75,6 +75,7 @@
 //! they should be merged together.
 
 use crate::Engine;
+use crate::runtime::offscript_quota::ResourceCharge;
 use crate::prelude::*;
 use crate::runtime::store::StoreResourceLimiter;
 use crate::runtime::vm::vmcontext::VMMemoryDefinition;
@@ -237,6 +238,10 @@ pub enum Memory {
 }
 
 impl Memory {
+    pub fn offscript_growth_generation(&self) -> u64 {
+        match self { Self::Local(m) => m.offscript_growth_generation, Self::Shared(_) => 0 }
+    }
+
     /// Create a new dynamic (movable) memory instance for the specified plan.
     pub async fn new_dynamic(
         ty: &wasmtime_environ::Memory,
@@ -249,9 +254,10 @@ impl Memory {
         let (minimum, maximum) = Self::limit_new(ty, limiter).await?;
         let tunables = engine.tunables();
         let memory_tunables = MemoryTunables::new(tunables, kind);
+        let quota = ResourceCharge::allocate(0,minimum)?;
         let allocation = creator.new_memory(ty, &memory_tunables, minimum, maximum)?;
 
-        let memory = LocalMemory::new(ty, &memory_tunables, allocation, memory_image)?;
+        let memory = LocalMemory::new(ty, &memory_tunables, allocation, memory_image, quota)?;
         Ok(if ty.shared {
             Memory::Shared(SharedMemory::wrap(engine, ty, memory)?)
         } else {
@@ -270,6 +276,7 @@ impl Memory {
         limiter: Option<&mut StoreResourceLimiter<'_>>,
     ) -> Result<Self> {
         let (minimum, maximum) = Self::limit_new(ty, limiter).await?;
+        let quota = ResourceCharge::allocate(0,minimum)?;
         let pooled_memory = StaticMemory::new(base, base_capacity, minimum, maximum)?;
         let allocation = try_new::<Box<_>>(pooled_memory)?;
 
@@ -277,10 +284,11 @@ impl Memory {
         // `LocalMemory` structure created, notably we already have
         // `memory_image` and regardless of configuration settings this memory
         // can't move its base pointer since it's a fixed allocation.
-        let mut memory = LocalMemory::new(ty, memory_tunables, allocation, None)?;
+        let mut memory = LocalMemory::new(ty, memory_tunables, allocation, None, quota)?;
         assert!(memory.memory_image.is_none());
         memory.memory_image = Some(memory_image);
         memory.memory_may_move = false;
+        memory.offscript_pooled = true;
 
         Ok(if ty.shared {
             // FIXME(#4244): not supported with the pooling allocator (which
@@ -419,11 +427,73 @@ impl Memory {
     ) -> Result<Option<usize>, Error> {
         let result = match self {
             Memory::Local(mem) => mem.grow(delta_pages, limiter).await?,
-            Memory::Shared(mem) => mem.grow(delta_pages)?,
+            Memory::Shared(mem) => {
+                #[cfg(feature="threads")]
+                {mem.offscript_grow(delta_pages,limiter).await?}
+                #[cfg(not(feature="threads"))]
+                {mem.grow(delta_pages)?}
+            },
         };
         match result {
             Some((old, _new)) => Ok(Some(old)),
             None => Ok(None),
+        }
+    }
+
+    /// Discard whole unused pages without changing the mapping or logical size.
+    /// Returns bytes submitted for discard, not a measurement of resident pages.
+    /// Raw/custom allocations and unsupported platforms are left untouched.
+    pub(crate) fn discard_unused_pages(&mut self, range: Range<usize>) -> Result<usize> {
+        #[cfg(all(target_os = "linux", has_virtual_memory))]
+        {
+            let Self::Local(memory) = self else {
+                return Ok(0);
+            };
+            let MemoryBase::Mmap(base) = memory.alloc.base() else {
+                return Ok(0);
+            };
+            // MADV_DONTNEED restores a file mapping's original contents. Only
+            // anonymous heaps with no initialization image are eligible here
+            // (Offscript: and with no file range mapped into them).
+            if memory
+                .memory_image
+                .as_ref()
+                .is_some_and(|image| image.has_image())
+                || !memory.offscript_file_ranges.0.is_empty()
+            {
+                return Ok(0);
+            }
+            ensure!(
+                range.start <= range.end && range.end <= memory.byte_size(),
+                "discard range outside memory"
+            );
+            let page = crate::runtime::vm::host_page_size();
+            let start = range.start.div_ceil(page) * page;
+            let end = range.end / page * page;
+            if start >= end {
+                return Ok(0);
+            }
+            ensure!(
+                base.as_mut_ptr() as usize % page == 0,
+                "unaligned memory mapping"
+            );
+            // SAFETY: the unique memory borrow excludes accesses while discarding.
+            // The checked, page-aligned range is wholly inside this mmap and
+            // the caller has designated its contents as unused. The mapping
+            // stays readable/writable and future accesses receive zero pages.
+            unsafe {
+                rustix::mm::madvise(
+                    base.as_mut_ptr().add(start).cast(),
+                    end - start,
+                    rustix::mm::Advice::LinuxDontNeed,
+                )?;
+            }
+            return Ok(end - start);
+        }
+        #[cfg(not(all(target_os = "linux", has_virtual_memory)))]
+        {
+            let _ = range;
+            Ok(0)
         }
     }
 
@@ -447,6 +517,37 @@ impl Memory {
         match self {
             Memory::Local(mem) => mem.unwrap_static_image(),
             Memory::Shared(_) => panic!("expected a local memory"),
+        }
+    }
+
+    /// Offscript: see `LocalMemory::offscript_map_file_private`; a shared
+    /// memory never maps files.
+    ///
+    /// # Safety
+    ///
+    /// As for `LocalMemory::offscript_map_file_private`.
+    #[cfg(all(has_native_signals, has_virtual_memory, target_os = "linux", feature = "std"))]
+    pub unsafe fn offscript_map_file_private(
+        &mut self,
+        offset: usize,
+        fd: i32,
+        file_offset: u64,
+        len: usize,
+    ) -> Result<Result<(), &'static str>> {
+        match self {
+            // SAFETY: forwarded to the caller.
+            Memory::Local(memory) => unsafe {
+                memory.offscript_map_file_private(offset, fd, file_offset, len)
+            },
+            Memory::Shared(_) => Ok(Err("shared memory")),
+        }
+    }
+
+    /// Offscript: see `LocalMemory::offscript_file_map_damaged`.
+    pub fn offscript_file_map_damaged(&self) -> bool {
+        match self {
+            Memory::Local(memory) => memory.offscript_file_map_damaged(),
+            Memory::Shared(_) => false,
         }
     }
 
@@ -534,6 +635,16 @@ impl Memory {
 /// the implementation basis for a `SharedMemory` behind an `RwLock` for
 /// example.
 pub struct LocalMemory {
+    // Includes successful grow(0), whose byte length cannot reveal a change.
+    offscript_growth_generation: u64,
+    offscript_quota: Option<ResourceCharge>,
+    /// Offscript: registered file ranges mapped into this memory. Declared
+    /// first so it is dropped (unregistered) before `alloc` unmaps them.
+    offscript_file_ranges: OffscriptFileRanges,
+    /// Offscript: a pooled slot is reset for reuse by `madvise`, which on a
+    /// private file mapping would bring the file back instead of zeros, so
+    /// pooled memories never map files.
+    offscript_pooled: bool,
     alloc: Box<dyn RuntimeLinearMemory>,
     ty: wasmtime_environ::Memory,
     memory_may_move: bool,
@@ -551,6 +662,7 @@ impl LocalMemory {
         memory_tunables: &MemoryTunables<'_>,
         alloc: Box<dyn RuntimeLinearMemory>,
         memory_image: Option<&Arc<MemoryImage>>,
+        quota: Option<ResourceCharge>,
     ) -> Result<LocalMemory> {
         // If a memory image was specified, try to create the MemoryImageSlot on
         // top of our mmap.
@@ -585,6 +697,10 @@ impl LocalMemory {
             None => None,
         };
         Ok(LocalMemory {
+            offscript_growth_generation: 0,
+            offscript_quota: quota,
+            offscript_file_ranges: OffscriptFileRanges::default(),
+            offscript_pooled: false,
             ty: *ty,
             alloc,
             memory_may_move: ty.memory_may_move(memory_tunables),
@@ -613,6 +729,8 @@ impl LocalMemory {
 
         // Wasm spec: when growing by 0 pages, always return the current size.
         if delta_pages == 0 {
+            self.offscript_growth_generation = self.offscript_growth_generation.wrapping_add(1);
+            if !self.ty.shared {if let Some(charge)=&self.offscript_quota {charge.grew();}}
             return Ok(Some((old_byte_size, old_byte_size)));
         }
 
@@ -657,6 +775,11 @@ impl LocalMemory {
                 return Ok(None);
             }
         }
+
+        let growth = match &self.offscript_quota {
+            Some(quota) => match quota.grow(new_byte_size) {Ok(g)=>Some(g),Err(_)=>return Ok(None)},
+            None=>None,
+        };
 
         // Save the original base pointer to assert the invariant that growth up
         // to the byte capacity never relocates the base pointer.
@@ -711,7 +834,15 @@ impl LocalMemory {
                 if required_to_not_move_memory {
                     assert_eq!(base_ptr_before, self.alloc.base().as_mut_ptr());
                 }
+                // Offscript: a moved memory copied its mapped ranges into
+                // anonymous memory; the old mappings are gone.
+                if base_ptr_before != self.alloc.base().as_mut_ptr() {
+                    self.offscript_file_ranges = OffscriptFileRanges::default();
+                }
 
+                if let Some(growth)=growth {self.offscript_quota.as_mut().unwrap().commit(growth);}
+                self.offscript_growth_generation = self.offscript_growth_generation.wrapping_add(1);
+            if !self.ty.shared {if let Some(charge)=&self.offscript_quota {charge.grew();}}
                 Ok(Some((old_byte_size, new_byte_size)))
             }
             Err(e) => {
@@ -761,6 +892,122 @@ impl LocalMemory {
     #[cfg(feature = "pooling-allocator")]
     pub fn unwrap_static_image(self) -> MemoryImageSlot {
         self.memory_image.unwrap()
+    }
+
+    /// Offscript: maps `len` bytes of `fd` from `file_offset` over this
+    /// memory's bytes `offset..offset + len`, `MAP_PRIVATE | MAP_FIXED`, so
+    /// the pages are read from the page cache and copied only when written.
+    ///
+    /// Returns `Ok(false)` without mapping when the platform, this memory or
+    /// the arguments do not allow it: not Linux, a pooled or shared memory,
+    /// an offset, file offset or length that is not host-page-aligned, a
+    /// range beyond the accessible bytes or beyond the file's end, or a full
+    /// registry. The caller then copies the bytes in itself. After a
+    /// `false` the range's contents are unspecified (unchanged or zero).
+    ///
+    /// # Safety
+    ///
+    /// The file must not be modified in place while the memory lives: pages
+    /// not yet copied show the file's current contents. A truncation is
+    /// survived (zero pages, counted by `offscript_file_map_faults`).
+    #[cfg(all(has_native_signals, has_virtual_memory, target_os = "linux", feature = "std"))]
+    pub unsafe fn offscript_map_file_private(
+        &mut self,
+        offset: usize,
+        fd: i32,
+        file_offset: u64,
+        len: usize,
+    ) -> Result<Result<(), &'static str>> {
+        use crate::runtime::vm::sys::offscript_file_map as registry;
+        let page = crate::runtime::vm::host_page_size();
+        if self.offscript_pooled {
+            return Ok(Err("pooled memory"));
+        }
+        if len == 0 || offset % page != 0 || len % page != 0 || file_offset % page as u64 != 0 {
+            return Ok(Err("unaligned"));
+        }
+        if !matches!(self.alloc.base(), MemoryBase::Mmap(_)) {
+            return Ok(Err("not an mmap memory"));
+        }
+        let base = self.alloc.base().as_mut_ptr() as usize;
+        let Some(end) = offset.checked_add(len) else {
+            return Ok(Err("outside the memory"));
+        };
+        if base % page != 0 {
+            return Ok(Err("unaligned"));
+        }
+        if end > self.alloc.byte_size() {
+            return Ok(Err("outside the memory"));
+        }
+        // SAFETY: plain system calls on a caller-provided descriptor and on
+        // an accessible range of this memory's own mapping.
+        unsafe {
+            let mut stat: libc::stat = core::mem::zeroed();
+            if libc::fstat(fd, &mut stat) != 0 || (stat.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                return Ok(Err("not a regular file"));
+            }
+            if (stat.st_size as u64) < file_offset.saturating_add(len as u64) {
+                return Ok(Err("beyond the file's end"));
+            }
+            let start = base + offset;
+            let Some(slot) = registry::register(start, len, page) else {
+                return Ok(Err("too many mapped ranges"));
+            };
+            let mapped = libc::mmap(
+                start as *mut libc::c_void,
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_FIXED,
+                fd,
+                file_offset as libc::off_t,
+            );
+            if mapped == libc::MAP_FAILED {
+                registry::unregister(slot);
+                // A failed fixed mapping may have removed the old one: make
+                // the range ordinary accessible memory again.
+                let anonymous = libc::mmap(
+                    start as *mut libc::c_void,
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+                    -1,
+                    0,
+                );
+                if anonymous == libc::MAP_FAILED {
+                    bail!("failed to restore linear memory after a failed file mapping");
+                }
+                return Ok(Err("mmap failed"));
+            }
+            self.offscript_file_ranges.0.push(slot);
+        }
+        Ok(Ok(()))
+    }
+
+    /// Offscript: whether a page of a file range mapped into this memory
+    /// faulted beyond its file's end and now reads as zeros.
+    pub fn offscript_file_map_damaged(&self) -> bool {
+        #[cfg(all(has_native_signals, has_virtual_memory, target_os = "linux", feature = "std"))]
+        return self
+            .offscript_file_ranges
+            .0
+            .iter()
+            .any(|&slot| crate::runtime::vm::sys::offscript_file_map::damaged(slot));
+        #[allow(unreachable_code)]
+        false
+    }
+}
+
+/// Offscript: registry slots of a memory's file-mapped ranges, released
+/// with the memory.
+#[derive(Default)]
+struct OffscriptFileRanges(Vec<usize>);
+
+impl Drop for OffscriptFileRanges {
+    fn drop(&mut self) {
+        #[cfg(all(has_native_signals, has_virtual_memory, target_os = "linux", feature = "std"))]
+        for &slot in &self.0 {
+            crate::runtime::vm::sys::offscript_file_map::unregister(slot);
+        }
     }
 }
 

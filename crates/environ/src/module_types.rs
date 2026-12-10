@@ -15,6 +15,8 @@ pub struct ModuleTypes {
     wasm_types: TryPrimaryMap<ModuleInternedTypeIndex, WasmSubType>,
     trampoline_types:
         TrySecondaryMap<ModuleInternedTypeIndex, PackedOption<ModuleInternedTypeIndex>>,
+    /// Isolate author structs/arrays from the embedding runtime and trace their JS wrappers.
+    pub offscript_author_gc: bool,
 }
 
 impl TypeTrace for ModuleTypes {

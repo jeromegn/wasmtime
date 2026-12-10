@@ -187,7 +187,7 @@ pub struct Module {
     pub initializers: TryVec<Initializer>,
 
     /// Exported entities.
-    pub exports: TryIndexMap<Atom, EntityIndex>,
+    pub exports: crate::ModuleExports,
 
     /// Whether or not this module has a start function,
     pub startup: ModuleStartup,
@@ -584,6 +584,7 @@ impl Module {
             .push(FunctionType {
                 signature,
                 func_ref: FuncRefIndex::reserved_value(),
+                non_collecting: false,
             })
             .panic_on_oom()
     }
@@ -767,6 +768,8 @@ impl TypeTrace for ModuleStartup {
 /// Type information about functions in a wasm module.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct FunctionType {
+    /// Proven bounded non-collecting definition, or a checked import requirement.
+    pub non_collecting: bool,
     /// The type of this function, indexed into the module-wide type tables for
     /// a module compilation.
     pub signature: EngineOrModuleTypeIndex,

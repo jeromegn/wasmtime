@@ -99,6 +99,13 @@ define_tunables! {
         /// Whether or not we use epoch-based interruption.
         pub epoch_interruption: bool,
 
+        /// Infer bounded non-collecting calls with checked import effects.
+        pub offscript_non_collecting_calls: bool,
+
+        /// Keep ordinary GC spill placement above this live-reference count,
+        /// where call-clobbered register pressure can cost more to compile.
+        pub offscript_non_collecting_max_live: u32,
+
         /// Whether or not linear memories are allowed to be reallocated after
         /// initial allocation at runtime.
         pub memory_may_move: bool,
@@ -271,6 +278,8 @@ impl Tunables {
             consume_fuel: false,
             operator_cost: OperatorCostStrategy::Default,
             epoch_interruption: false,
+            offscript_non_collecting_calls: true,
+            offscript_non_collecting_max_live: 8,
             memory_may_move: true,
             guard_before_linear_memory: true,
             table_lazy_init: true,
@@ -446,6 +455,13 @@ pub enum Collector {
     Null,
     /// The copying collector.
     Copying,
+    /// Offscript: the mark-compact collector. Same object layout and
+    /// compiled code as `Copying`, one space without a reserve.
+    MarkCompact,
+    /// Offscript: the generational collector, a bump-allocated nursery over
+    /// the mark-compact old space. Same object layout as `Copying`; compiled
+    /// code also marks a card for every reference stored into an object.
+    Generational,
 }
 
 impl fmt::Display for Collector {
@@ -454,6 +470,8 @@ impl fmt::Display for Collector {
             Collector::DeferredReferenceCounting => write!(f, "deferred reference-counting"),
             Collector::Null => write!(f, "null"),
             Collector::Copying => write!(f, "copying"),
+            Collector::MarkCompact => write!(f, "mark-compact"),
+            Collector::Generational => write!(f, "generational"),
         }
     }
 }

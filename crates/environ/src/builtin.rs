@@ -9,6 +9,11 @@ macro_rules! foreach_builtin_function {
             memory_copy(vmctx: vmctx, dst: pointer, src: pointer, len: size);
             // Returns an index for wasm's `memory.fill` instruction.
             memory_fill(vmctx: vmctx, dst: pointer, val: u32, len: size);
+            // Offscript: the index of the first `val` in the `len` bytes
+            // (16-bit units) at `ptr`, or `len`: a GC array range searched
+            // for `fs_units_index_of_u8` (`_u16`).
+            array_index_of_u8(vmctx: vmctx, ptr: pointer, val: u32, len: size) -> size;
+            array_index_of_u16(vmctx: vmctx, ptr: pointer, val: u32, len: size) -> size;
             // Returns the current size of the passive `elem` segment.
             passive_elem_segment_len(vmctx: vmctx, elem: u32) -> size;
             // Returns the base address of the passive `elem` segment.
@@ -427,6 +432,8 @@ impl BuiltinFunctionIndex {
             (@get fma_f64x2 f64x2) => (return None);
             (@get passive_data_segment_base pointer) => (return None);
             (@get passive_elem_segment_len size) => (return None);
+            (@get array_index_of_u8 size) => (return None);
+            (@get array_index_of_u16 size) => (return None);
             (@get passive_elem_segment_base pointer) => (return None);
 
             (@get cont_new pointer) => (TrapSentinel::Negative);

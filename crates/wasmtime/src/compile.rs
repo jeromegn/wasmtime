@@ -29,8 +29,8 @@ use crate::prelude::*;
 use std::{any::Any, borrow::Cow, mem, ops::Range};
 use wasmtime_environ::{
     Abi, CompiledFunctionBody, CompiledFunctionsTable, CompiledFunctionsTableBuilder,
-    CompiledModuleInfo, Compiler, DefinedFuncIndex, FilePos, FinishedObject, FuncKey,
-    FunctionBodyData, Inlining, InliningCompiler, ModuleEnvironment, ModuleTranslation,
+    CompiledModuleInfo, Compiler, DefinedFuncIndex, EntityIndex, FilePos, FinishedObject, FuncIndex,
+    FuncKey, FunctionBodyData, Inlining, InliningCompiler, ModuleEnvironment, ModuleTranslation,
     ModuleTypes, ModuleTypesBuilder, ObjectKind, PrimaryMap, StaticModuleIndex, Tunables,
     graphs::{EntityGraph, Graph as _},
 };
@@ -62,19 +62,49 @@ pub(crate) fn build_module_artifacts<T: FinishedObject>(
     wasm: &[u8],
     dwarf_package: Option<&[u8]>,
     obj_state: &T::State,
+    quick: bool,
+    code_limit:Option<(usize,usize)>,
+    author_gc: bool,
+    #[cfg(feature = "stack-switching")]
+    owned_continuations: bool,
 ) -> Result<(
     T,
     Option<(CompiledModuleInfo, CompiledFunctionsTable, ModuleTypes)>,
 )> {
-    let compiler = engine.try_compiler()?;
+    // Offscript: `CodeBuilder::offscript_quick`.
+    ensure!(!author_gc || (code_limit.is_some() && matches!(engine.get_collector(), Some(crate::Collector::Copying | crate::Collector::MarkCompact | crate::Collector::Generational)) && wasmtime_environ::copying::HEADER_SIZE==12 && wasmtime_environ::copying::ALIGN==8),"author GC requires bounded compilation with Offscript's tracing collectors");
+    #[cfg(feature = "stack-switching")]
+    if owned_continuations { validate_owned_adapter(wasm)?; }
+    // The public limit setter may follow the private opt-in. It can lower
+    // these ceilings, but must not raise the trusted adapter's hard bounds.
+    #[cfg(feature = "stack-switching")]
+    let code_limit = if owned_continuations {
+        let (function, module) = code_limit.context("private continuations require bounded compilation")?;
+        Some((function.min(256 << 10), module.min(1 << 20)))
+    } else { code_limit };
+    let quick = quick && engine.offscript_has_quick_compiler();
+    #[cfg(feature = "stack-switching")]
+    let compiler = if owned_continuations {
+        ensure!(code_limit.is_some(), "private continuations require bounded compilation");
+        engine.try_owned_continuation_compiler()?
+    } else { engine.try_compiler_for(quick)? };
+    #[cfg(not(feature = "stack-switching"))]
+    let compiler = engine.try_compiler_for(quick)?;
+    ensure!(code_limit.is_none() || compiler.supports_offscript_code_limits(),"compiler does not support bounded native code emission");
     let tunables = engine.tunables();
 
+    #[cfg(feature = "cranelift-timing")]
+    let timings = std::env::var_os("OFFSCRIPT_WASM_PHASES")
+        .map(|_| std::time::Instant::now());
     // First a `ModuleEnvironment` is created which records type information
     // about the wasm module. This is where the WebAssembly is parsed and
     // validated. Afterwards `types` will have all the type information for
     // this module.
     let mut parser = wasmparser::Parser::new(0);
-    let mut validator = wasmparser::Validator::new_with_features(engine.features());
+    let features = engine.features();
+    #[cfg(feature = "stack-switching")]
+    let features = if owned_continuations {features | wasmparser::WasmFeatures::STACK_SWITCHING} else {features};
+    let mut validator = wasmparser::Validator::new_with_features(features);
     parser.set_features(*validator.features());
     let mut types = ModuleTypesBuilder::new(&validator);
     let mut translation = ModuleEnvironment::new(
@@ -85,11 +115,54 @@ pub(crate) fn build_module_artifacts<T: FinishedObject>(
     )
     .translate(parser, wasm)
     .context("failed to parse WebAssembly module")?;
+    types.offscript_author_gc(author_gc);
+    // Infer effects on the parsed core module; ordinary function validation
+    // must still succeed before exposing it. Instrumented code and DRC's reentrant
+    // drop barriers do not satisfy the operator-level proof.
+    if compiler.supports_non_collecting_calls() && tunables.offscript_non_collecting_calls && !tunables.consume_fuel && !tunables.debug_guest && !engine.config().wmemcheck
+        && matches!(tunables.collector, Some(wasmtime_environ::Collector::Copying | wasmtime_environ::Collector::MarkCompact | wasmtime_environ::Collector::Generational))
+    {
+        let effects = wasmtime_environ::non_collecting_functions(wasm)?;
+        for (index, function) in translation.module.functions.iter_mut() {
+            function.non_collecting = effects.get(index.as_u32() as usize).copied().unwrap_or(false);
+        }
+    }
+    // Offscript shared adapters snapshot an internal dispatch channel on
+    // entry. StoreHookState prevents epoch/call hooks from reentering or
+    // collecting. Guest-debug hooks and unproven collector prologues cannot
+    // honor that ABI; the source compiler can use ordinary unshared entries.
+    if tunables.debug_guest || !matches!(tunables.collector, Some(wasmtime_environ::Collector::Copying | wasmtime_environ::Collector::MarkCompact | wasmtime_environ::Collector::Generational)) {
+        let mut parser = wasmparser::Parser::new(0);
+        parser.set_features(wasmparser::WasmFeatures::all());
+        for payload in parser.parse_all(wasm) {
+            if let wasmparser::Payload::CustomSection(section) = payload? {
+                if section.name() == "offscript.non-reentrant-entries.v1" {
+                    bail!("configuration cannot honor the Offscript non-reentrant entry ABI; disable scalar call-argument optimization");
+                }
+            }
+        }
+    }
     prepare_translation(engine, compiler, &mut translation, &mut types);
+    translation.pretranslation_inlining = code_limit.is_none() && !quick && tunables.inlining != Inlining::No;
     let functions = mem::take(&mut translation.function_body_inputs);
 
-    let compile_inputs = CompileInputs::for_module(&types, &translation, functions);
-    let unlinked_compile_outputs = compile_inputs.compile(engine, &types)?;
+    let host_entries = engine.config().host_entries_for_exports_only;
+    #[cfg(feature = "stack-switching")]
+    let host_entries = host_entries && !owned_continuations;
+    let compile_inputs = CompileInputs::for_module(
+        &types,
+        &translation,
+        functions,
+        // cont.new enters its target through an array-call trampoline,
+        // including private, non-exported entry functions.
+        host_entries,
+        code_limit.is_some() || quick || tunables.inlining == Inlining::No,
+    );
+    #[cfg(feature = "cranelift-timing")]
+    let timings = wasm_phase(timings, "module-decode-and-prepare");
+    let unlinked_compile_outputs = compile_inputs.compile(engine, compiler, quick, &types,code_limit)?;
+    #[cfg(feature = "cranelift-timing")]
+    let timings = wasm_phase(timings, "function-compilation");
     let PreLinkOutput {
         needs_gc_heap,
         compiled_funcs,
@@ -115,23 +188,40 @@ pub(crate) fn build_module_artifacts<T: FinishedObject>(
     let (mut object, compilation_artifacts) = indices.link_and_append_code(
         object,
         engine,
+        compiler,
         compiled_funcs,
         std::iter::once(translation).collect(),
         dwarf_package,
+        code_limit.map(|(_,total)|total),
     )?;
 
     if tunables.debug_guest {
         object.append_wasm_bytecode(std::iter::once(wasm));
     }
 
-    let (info, index) = compilation_artifacts.unwrap_as_module_info();
+    let (mut info, mut index) = compilation_artifacts.unwrap_as_module_info();
     let types = types.finish();
-    object.serialize_info(&(&info, &index, &types));
+    // Preserve postcard locations for big-endian targets, including cross compilation.
+    if compiler.triple().endianness().unwrap() == target_lexicon::Endianness::Little {
+        object.serialize_module_info(&mut info, &mut index, &types);
+    } else {
+        object.serialize_info(&(&info, &index, &types));
+    }
     let result = T::finish_object(object, obj_state)?;
 
     compiler.release_caches();
 
+    #[cfg(feature = "cranelift-timing")]
+    wasm_phase(timings, "native-link");
     Ok((result, Some((info, index, types))))
+}
+
+#[cfg(feature = "cranelift-timing")]
+fn wasm_phase(started: Option<std::time::Instant>, name: &str) -> Option<std::time::Instant> {
+    started.map(|start| {
+        eprintln!("offscript-wasm-phase {name} ns={}", start.elapsed().as_nanos());
+        std::time::Instant::now()
+    })
 }
 
 /// Performs the compilation phase for a component, translating and
@@ -186,7 +276,8 @@ pub(crate) fn build_component_artifacts<T: FinishedObject>(
             (i, &*translation, functions)
         }),
     );
-    let unlinked_compile_outputs = compile_inputs.compile(&engine, types.module_types_builder())?;
+    let unlinked_compile_outputs =
+        compile_inputs.compile(&engine, compiler, false, types.module_types_builder(),None)?;
 
     let PreLinkOutput {
         needs_gc_heap,
@@ -214,9 +305,11 @@ pub(crate) fn build_component_artifacts<T: FinishedObject>(
     let (mut object, compilation_artifacts) = indices.link_and_append_code(
         object,
         engine,
+        compiler,
         compiled_funcs,
         module_translations,
         None, // TODO: Support dwarf packages for components.
+        None,
     )?;
 
     if tunables.debug_guest {
@@ -277,6 +370,10 @@ struct CompileOutput<'a> {
 
     // Only present when `self.key` is a `FuncKey::DefinedWasmFunction(..)`.
     func_body: Option<wasmparser::FunctionBody<'a>>,
+
+    // Offscript: what translating the function again needs (with
+    // `func_body` and `translation`), for a `FuncKey::DefinedWasmFunction`.
+    validator: Option<wasmparser::FuncToValidate<wasmparser::ValidatorResources>>,
 }
 
 /// Inputs to our inlining heuristics.
@@ -309,11 +406,18 @@ impl<'a> CompileInputs<'a> {
         types: &'a ModuleTypesBuilder,
         translation: &'a ModuleTranslation<'a>,
         functions: PrimaryMap<DefinedFuncIndex, FunctionBodyData<'a>>,
+        host_entries_for_exports_only: bool,
+        pretranslation_cache: bool,
     ) -> Self {
         let mut ret = CompileInputs { inputs: vec![] };
 
         let module_index = StaticModuleIndex::from_u32(0);
-        ret.collect_inputs_in_translations(types, [(module_index, translation, functions)]);
+        ret.collect_inputs_in_translations(
+            types,
+            [(module_index, translation, functions)],
+            host_entries_for_exports_only,
+            pretranslation_cache,
+        );
 
         ret
     }
@@ -337,7 +441,7 @@ impl<'a> CompileInputs<'a> {
 
         let mut ret = CompileInputs { inputs: vec![] };
 
-        ret.collect_inputs_in_translations(types.module_types_builder(), module_translations);
+        ret.collect_inputs_in_translations(types.module_types_builder(), module_translations, false, false);
         let tunables = engine.tunables();
 
         for i in component
@@ -370,6 +474,7 @@ impl<'a> CompileInputs<'a> {
                         start_srcloc: FilePos::default(),
                         translation: None,
                         func_body: None,
+                        validator: None,
                     })
                 });
             }
@@ -400,6 +505,7 @@ impl<'a> CompileInputs<'a> {
                         start_srcloc: FilePos::default(),
                         translation: None,
                         func_body: None,
+                        validator: None,
                     })
                 });
             }
@@ -430,6 +536,7 @@ impl<'a> CompileInputs<'a> {
                         start_srcloc: FilePos::default(),
                         translation: None,
                         func_body: None,
+                        validator: None,
                     })
                 });
             }
@@ -478,8 +585,22 @@ impl<'a> CompileInputs<'a> {
                 PrimaryMap<DefinedFuncIndex, FunctionBodyData<'a>>,
             ),
         >,
+        host_entries_for_exports_only: bool,
+        pretranslation_cache: bool,
     ) {
         for (module, translation, functions) in translations {
+            // Offscript: see `Config::offscript_host_entries_for_exports_only`.
+            let exported: Option<HashSet<FuncIndex>> = host_entries_for_exports_only.then(|| {
+                translation
+                    .module
+                    .exports
+                    .values()
+                    .filter_map(|entity| match entity {
+                        EntityIndex::Function(func) => Some(*func),
+                        _ => None,
+                    })
+                    .collect()
+            });
             for (def_func_index, func_body_data) in functions {
                 self.push_input(move |compiler| {
                     let key = FuncKey::DefinedWasmFunction(module, def_func_index);
@@ -506,8 +627,12 @@ impl<'a> CompileInputs<'a> {
                     let data = func_body.get_binary_reader();
                     let offset = data.original_position();
                     let start_srcloc = FilePos::new(u32::try_from(offset).unwrap());
-                    let function = compiler
-                        .compile_function(translation, key, func_body_data, types, &symbol)
+                    let validator = Some(copy_validator(&func_body_data.validator));
+                    let function = if pretranslation_cache {
+                        compiler.compile_function_no_inlining(translation, key, func_body_data, types, &symbol)
+                    } else {
+                        compiler.compile_function(translation, key, func_body_data, types, &symbol)
+                    }
                         .with_context(|| format!("failed to compile: {symbol}"))?;
 
                     Ok(CompileOutput {
@@ -517,11 +642,14 @@ impl<'a> CompileInputs<'a> {
                         start_srcloc,
                         translation: Some(translation),
                         func_body: Some(func_body),
+                        validator,
                     })
                 });
 
                 let func_index = translation.module.func_index(def_func_index);
-                if translation.module.functions[func_index].is_escaping() {
+                if translation.module.functions[func_index].is_escaping()
+                    && exported.as_ref().is_none_or(|exported| exported.contains(&func_index))
+                {
                     self.push_input(move |compiler| {
                         let key = FuncKey::ArrayToWasmTrampoline(module, def_func_index);
                         let func_index = translation.module.func_index(def_func_index);
@@ -540,6 +668,7 @@ impl<'a> CompileInputs<'a> {
                             start_srcloc: FilePos::default(),
                             translation: None,
                             func_body: None,
+                        validator: None,
                         })
                     });
                 }
@@ -560,6 +689,7 @@ impl<'a> CompileInputs<'a> {
                             start_srcloc: FilePos::default(),
                             translation: None,
                             func_body: None,
+                        validator: None,
                         })
                     });
                 }
@@ -588,6 +718,7 @@ impl<'a> CompileInputs<'a> {
                     start_srcloc: FilePos::default(),
                     translation: None,
                     func_body: None,
+                    validator: None,
                 })
             });
         }
@@ -598,9 +729,11 @@ impl<'a> CompileInputs<'a> {
     fn compile(
         self,
         engine: &Engine,
+        compiler: &dyn Compiler,
+        quick: bool,
         types: &'a ModuleTypesBuilder,
+        code_limit:Option<(usize,usize)>,
     ) -> Result<UnlinkedCompileOutputs<'a>> {
-        let compiler = engine.try_compiler()?;
 
         if self.inputs.len() > 0 && cfg!(miri) {
             bail!(
@@ -620,26 +753,49 @@ the use case.
             );
         }
 
+        let used=std::sync::atomic::AtomicUsize::new(0);
+        let charge=|compiled:&CompileOutput<'_>|->Result<()> {
+            if let Some((per_function,total))=code_limit {
+                #[cfg(feature="cranelift")]
+                let bytes=wasmtime_cranelift::offscript_function_code_size(&*compiled.function.code).context("bounded compilation requires Cranelift")?;
+                #[cfg(not(feature="cranelift"))]
+                let bytes={bail!("bounded compilation requires Cranelift");0usize};
+                ensure!(bytes<=per_function,"WebAssembly function native code limit exceeded");
+                let charged=used.fetch_update(std::sync::atomic::Ordering::Relaxed,std::sync::atomic::Ordering::Relaxed,
+                    |previous|previous.checked_add(bytes).filter(|&next|next<=total));
+                ensure!(charged.is_ok(),"WebAssembly native code limit exceeded");
+            }
+            Ok(())
+        };
+        let run=|f:CompileInput<'a>|->Result<CompileOutput<'a>> {
+            let work=|| {
+                let mut compiled=f(compiler)?;
+                if let Some(inliner)=compiler.inlining_compiler() {
+                    inliner.finish_compiling(&mut compiled.function,compiled.func_body.take(),&compiled.symbol)?;
+                }
+                charge(&compiled)?;Ok(compiled)
+            };
+            if let Some((per_function,total))=code_limit {
+                ensure!(used.load(std::sync::atomic::Ordering::Relaxed)<=total,"WebAssembly native code limit exceeded");
+                #[cfg(feature="cranelift")]
+                {return wasmtime_cranelift::offscript_with_code_limit(per_function,work);}
+                #[cfg(not(feature="cranelift"))]
+                {let _=per_function;bail!("bounded compilation requires Cranelift");}
+            }
+            work()
+        };
         let mut raw_outputs = if let Some(inlining_compiler) = compiler.inlining_compiler() {
-            if engine.tunables().inlining != Inlining::No {
-                self.compile_with_inlining(engine, compiler, inlining_compiler)?
+            if code_limit.is_none() && engine.tunables().inlining != Inlining::No && !quick {
+                self.compile_with_inlining(engine, compiler, inlining_compiler, types)?
             } else {
                 // Inlining compiler but inlining is disabled: compile each
                 // input and immediately finish its output in parallel, skipping
                 // call graph computation and all that.
-                engine.run_maybe_parallel::<_, _, Error, _>(self.inputs, |f| {
-                    let mut compiled = f(compiler)?;
-                    inlining_compiler.finish_compiling(
-                        &mut compiled.function,
-                        compiled.func_body.take(),
-                        &compiled.symbol,
-                    )?;
-                    Ok(compiled)
-                })?
+                engine.run_maybe_parallel::<_, _, Error, _>(self.inputs, run)?
             }
         } else {
             // No inlining: just compile each individual input in parallel.
-            engine.run_maybe_parallel(self.inputs, |f| f(compiler))?
+            engine.run_maybe_parallel(self.inputs, run)?
         };
 
         if cfg!(debug_assertions) {
@@ -657,7 +813,9 @@ the use case.
         // wasmtime-builtin functions are necessary. If so those need to be
         // collected and then those trampolines additionally need to be
         // compiled.
-        compile_required_builtins(engine, types, &mut raw_outputs)?;
+        let previous=raw_outputs.len();
+        compile_required_builtins(engine, compiler, types, &mut raw_outputs)?;
+        for output in &raw_outputs[previous..] {charge(output)?;}
 
         // Sort the outputs by their `FuncKey` which enables deterministically
         // linking this output by function kind.
@@ -667,16 +825,123 @@ the use case.
         Ok(UnlinkedCompileOutputs { outputs })
     }
 
+    fn prepare_inlining_output(
+        output: &mut CompileOutput<'a>,
+        inlining_compiler: &dyn InliningCompiler, tunables: &wasmtime_environ::Tunables,
+    ) -> Result<Option<(IndexSet<FuncKey>, bool)>, Error> {
+        let mut calls = None;
+        let size = is_inlining_function(output.key)
+            .then(|| inlining_compiler.size(&output.function))
+            .filter(|&size| size > INLINING_CALLEE_CEILING);
+        if let Some(size) = size {
+            let finish = size > tunables.inlining_sum_size_threshold;
+            if finish || output.validator.is_some() {
+                let mut keys = IndexSet::default();
+                inlining_compiler.calls(&output.function, &mut keys)?;
+                calls = Some((keys, finish));
+            }
+            if finish {
+                inlining_compiler.finish_compiling(
+                    &mut output.function,
+                    output.func_body.take(),
+                    &output.symbol,
+                )?;
+            } else if calls.is_some() {
+                output.function = CompiledFunctionBody {
+                    code: Box::new(Dropped),
+                    needs_gc_heap: output.function.needs_gc_heap,
+                };
+            }
+        }
+        Ok(calls)
+    }
+
     fn compile_with_inlining(
         self,
         engine: &Engine,
         compiler: &dyn Compiler,
         inlining_compiler: &dyn InliningCompiler,
+        types: &ModuleTypesBuilder,
     ) -> Result<Vec<CompileOutput<'a>>, Error> {
+        // Offscript: every function's IR waits here for the call graph, so
+        // compiling a large module took far more memory than compiling its
+        // functions one at a time (a 12 MB code section peaked at 10.7 GiB
+        // instead of 1.3 GiB). Two things kept memory alive:
+        //
+        // * Finished functions return their Cranelift context, with the
+        //   capacity of everything compiled in it, to the compiler's pool, and
+        //   the next translation took it and kept it to the end. Every output
+        //   here owns its context, so the pool only accumulates them: release
+        //   it after each step.
+        // * A function that can neither be inlined (larger than the callee
+        //   ceiling) nor take a callee (larger than the sum threshold, which
+        //   `should_inline` checks first) cannot take part, so it is finished
+        //   as soon as it is translated. Its calls stay in the call graph, so
+        //   the strata, and with them every inlining decision, are unchanged.
+        // * A Wasm function over the callee ceiling that can still take a
+        //   callee is needed only when its layer comes: its IR is dropped
+        //   after translation and translated again then, which gives the
+        //   same IR (most of the IR kept otherwise; YouTube's player:
+        //   1.22 GiB peak instead of 0.66 GiB without inlining).
+        //
+        // `early` holds the calls of the functions finished or dropped at
+        // translation (the call graph's closure takes and drops it);
+        // `finished` marks every output whose IR is gone for good.
+        let tunables = engine.tunables();
+        let (outputs, early): (Vec<_>, Vec<_>) = engine
+            .run_maybe_parallel(self.inputs, |f| {
+                let mut output = f(compiler)?;
+                let pretranslated = inlining_compiler.is_pretranslated(&output.function);
+                let calls = if pretranslated { None } else {
+                    Self::prepare_inlining_output(&mut output, inlining_compiler, tunables)?
+                };
+                compiler.release_caches();
+                crate::error::Ok((Some(output), (calls, pretranslated)))
+            })?
+            .into_iter()
+            .unzip();
+        // Exact-module native hits are useful only as a complete set. On any
+        // miss, reconstruct cached functions before building the call graph.
+        // This keeps inlineable CLIF out of the persistent store and preserves
+        // the bounded early-finish policy on cold and partially evicted caches.
+        let complete = outputs.iter().zip(&early)
+            .filter(|(output, _)| is_inlining_function(output.as_ref().unwrap().key))
+            .all(|(_, (_, cached))| *cached)
+            && early.iter().any(|(_, cached)| *cached);
+        if complete {
+            return engine.run_maybe_parallel(outputs, |output| {
+                let mut output = output.unwrap();
+                inlining_compiler.finish_compiling(&mut output.function, output.func_body.take(), &output.symbol)?;
+                compiler.release_caches();
+                Ok(output)
+            });
+        }
+        let (outputs, early): (Vec<_>, Vec<_>) = if early.iter().any(|(_, cached)| *cached) {
+        let mut staged: Vec<_> = outputs.into_iter().zip(early).collect();
+        engine.run_maybe_parallel_mut(&mut staged, |(output, (early, cached))| {
+            if *cached {
+                let output = output.as_mut().unwrap();
+                output.function = compiler.retranslate_function(
+                    output.translation.unwrap(), output.key,
+                    FunctionBodyData { body: output.func_body.clone().unwrap(), validator: output.validator.take().unwrap() },
+                    types, &output.symbol,
+                )?;
+                *early = Self::prepare_inlining_output(output, inlining_compiler, tunables)?;
+                compiler.release_caches();
+            }
+            crate::error::Ok(())
+        })?;
+        staged.into_iter().map(|(output, (early, _))| (output, early)).unzip()
+        } else {
+            (outputs, early.into_iter().map(|(early, _)| early).collect())
+        };
         // Our list of unlinked outputs.
-        let mut outputs = PrimaryMap::<OutputIndex, Option<CompileOutput<'_>>>::from(
-            engine.run_maybe_parallel(self.inputs, |f| f(compiler).map(Some))?,
-        );
+        let mut outputs = PrimaryMap::<OutputIndex, Option<CompileOutput<'_>>>::from(outputs);
+        let early = PrimaryMap::<OutputIndex, Option<(IndexSet<FuncKey>, bool)>>::from(early);
+        let mut finished: PrimaryMap<OutputIndex, bool> =
+            early.values().map(|early| early.as_ref().is_some_and(|(_, finished)| *finished)).collect();
+        let dropped: PrimaryMap<OutputIndex, bool> =
+            early.values().map(|early| early.as_ref().is_some_and(|(_, finished)| !*finished)).collect();
 
         // A map from a `FuncKey` to its index in our unlinked outputs.
         //
@@ -707,7 +972,10 @@ the use case.
 
                 // Get this function's call graph edges as `FuncKey`s.
                 func_keys.clear();
-                inlining_compiler.calls(&output.function, &mut func_keys)?;
+                match &early[output_index] {
+                    Some((calls, _)) => func_keys.extend(calls.iter().copied()),
+                    None => inlining_compiler.calls(&output.function, &mut func_keys)?,
+                }
 
                 // Translate each of those to keys to output indices, which is
                 // what we actually need.
@@ -738,6 +1006,7 @@ the use case.
             is_inlining_function(key)
         }));
         let mut layer_outputs = vec![];
+        let mut taken = vec![];
         for layer in strata.layers() {
             // Temporarily take this layer's outputs out of our unlinked outputs
             // list so that we can mutate these outputs (by inlining callee
@@ -745,14 +1014,28 @@ the use case.
             // unlinked outputs list (finding the callee functions we will
             // inline).
             debug_assert!(layer_outputs.is_empty());
-            layer_outputs.extend(layer.iter().map(|f| outputs[*f].take().unwrap()));
+            debug_assert!(taken.is_empty());
+            taken.extend(layer.iter().copied().filter(|f| !finished[*f]));
+            layer_outputs.extend(taken.iter().map(|f| (outputs[*f].take().unwrap(), false)));
 
             // Process this layer's members in parallel.
             engine.run_maybe_parallel_mut(
                 &mut layer_outputs,
-                |output: &mut CompileOutput<'_>| {
+                |(output, done): &mut (CompileOutput<'_>, bool)| {
                     log::trace!("processing inlining for {:?}", output.key);
                     debug_assert!(is_inlining_function(output.key));
+
+                    // Offscript: translate a dropped function again.
+                    if output.function.code.is::<Dropped>() {
+                        let data = FunctionBodyData {
+                            body: output.func_body.clone().unwrap(),
+                            validator: output.validator.take().unwrap(),
+                        };
+                        let symbol = &output.symbol;
+                        output.function = compiler
+                            .compile_function(output.translation.unwrap(), output.key, data, types, symbol)
+                            .with_context(|| format!("failed to compile: {symbol}"))?;
+                    }
 
                     let caller_key = output.key;
                     let caller_needs_gc_heap =
@@ -764,6 +1047,12 @@ the use case.
                     inlining_compiler.inline(caller, &mut |callee_key: FuncKey| {
                         log::trace!("  --> considering call to {callee_key:?}");
                         let callee_output_index: OutputIndex = key_to_output[&callee_key];
+                        // Offscript: a finished or dropped function is too
+                        // large to inline, which `should_inline` would also
+                        // decide.
+                        if finished[callee_output_index] || dropped[callee_output_index] {
+                            return None;
+                        }
 
                         // NB: If the callee is not inside `outputs`, then it is
                         // in the same `Strata` layer as the caller (and
@@ -796,24 +1085,44 @@ the use case.
                         } else {
                             None
                         }
-                    })
+                    })?;
+
+                    // Offscript: no later caller can inline a function
+                    // larger than the callee ceiling, so finish it now
+                    // rather than keeping its IR to the end.
+                    if inlining_compiler.size(&output.function) > INLINING_CALLEE_CEILING {
+                        inlining_compiler.finish_compiling(
+                            &mut output.function,
+                            output.func_body.take(),
+                            &output.symbol,
+                        )?;
+                        compiler.release_caches();
+                        *done = true;
+                    }
+                    crate::error::Ok(())
                 },
             )?;
 
-            for (f, func) in layer.iter().zip(layer_outputs.drain(..)) {
-                debug_assert!(outputs[*f].is_none());
-                outputs[*f] = Some(func);
+            for (f, (func, done)) in taken.drain(..).zip(layer_outputs.drain(..)) {
+                debug_assert!(outputs[f].is_none());
+                outputs[f] = Some(func);
+                finished[f] = done;
             }
         }
 
         // Fan out in parallel again and finish compiling each function.
-        engine.run_maybe_parallel(outputs.into(), |output| {
+        let outputs: Vec<_> = outputs.into();
+        let finished: Vec<_> = finished.into();
+        engine.run_maybe_parallel(outputs.into_iter().zip(finished).collect(), |(output, done)| {
             let mut output = output.unwrap();
-            inlining_compiler.finish_compiling(
-                &mut output.function,
-                output.func_body.take(),
-                &output.symbol,
-            )?;
+            if !done {
+                inlining_compiler.finish_compiling(
+                    &mut output.function,
+                    output.func_body.take(),
+                    &output.symbol,
+                )?;
+                compiler.release_caches();
+            }
             Ok(output)
         })
     }
@@ -938,8 +1247,36 @@ the use case.
             return true;
         }
 
-        log::trace!("  --> inlining: did not find a reason we should not");
-        true
+        // Offscript: a combined caller/callee budget alone can duplicate
+        // large helpers into many small callers. Keep those helpers shared,
+        // while preserving small-callee inlining and the existing total budget.
+        // This also bounds expansion through nested helper calls.
+        let ceiling = {
+            static CEILING: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+            *CEILING.get_or_init(|| std::env::var("OFFSCRIPT_INLINE_CEILING").ok()
+                .and_then(|value| value.parse().ok()).unwrap_or(INLINING_CALLEE_CEILING))
+        };
+        let inline = callee_size <= ceiling;
+        log::trace!("  --> inlining = {inline}: callee-size ceiling of {INLINING_CALLEE_CEILING}");
+        inline
+    }
+}
+
+/// Offscript: the largest callee `should_inline` accepts.
+const INLINING_CALLEE_CEILING: u32 = 250;
+
+/// Offscript: the code of a function whose IR waits to be translated again.
+struct Dropped;
+
+/// Offscript: a second validator for a function, to translate it again.
+fn copy_validator(
+    validator: &wasmparser::FuncToValidate<wasmparser::ValidatorResources>,
+) -> wasmparser::FuncToValidate<wasmparser::ValidatorResources> {
+    wasmparser::FuncToValidate {
+        resources: validator.resources.clone(),
+        index: validator.index,
+        ty: validator.ty,
+        features: validator.features,
     }
 }
 
@@ -994,10 +1331,10 @@ fn inlining_functions<'a>(
 
 fn compile_required_builtins<'a>(
     engine: &Engine,
+    compiler: &dyn Compiler,
     types: &'a ModuleTypesBuilder,
     raw_outputs: &mut Vec<CompileOutput<'a>>,
 ) -> Result<()> {
-    let compiler = engine.try_compiler()?;
     let mut builtins = HashSet::new();
     let mut new_inputs: Vec<CompileInput<'_>> = Vec::new();
 
@@ -1025,6 +1362,7 @@ fn compile_required_builtins<'a>(
                 start_srcloc: FilePos::default(),
                 translation: None,
                 func_body: None,
+                validator: None,
             })
         })
     };
@@ -1129,16 +1467,17 @@ impl FunctionIndices {
         self,
         mut obj: object::write::Object<'static>,
         engine: &'a Engine,
+        compiler: &dyn Compiler,
         compiled_funcs: Vec<(String, FuncKey, Box<dyn Any + Send + Sync>)>,
         translations: PrimaryMap<StaticModuleIndex, ModuleTranslation<'_>>,
         dwarf_package_bytes: Option<&[u8]>,
+        code_limit:Option<usize>,
     ) -> Result<(wasmtime_environ::ObjectBuilder<'a>, Artifacts)> {
         // Append all the functions to the ELF file.
         //
         // The result is a vector parallel to `compiled_funcs` where
         // `symbol_ids_and_locs[i]` is the symbol ID and function location of
         // `compiled_funcs[i]`.
-        let compiler = engine.try_compiler()?;
         let tunables = engine.tunables();
         let symbol_ids_and_locs = compiler.append_code(
             &mut obj,
@@ -1150,6 +1489,10 @@ impl FunctionIndices {
             },
         )?;
 
+        if let Some(limit)=code_limit {
+            let text=obj.section_id(object::write::StandardSection::Text);
+            ensure!(obj.section(text).data().len()<=limit,"WebAssembly native text limit exceeded");
+        }
         // If requested, generate and add DWARF information.
         if tunables.debug_native {
             compiler.append_dwarf(
@@ -1221,4 +1564,87 @@ fn extend_with_range<T>(dest: &mut Vec<T>, items: impl IntoIterator<Item = T>) -
     let end = u32::try_from(end).unwrap();
 
     start..end
+}
+
+/// Private adapters need stack/global continuation references, never the GC
+/// heap's non-reclaiming continuation-reference interner. Keep this trusted
+/// template language bounded and distinct from ordinary author compilation.
+#[cfg(feature = "stack-switching")]
+fn validate_owned_adapter(wasm: &[u8]) -> Result<()> {
+    use wasmparser::{AbstractHeapType as H, CompositeInnerType as C, HeapType, Payload, TypeRef, ValType};
+    ensure!(wasm.len() <= 64 << 10, "private continuation adapter exceeds 64 KiB");
+    let scalar = |ty: &ValType| match ty {
+        ValType::Ref(r) => matches!(r.heap_type(), HeapType::Abstract { shared: false, ty }
+            if !matches!(ty, H::Cont | H::NoCont)),
+        _ => true,
+    };
+    let table = |ty: &wasmparser::TableType| -> Result<()> {
+        ensure!(matches!(ty.element_type, wasmparser::RefType::FUNCREF | wasmparser::RefType::EXTERNREF)
+            && ty.maximum.is_some_and(|n| n <= 64), "private adapter tables require at most 64 function/external references");
+        Ok(())
+    };
+    let mut tag_types = [false; 128];
+    let mut types: usize = 0;
+    let mut functions: usize = 0;
+    let mut globals: usize = 0;
+    let mut tables: usize = 0;
+    let mut tags: usize = 0;
+    let mut parser = wasmparser::Parser::new(0);
+    parser.set_features(wasmparser::WasmFeatures::all());
+    for payload in parser.parse_all(wasm) {
+        match payload? {
+            Payload::TypeSection(reader) => for group in reader {
+                for ty in group?.types() {
+                    ensure!(types < tag_types.len(), "private continuation adapter metadata limit exceeded");
+                    match &ty.composite_type.inner {
+                        C::Func(f) => {
+                            // Launch control data lives at the top of the
+                            // owned stack. Keep it small enough to preserve
+                            // native bridge headroom before guest checks run.
+                            ensure!(f.params().len() <= 32 && f.results().len() <= 32,
+                                "private adapter signatures permit at most 32 parameters/results");
+                            tag_types[types] = f.params().iter().chain(f.results()).all(scalar);
+                        },
+                        C::Cont(_) => {},
+                        _ => bail!("private adapters cannot define GC aggregates"),
+                    }
+                    types += 1;
+                }
+            },
+            Payload::ImportSection(reader) => for import in reader.into_imports() {
+                match import?.ty {
+                    TypeRef::Func(t) | TypeRef::FuncExact(t) => {
+                        ensure!(tag_types.get(t as usize) == Some(&true),
+                            "private adapter function parameters/results cannot contain continuation references");
+                        functions += 1;
+                    },
+                    TypeRef::Global(_) => globals += 1,
+                    TypeRef::Table(t) => { table(&t)?; tables += 1; },
+                    TypeRef::Tag(t) => {
+                        ensure!(tag_types.get(t.func_type_idx as usize) == Some(&true),
+                            "private adapter tag payloads cannot contain continuation references");
+                        tags += 1;
+                    },
+                    _ => bail!("private adapters cannot import memory"),
+                }
+            },
+            Payload::FunctionSection(reader) => for t in reader {
+                ensure!(tag_types.get(t? as usize) == Some(&true),
+                    "private adapter function parameters/results cannot contain continuation references");
+                functions += 1;
+            },
+            Payload::GlobalSection(reader) => globals += reader.count() as usize,
+            Payload::TagSection(reader) => for t in reader {
+                ensure!(tag_types.get(t?.func_type_idx as usize) == Some(&true),
+                    "private adapter tag payloads cannot contain continuation references");
+                tags += 1;
+            },
+            Payload::TableSection(reader) => for t in reader { table(&t?.ty)?; tables += 1; },
+            Payload::MemorySection(reader) => ensure!(reader.count() == 0, "private adapters cannot define memory"),
+            _ => {},
+        }
+        ensure!(types <= 128 && functions <= 64 && globals <= 32 && tables <= 1 && tags <= 16,
+            "private continuation adapter metadata limit exceeded");
+    }
+    Ok(())
 }

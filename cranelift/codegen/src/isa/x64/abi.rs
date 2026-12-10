@@ -426,6 +426,12 @@ impl ABIMachineSpec for X64ABIMachineSpec {
 
     fn gen_store_stack(mem: StackAMode, from_reg: Reg, ty: Type) -> Self::I {
         let ty = match ty {
+            // `gen_load_stack` reloads integers as a full 64 bits, so store
+            // them as 64 bits too: a 64-bit load of a 32-bit store cannot be
+            // forwarded from the store buffer and stalls until the store
+            // commits (about 15 cycles per call on Zen 4). Stack argument and
+            // return slots are always at least 8 bytes.
+            types::I8 | types::I16 | types::I32 => types::I64,
             // See `gen_load_stack`.
             types::F16 | types::I8X2 => types::F32,
             _ => ty,
@@ -855,6 +861,7 @@ impl ABIMachineSpec for X64ABIMachineSpec {
             caller_conv: call_conv,
             try_call_info: None,
             patchable: false,
+            cold_saves: PRegSet::empty(),
         })));
         insts
     }
@@ -974,6 +981,18 @@ impl ABIMachineSpec for X64ABIMachineSpec {
         // not otherwise used as a return value in any of our
         // supported calling conventions.
         Writable::from_reg(regs::r11())
+    }
+
+    fn cold_call_saves_supported(caller_conv: isa::CallConv, callee_conv: isa::CallConv) -> bool {
+        // These conventions clobber exactly `SYSV_CLOBBERS` at an ordinary
+        // call, and every register in it is caller-saved in all three.
+        let sysv_like = |conv| {
+            matches!(
+                conv,
+                isa::CallConv::SystemV | isa::CallConv::Tail | isa::CallConv::Fast
+            )
+        };
+        sysv_like(caller_conv) && sysv_like(callee_conv)
     }
 
     fn exception_payload_regs(call_conv: isa::CallConv) -> &'static [Reg] {

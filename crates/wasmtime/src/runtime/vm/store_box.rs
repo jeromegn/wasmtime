@@ -17,12 +17,16 @@ impl<T> StoreBox<T> {
     /// Allocates space on the heap to store `val` and returns a pointer to it
     /// living on the heap.
     pub fn new(val: T) -> Result<StoreBox<T>, OutOfMemory> {
-        let ptr = Box::into_raw(try_new(val)?);
-        Ok(StoreBox(SendSyncPtr::from(NonNull::new(ptr).unwrap())))
+        Ok(Self::from_box(try_new(val)?))
     }
 }
 
 impl<T: ?Sized> StoreBox<T> {
+    pub(crate) fn from_box(value: Box<T>) -> Self {
+        let ptr = Box::into_raw(value);
+        StoreBox(SendSyncPtr::from(NonNull::new(ptr).unwrap()))
+    }
+
     /// Returns the underlying pointer to `T` which is owned by the store.
     pub fn get(&self) -> NonNull<T> {
         self.0.as_non_null()

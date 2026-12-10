@@ -47,7 +47,7 @@ impl Switch {
     /// Create a new empty switch
     pub fn new() -> Self {
         Self {
-            cases: HashMap::new(),
+            cases: HashMap::default(),
         }
     }
 

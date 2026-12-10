@@ -22,6 +22,9 @@ use wasmtime_unwinder::ExceptionTable;
 /// executable permissions of the contained JIT code as necessary.
 pub struct CodeMemory {
     mmap: MmapVec,
+    // Host-only permissions, never serialized or read from Wasm metadata.
+    pub(crate) offscript_trap_source: core::sync::atomic::AtomicBool,
+    pub(crate) offscript_trap_boundary: core::sync::atomic::AtomicU32,
     #[cfg(has_host_compiler_backend)]
     unwind_registration: Option<crate::runtime::vm::UnwindRegistration>,
     #[cfg(feature = "debug-builtins")]
@@ -45,6 +48,8 @@ pub struct CodeMemory {
     frame_tables_data: Range<usize>,
     func_name_data: Range<usize>,
     info_data: Range<usize>,
+    func_locs: Range<usize>,
+    module_names: Range<usize>,
     wasm_dwarf: Range<usize>,
     wasm_bytecode: Range<usize>,
     wasm_bytecode_ends: Range<usize>,
@@ -155,6 +160,8 @@ impl CodeMemory {
         let mut stack_map_data = 0..0;
         let mut func_name_data = 0..0;
         let mut info_data = 0..0;
+        let mut func_locs = 0..0;
+        let mut module_names = 0..0;
         let mut wasm_dwarf = 0..0;
         let mut wasm_bytecode = 0..0;
         let mut wasm_bytecode_ends = 0..0;
@@ -219,6 +226,8 @@ impl CodeMemory {
                 obj::ELF_WASMTIME_FRAMES => frame_tables_data = range,
                 obj::ELF_NAME_DATA => func_name_data = range,
                 obj::ELF_WASMTIME_INFO => info_data = range,
+                obj::ELF_WASMTIME_FUNC_LOCS => func_locs = range,
+                obj::ELF_WASMTIME_MODULE_NAMES => module_names = range,
                 obj::ELF_WASMTIME_DWARF => wasm_dwarf = range,
                 obj::ELF_WASMTIME_WASM_BYTECODE => wasm_bytecode = range,
                 obj::ELF_WASMTIME_WASM_BYTECODE_ENDS => wasm_bytecode_ends = range,
@@ -262,6 +271,8 @@ impl CodeMemory {
             debug_registration: None,
             published: false,
             registered: false,
+            offscript_trap_source: core::sync::atomic::AtomicBool::new(false),
+            offscript_trap_boundary: core::sync::atomic::AtomicU32::new(u32::MAX),
             enable_branch_protection: enable_branch_protection
                 .ok_or_else(|| format_err!("missing `{}` section", obj::ELF_WASM_BTI))?,
             needs_executable,
@@ -278,6 +289,8 @@ impl CodeMemory {
             func_name_data,
             wasm_dwarf,
             info_data,
+            func_locs,
+            module_names,
             wasm_data,
             wasm_bytecode,
             wasm_bytecode_ends,
@@ -360,6 +373,29 @@ impl CodeMemory {
     #[inline]
     pub fn wasmtime_info(&self) -> &[u8] {
         &self.mmap[self.info_data.clone()]
+    }
+
+    /// Packed module names, if emitted by this artifact version.
+    pub fn module_names(&self) -> Option<&[u8]> {
+        (!self.module_names.is_empty()).then(|| &self.mmap[self.module_names.clone()])
+    }
+
+    /// Aligned fixed-width function locations, if emitted by this artifact version.
+    pub fn function_locations(&self) -> Result<Option<&[wasmtime_environ::FunctionLoc]>> {
+        if self.func_locs.is_empty() {
+            return Ok(None);
+        }
+        let bytes = &self.mmap[self.func_locs.clone()];
+        ensure!(bytes.len() % 8 == 0, "invalid function location section size");
+        ensure!(bytes.as_ptr().align_offset(4) == 0, "unaligned function location section");
+        // FunctionLoc is repr(C), containing exactly two u32s. Every bit pattern is valid.
+        // ELF data remains immutable for the lifetime of this CodeMemory.
+        #[cfg(target_endian = "little")]
+        return Ok(Some(unsafe {
+            core::slice::from_raw_parts(bytes.as_ptr().cast(), bytes.len() / 8)
+        }));
+        #[cfg(target_endian = "big")]
+        bail!("mapped function locations require a little-endian host");
     }
 
     /// Returns the contents of the `ELF_WASMTIME_TRAPS` section, or an empty
@@ -634,7 +670,11 @@ impl CodeMemory {
     #[cfg(feature = "debug")]
     pub(crate) fn deep_clone(self: &Arc<Self>, engine: &Engine) -> Result<CodeMemory> {
         let mmap = self.mmap.deep_clone()?;
-        Self::new(engine, mmap)
+        let copy = Self::new(engine, mmap)?;
+        use core::sync::atomic::Ordering::Relaxed;
+        copy.offscript_trap_source.store(self.offscript_trap_source.load(Relaxed), Relaxed);
+        copy.offscript_trap_boundary.store(self.offscript_trap_boundary.load(Relaxed), Relaxed);
+        Ok(copy)
     }
 
     /// Obtain a frame-table parser on this module's frame state slot

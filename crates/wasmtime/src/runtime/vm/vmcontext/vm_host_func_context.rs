@@ -41,6 +41,7 @@ impl VMArrayCallHostFuncContext {
             func_ref: VMFuncRef {
                 array_call: NonNull::new(host_func as *mut u8).unwrap().cast().into(),
                 type_index,
+                non_collecting: 0,
                 wasm_call: None,
                 vmctx: NonNull::dangling().into(),
             },

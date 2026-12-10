@@ -2445,6 +2445,17 @@ impl Display for FuncType {
 }
 
 impl FuncType {
+    /// Whether a scalar adapter with the same parameters/results has this exact ABI.
+    #[doc(hidden)]
+    pub fn offscript_plain_signature(&self)->bool {self.registered_type.offscript_plain_signature()}
+
+    /// Engine-local signature key. Keep the type registered while using it.
+    #[doc(hidden)]
+    pub fn offscript_signature_id(&self) -> u32 {
+        self.type_index().as_u32()
+    }
+
+
     /// Creates a new function type from the given parameters and results.
     ///
     /// The function type returned will represent a function which takes

@@ -58,6 +58,9 @@ smallvec = { workspace = true, optional = true }
 bitflags = { workspace = true }
 futures = { workspace = true, features = ["alloc"], optional = true }
 bytes = { workspace = true, optional = true }
+# Offscript: fast non-cryptographic hashing and byte searching for runtime paths.
+foldhash = { version = "0.2", default-features = false }
+memchr = { version = "2.7", default-features = false }
 
 [target.'cfg(target_os = "windows")'.dependencies.windows-sys]
 workspace = true
@@ -167,6 +170,8 @@ backtrace = ["std", "wasmtime-environ/backtrace"]
 # Wasmtime. If disabled then WebAssembly modules can only be created from
 # precompiled WebAssembly modules.
 cranelift = ["dep:wasmtime-cranelift", "std", "wasmtime-unwinder/cranelift"]
+# Offscript: opt in to compiler pass timing when diagnosing compilation.
+cranelift-timing = ["cranelift", "wasmtime-cranelift/timing"]
 
 # Enables support for Winch, the WebAssembly baseline compiler. The Winch compiler
 # strategy in `Config` will be available. It is currently in active development
@@ -318,6 +323,7 @@ addr2line = ["dep:addr2line", "dep:gimli", "std"]
 # Many features of the Wasmtime crate implicitly require this `std` feature.
 # This will be automatically enabled if necessary.
 std = [
+  'foldhash/std',
   'postcard/use-std',
   'wasmtime-environ/std',
   'wasmtime-core/std',

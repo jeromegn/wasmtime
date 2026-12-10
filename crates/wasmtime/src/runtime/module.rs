@@ -164,6 +164,14 @@ struct ModuleInner {
     /// instantiated.
     memory_images: OnceLock<Option<ModuleMemoryImages>>,
 
+    // Materialize on the first root or retirement walk, shared by instances
+    // of this Module. None means enumeration should fall back to Wasm types.
+    #[cfg(feature = "gc")]
+    reference_globals: OnceLock<Option<Box<[wasmtime_environ::DefinedGlobalIndex]>>>,
+
+    #[cfg(all(feature = "gc-copying", feature = "std", target_arch = "x86_64"))]
+    realm_bank_layout: OnceLock<Option<Arc<(crate::offscript::realm_bank::Plan, crate::FuncType)>>>,
+
     /// Flag indicating whether this module can be serialized or not.
     #[cfg(any(feature = "cranelift", feature = "winch"))]
     serializable: bool,
@@ -192,6 +200,14 @@ impl fmt::Debug for ModuleInner {
 }
 
 impl Module {
+    /// Offscript: infer bounded non-collecting function bodies. An import
+    /// effect in the binary is a requirement checked during instantiation.
+    /// Code generation independently repeats this analysis after validation.
+    #[cfg(any(feature = "cranelift", feature = "winch"))]
+    pub fn offscript_non_collecting_functions(wasm: &[u8]) -> Result<Vec<bool>> {
+        wasmtime_environ::non_collecting_functions(wasm)
+    }
+
     /// Creates a new WebAssembly `Module` from the given in-memory `bytes`.
     ///
     /// The `bytes` provided must be in one of the following formats:
@@ -520,10 +536,20 @@ impl Module {
         // Acquire this module's metadata and type information, deserializing
         // it from the provided artifact if it wasn't otherwise provided
         // already.
-        let (mut info, index, mut types) = match info_and_types {
+        let (mut info, mut index, mut types) = match info_and_types {
             Some((info, index, types)) => (info, index, types),
             None => postcard::from_bytes(code_memory.wasmtime_info())?,
         };
+
+        if let Some(locations) = code_memory.function_locations()? {
+            // SAFETY: locations are immutable in code_memory, retained by this index.
+            unsafe { index.set_mapped_function_locations(locations, code_memory.clone()) };
+        }
+
+        if let Some(names) = code_memory.module_names() {
+            // SAFETY: CodeMemory retains this immutable section, with no cycle back to Module.
+            unsafe { info.module.strings.use_artifact(names, code_memory.clone())? };
+        }
 
         // Register function type signatures into the engine for the lifetime
         // of the `Module` that will be returned. This notably also builds up
@@ -566,6 +592,10 @@ impl Module {
                 engine: engine.clone(),
                 code,
                 memory_images: OnceLock::new(),
+                #[cfg(all(feature = "gc-copying", feature = "std", target_arch = "x86_64"))]
+                realm_bank_layout: OnceLock::new(),
+                #[cfg(feature = "gc")]
+                reference_globals: OnceLock::new(),
                 module,
                 #[cfg(any(feature = "cranelift", feature = "winch"))]
                 serializable,
@@ -573,6 +603,22 @@ impl Module {
                 checksum,
             })?,
         })
+    }
+
+    #[cfg(all(feature = "stack-switching", any(feature = "cranelift", feature = "winch")))]
+    pub(crate) fn private_continuation_adapter(mut self) -> Result<Self> {
+        // Only called for a just-compiled module, before it can be shared.
+        self.engine().register_owned_adapter(self.engine_code())?;
+        Arc::get_mut(&mut self.inner).unwrap().serializable = false;
+        Ok(self)
+    }
+
+    #[cfg(feature = "stack-switching")]
+    pub(crate) fn is_private_continuation_adapter(&self) -> bool {
+        #[cfg(any(feature = "cranelift", feature = "winch"))]
+        { !self.inner.serializable && self.engine().is_owned_adapter(self.engine_code()) }
+        #[cfg(not(any(feature = "cranelift", feature = "winch")))]
+        { false }
     }
 
     /// Validates `binary` input data as a WebAssembly binary given the
@@ -649,6 +695,10 @@ impl Module {
         // situation. If you're reading this and feel that the situation should
         // be different please feel free to open an issue.
         if !self.inner.serializable {
+            #[cfg(feature = "stack-switching")]
+            if self.is_private_continuation_adapter() {
+                bail!("private continuation adapters are not serializable");
+            }
             bail!("cannot serialize a module exported from a component");
         }
         Ok(self.engine_code().image().to_vec())
@@ -658,12 +708,44 @@ impl Module {
         &self.inner.module
     }
 
+    #[cfg(all(feature = "gc-copying", feature = "std", target_arch = "x86_64"))]
+    pub(crate) fn realm_bank_layout(&self) -> &OnceLock<Option<Arc<(crate::offscript::realm_bank::Plan, crate::FuncType)>>> {
+        &self.inner.realm_bank_layout
+    }
+
     pub(crate) fn engine_code(&self) -> &Arc<EngineCode> {
         &self.inner.code
     }
 
     pub(crate) fn env_module(&self) -> &Arc<wasmtime_environ::Module> {
         self.compiled_module().module()
+    }
+
+    #[cfg(feature = "gc")]
+    pub(crate) fn reference_globals(&self) -> Option<&[wasmtime_environ::DefinedGlobalIndex]> {
+        use wasmtime_environ::{DefinedGlobalIndex, WasmValType};
+
+        self.inner.reference_globals.get_or_init(|| {
+            let module = self.env_module();
+            let mut indices = TryVec::new();
+            for (index, global) in module.globals.as_values_slice()[module.num_imported_globals..]
+                .iter()
+                .enumerate()
+            {
+                if matches!(global.wasm_ty, WasmValType::Ref(_)) {
+                    indices.push(DefinedGlobalIndex::from_u32(index as u32)).ok()?;
+                }
+            }
+            indices.into_boxed_slice().ok()
+        }).as_deref()
+    }
+
+    /// Original module-local index for cold JavaScript type reflection.
+    #[doc(hidden)]
+    pub fn offscript_reference_index(&self,heap:&crate::HeapType)->Option<u32>{
+        if !heap.comes_from_same_engine(self.engine()){return None;}
+        let target=heap.as_registered_type()?.index();
+        self.env_module().types.iter().find_map(|(index,ty)|(ty.as_engine_type_index()==Some(target)).then_some(index.as_u32()))
     }
 
     pub(crate) fn types(&self) -> &ModuleTypes {
@@ -1098,6 +1180,15 @@ impl Module {
 
     /// Get this module's code object's `.text` section, containing its compiled
     /// executable code.
+    /// Offscript: allow language traps in this author module to reach a
+    /// trusted zero-payload exception landing pad. Fuel, epoch interruption,
+    /// allocation failures and internal assertions always terminate at the host.
+    /// This permission is not serialized.
+    pub fn offscript_translate_language_traps(&self) {
+        self.engine_code().offscript_trap_source();
+    }
+
+    /// This module's compiled executable code.
     pub fn text(&self) -> &[u8] {
         self.engine_code().text()
     }

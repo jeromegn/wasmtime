@@ -629,6 +629,19 @@ pub trait ABIMachineSpec {
         let _ = callee_conv;
         &[]
     }
+
+    /// Offscript: whether an ordinary call (not a `try_call`, not patchable)
+    /// in a cold block from a function of `caller_conv` to one of
+    /// `callee_conv` may hide the callee's clobbers from the register
+    /// allocator, emission saving and restoring the live ones around the call
+    /// instead (`CallInfo::cold_saves`). Requires that every register the
+    /// callee clobbers is caller-saved in `caller_conv`, so that the
+    /// function's own prologue need not save it, and that the backend
+    /// implements `MachInst::cold_call_saves`.
+    fn cold_call_saves_supported(caller_conv: isa::CallConv, callee_conv: isa::CallConv) -> bool {
+        let _ = (caller_conv, callee_conv);
+        false
+    }
 }
 
 /// Out-of-line data for calls, to keep the size of `Inst` down.
@@ -657,6 +670,14 @@ pub struct CallInfo<T> {
     pub try_call_info: Option<TryCallInfo>,
     /// Whether this call is patchable.
     pub patchable: bool,
+    /// Offscript: the registers the callee may clobber that the register
+    /// allocator was not told about, because the call is in a cold block
+    /// (`Callee::make_cold_call`, `VCode::offscript_cold_call_saves`).
+    /// Emission saves those of them that hold live values just before the
+    /// call and restores them just after, so from the caller's point of view
+    /// the call clobbers only its results and argument registers. Empty for
+    /// every other call.
+    pub cold_saves: PRegSet,
 }
 
 /// Out-of-line information present on `try_call` instructions only:
@@ -697,6 +718,7 @@ impl<T> CallInfo<T> {
             callee_pop_size: 0,
             try_call_info: None,
             patchable: false,
+            cold_saves: PRegSet::empty(),
         }
     }
 }
@@ -2186,7 +2208,48 @@ impl<M: ABIMachineSpec> Callee<M> {
             callee_pop_size,
             try_call_info,
             patchable,
+            cold_saves: PRegSet::empty(),
         }
+    }
+
+    /// Offscript: make `info`, a call in a cold block, hide its clobbers
+    /// from the register allocator if the backend supports it
+    /// (`ABIMachineSpec::cold_call_saves_supported`), except the registers
+    /// that carry its arguments. Try-calls (whose exceptional edge restores
+    /// no registers), patchable calls and calls with stack-carried results
+    /// (whose loads use a scratch register after the call) keep their
+    /// clobbers.
+    ///
+    /// The argument registers stay clobbered: they are written for the call
+    /// anyway, and hiding them invites the allocator to keep a value that
+    /// every call takes in the same register (the vmctx, in `rdi`) there
+    /// across the cold call, splitting it from its callee-saved home and
+    /// copying it back and forth on hot paths. On the Zoo workloads (x64)
+    /// hiding every clobber cost richards +1.7% and deltablue +0.5%
+    /// instructions; keeping the argument registers clobbered improves all
+    /// six, for less code.
+    pub fn make_cold_call<T>(&self, info: &mut CallInfo<T>) {
+        if info.try_call_info.is_some()
+            || info.patchable
+            || info.clobbers.len() == 0
+            || !M::cold_call_saves_supported(info.caller_conv, info.callee_conv)
+            || info
+                .defs
+                .iter()
+                .any(|def| matches!(def.location, RetLocation::Stack(..)))
+        {
+            return;
+        }
+        let mut hidden = info.clobbers;
+        for arg in &info.uses {
+            if let Some(preg) = arg.preg.to_real_reg() {
+                hidden.remove(PReg::from(preg));
+            }
+        }
+        for preg in hidden {
+            info.clobbers.remove(preg);
+        }
+        info.cold_saves = hidden;
     }
 
     /// Get the raw offset of a sized stackslot in the slot region.

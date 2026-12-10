@@ -335,6 +335,67 @@ impl AnyRef {
         self.inner.expose_gc_ref_to_wasm(store).map(|r| r.get())
     }
 
+    /// Allocate an opaque host value with a collector-traced JS-value edge.
+    /// It is outside the eqref hierarchy and has no Rust-owned GC root/cycle.
+    #[doc(hidden)]
+    pub fn offscript_box_js(mut context:impl AsContextMut,value:Option<Rooted<AnyRef>>)->Result<Rooted<AnyRef>> {
+        let (mut limiter,store)=context.as_context_mut().0.validate_sync_resource_limiter_and_store_opaque()?;
+        let result=crate::vm::assert_ready(store.retry_after_gc_async(limiter.as_mut(),(),crate::store::Asyncness::No,|store,()| {
+            ensure!(matches!(store.engine().get_collector(),Some(crate::Collector::Copying|crate::Collector::MarkCompact|crate::Collector::Generational)),"JS value boxes require the tracing collector");
+            let header=crate::vm::VMGcHeader::offscript_js_box_header();
+            let gc_ref=store.require_gc_store_mut()?.alloc_raw(header,core::alloc::Layout::from_size_align(24,8)?)?.map_err(|n|crate::GcHeapOutOfMemory::new((),n))?;
+            let mut store=AutoAssertNoGc::new(store);
+            let ty=crate::StorageType::ValType(ValType::ANYREF);
+            gc_ref.initialize_val(&mut store,&ty,16,crate::Val::AnyRef(None))?;
+            gc_ref.initialize_val(&mut store,&ty,16,crate::Val::AnyRef(value))?;
+            Ok(Self::from_cloned_gc_ref(&mut store,gc_ref))
+        }));
+        result
+    }
+    /// Some(payload), including Some(None) for JS undefined; None is not a box.
+    #[doc(hidden)]
+    pub fn offscript_js_value(&self,mut context:impl AsContextMut)->Result<Option<Option<Rooted<AnyRef>>>> {
+        let mut store=AutoAssertNoGc::new(context.as_context_mut().0);
+        let reference=self.inner.try_gc_ref(&store)?.unchecked_copy();
+        if reference.is_i31()||!store.require_gc_store()?.header(&reference)?.offscript_js_box(){return Ok(None);}
+        let value=reference.read_val(&mut store,&crate::StorageType::ValType(ValType::ANYREF),16)?;
+        Ok(Some(value.unwrap_anyref().copied()))
+    }
+    fn offscript_wrapper_offset(&self,store:&StoreOpaque)->Result<Option<u32>> {
+        let reference=self.inner.try_gc_ref(store)?;if reference.is_i31(){return Ok(None);}
+        let header=store.require_gc_store()?.header(reference)?;
+        if !matches!(header.kind(),Some(VMGcKind::StructRef|VMGcKind::ArrayRef)){return Ok(None);}
+        let Some(ty)=header.ty() else{return Ok(None)};
+        Ok(match store.engine().signatures().layout(ty) {
+            Some(wasmtime_environ::GcLayout::Array(a)) if a.offscript_wrapper=>Some(16),
+            Some(wasmtime_environ::GcLayout::Struct(s)) if s.offscript_wrapper=>Some(s.fields.last().unwrap().offset),
+            _=>None,
+        })
+    }
+    /// Whether this object belongs to the structurally isolated author domain.
+    #[doc(hidden)]
+    pub fn offscript_author_gc(&self,context:impl AsContext)->Result<bool>{Ok(self.offscript_wrapper_offset(context.as_context().0)?.is_some())}
+    /// Read the private, traced author-object/JS-wrapper identity edge.
+    #[doc(hidden)]
+    pub fn offscript_wrapper(&self,mut context:impl AsContextMut)->Result<Option<Rooted<AnyRef>>> {
+        let mut store=AutoAssertNoGc::new(context.as_context_mut().0);
+        let Some(offset)=self.offscript_wrapper_offset(&store)? else{return Ok(None)};
+        let reference=self.inner.try_gc_ref(&store)?.unchecked_copy();
+        Ok(reference.read_val(&mut store,&crate::StorageType::ValType(ValType::ANYREF),offset)?.unwrap_anyref().copied())
+    }
+    /// Set the private identity edge with the collector's full write barrier.
+    #[doc(hidden)]
+    pub fn offscript_set_wrapper(&self,mut context:impl AsContextMut,value:Option<Rooted<AnyRef>>)->Result<()> {
+        let mut store=AutoAssertNoGc::new(context.as_context_mut().0);
+        let offset=self.offscript_wrapper_offset(&store)?.context("not an author GC object")?;
+        let reference=self.inner.try_gc_ref(&store)?.unchecked_copy();
+        reference.write_val(&mut store,&crate::StorageType::ValType(ValType::ANYREF),offset,crate::Val::AnyRef(value))
+    }
+
+    /// The identity of this root registration for an on-demand retaining path.
+    #[doc(hidden)]
+    pub fn offscript_root_id(&self) -> GcRootIndex { self.inner }
+
     /// Get the type of this reference.
     ///
     /// # Errors
@@ -360,31 +421,21 @@ impl AnyRef {
             None => bail_bug!("invalid `VMGcKind`"),
         };
 
-        if kind.matches(VMGcKind::ExternRef) {
-            return Ok(HeapType::Any);
-        }
-
-        debug_assert!(kind.matches(VMGcKind::AnyRef));
-        debug_assert!(kind.matches(VMGcKind::EqRef));
-        let ty = match header.ty() {
-            Some(ty) => ty,
-            None => bail_bug!("ty should be present"),
-        };
-
         if kind.matches(VMGcKind::StructRef) {
-            return match StructType::from_shared_type_index(store.engine(), ty) {
-                Some(ty) => Ok(HeapType::ConcreteStruct(ty)),
-                None => bail_bug!("invalid struct type index"),
+            let ty=header.ty().ok_or_else(|| crate::format_err!("struct has no type index"))?;
+            return match StructType::from_shared_type_index(store.engine(),ty) {
+                Some(ty)=>Ok(HeapType::ConcreteStruct(ty)),
+                None=>bail_bug!("invalid struct type index"),
             };
         }
-
         if kind.matches(VMGcKind::ArrayRef) {
-            return match ArrayType::from_shared_type_index(store.engine(), ty) {
-                Some(ty) => Ok(HeapType::ConcreteArray(ty)),
-                None => bail_bug!("invalid array type index"),
+            let ty=header.ty().ok_or_else(|| crate::format_err!("array has no type index"))?;
+            return match ArrayType::from_shared_type_index(store.engine(),ty) {
+                Some(ty)=>Ok(HeapType::ConcreteArray(ty)),
+                None=>bail_bug!("invalid array type index"),
             };
         }
-
+        if matches!(kind,VMGcKind::ExternRef|VMGcKind::AnyRef) {return Ok(HeapType::Any);}
         bail_bug!("no other kinds of `anyref`s")
     }
 
@@ -707,10 +758,12 @@ unsafe impl WasmTy for Rooted<AnyRef> {
         self.ensure_matches_ty(store, ty)
     }
 
+    #[inline(always)]
     fn store(self, store: &mut AutoAssertNoGc<'_>, ptr: &mut MaybeUninit<ValRaw>) -> Result<()> {
         self.wasm_ty_store(store, ptr, ValRaw::anyref)
     }
 
+    #[inline]
     unsafe fn load(store: &mut AutoAssertNoGc<'_>, ptr: &ValRaw) -> Self {
         Self::wasm_ty_load(store, ptr.get_anyref(), AnyRef::from_cloned_gc_ref)
     }
@@ -751,10 +804,12 @@ unsafe impl WasmTy for Option<Rooted<AnyRef>> {
         self.is_some()
     }
 
+    #[inline(always)]
     fn store(self, store: &mut AutoAssertNoGc<'_>, ptr: &mut MaybeUninit<ValRaw>) -> Result<()> {
         <Rooted<AnyRef>>::wasm_ty_option_store(self, store, ptr, ValRaw::anyref)
     }
 
+    #[inline]
     unsafe fn load(store: &mut AutoAssertNoGc<'_>, ptr: &ValRaw) -> Self {
         <Rooted<AnyRef>>::wasm_ty_option_load(store, ptr.get_anyref(), AnyRef::from_cloned_gc_ref)
     }
@@ -781,10 +836,12 @@ unsafe impl WasmTy for OwnedRooted<AnyRef> {
         self.ensure_matches_ty(store, ty)
     }
 
+    #[inline(always)]
     fn store(self, store: &mut AutoAssertNoGc<'_>, ptr: &mut MaybeUninit<ValRaw>) -> Result<()> {
         self.wasm_ty_store(store, ptr, ValRaw::anyref)
     }
 
+    #[inline]
     unsafe fn load(store: &mut AutoAssertNoGc<'_>, ptr: &ValRaw) -> Self {
         Self::wasm_ty_load(store, ptr.get_anyref(), AnyRef::from_cloned_gc_ref)
     }
@@ -826,10 +883,12 @@ unsafe impl WasmTy for Option<OwnedRooted<AnyRef>> {
         self.is_some()
     }
 
+    #[inline(always)]
     fn store(self, store: &mut AutoAssertNoGc<'_>, ptr: &mut MaybeUninit<ValRaw>) -> Result<()> {
         <OwnedRooted<AnyRef>>::wasm_ty_option_store(self, store, ptr, ValRaw::anyref)
     }
 
+    #[inline]
     unsafe fn load(store: &mut AutoAssertNoGc<'_>, ptr: &ValRaw) -> Self {
         <OwnedRooted<AnyRef>>::wasm_ty_option_load(
             store,

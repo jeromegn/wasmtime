@@ -131,6 +131,15 @@ impl CompiledModule {
         start..end
     }
 
+    /// `function_range`, for a key that may have no compiled function.
+    #[inline]
+    pub fn try_function_range(&self, key: FuncKey) -> Option<Range<usize>> {
+        let loc = self.index.func_loc(key)?;
+        let start = usize::try_from(loc.start).unwrap();
+        let end = usize::try_from(loc.start + loc.length).unwrap();
+        Some(start..end)
+    }
+
     /// Get the Wasm-to-array trampoline for the given signature, as a
     /// range in the text segment.
     ///

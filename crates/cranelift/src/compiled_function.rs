@@ -38,7 +38,7 @@ pub struct FunctionAddressMap {
 }
 
 /// The metadata for the compiled function.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct CompiledFunctionMetadata {
     /// The function address map to translate from binary
     /// back to the original source.
@@ -73,6 +73,29 @@ pub struct CompiledFunction {
 }
 
 impl CompiledFunction {
+    // Offscript: numeric array-to-Wasm entries differ only in the callee
+    // relocation when inlining and debugging are disabled. Keep each final
+    // entry distinct, but reuse its immutable compilation template.
+    pub(crate) fn numeric_entry_copy(&self, callee: wasmtime_environ::FuncKey) -> Option<Self> {
+        if self.name_map.len() != 1 || self.debug_slot_descriptor.is_some()
+            || !self.breakpoint_patch_points.is_empty() {
+            return None;
+        }
+        let mut name_map = self.name_map.clone();
+        let name = name_map.values_mut().next()?;
+        if !matches!(wasmtime_environ::FuncKey::from_raw_parts(name.namespace, name.index),
+            wasmtime_environ::FuncKey::DefinedWasmFunction(..)) {
+            return None;
+        }
+        let (namespace, index) = callee.into_raw_parts();
+        *name = ir::UserExternalName { namespace, index };
+        Some(Self {
+            buffer: self.buffer.clone(), name_map, alignment: self.alignment,
+            metadata: self.metadata.clone(), debug_slot_descriptor: None,
+            breakpoint_patch_points: Vec::new(),
+        })
+    }
+
     /// Creates a [CompiledFunction] from a [`cranelift_codegen::MachBufferFinalized<Final>`]
     /// This function uses the information in the machine buffer to derive the traps and relocations
     /// fields. The compiled function metadata is loaded with the default values.

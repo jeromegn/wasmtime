@@ -34,6 +34,7 @@ pub use builder::builder;
 pub mod isa_builder;
 mod obj;
 pub use obj::*;
+pub mod compilation_progress;
 mod compiled_function;
 pub use compiled_function::*;
 
@@ -48,6 +49,16 @@ mod translate;
 mod trap;
 
 use self::compiler::Compiler;
+
+/// Bound machine emission on the current compiler worker; restore on unwind.
+pub fn offscript_with_code_limit<R>(limit:usize,task:impl FnOnce()->R)->R {
+    cranelift_codegen::offscript_with_code_limit(limit.min(u32::MAX as usize) as u32,task)
+}
+
+/// Size, including final constants, of a completed native function.
+pub fn offscript_function_code_size(function:&dyn std::any::Any)->Option<usize> {
+    function.downcast_ref::<CompiledFunction>().map(|f|f.buffer.data().len())
+}
 
 /// Implementation limit on the number of (non-default) targets in a
 /// `br_table`.
@@ -484,3 +495,7 @@ enum Reachability<T> {
     /// `FuncTranslationStacks::reachable` as necessary.
     Unreachable,
 }
+
+mod pretranslation_cache;
+
+pub mod function_cache_stats;

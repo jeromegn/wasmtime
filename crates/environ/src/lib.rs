@@ -31,6 +31,7 @@ mod gc;
 mod hostcall;
 mod key;
 mod module;
+mod module_exports;
 mod module_artifacts;
 mod module_types;
 pub mod obj;
@@ -60,6 +61,7 @@ pub use crate::gc::*;
 pub use crate::hostcall::*;
 pub use crate::key::*;
 pub use crate::module::*;
+pub use crate::module_exports::ModuleExports;
 pub use crate::module_artifacts::*;
 pub use crate::module_types::*;
 pub use crate::ref_bits::*;
@@ -117,3 +119,47 @@ fn property_check() -> mutatis::check::Check {
     }
     check
 }
+
+/// Offscript: small integers as immediate Numbers.
+///
+/// The Number type is the final struct with one immutable `f64` field and
+/// no supertype. With this on, a reference whose low two bits are `10` is a
+/// value of that type that is not in the heap: the integer in its upper 30
+/// bits. Heap references are 8-byte aligned and `i31` references have bit 0
+/// set, so the pattern is free, and every existing `i31` value keeps its
+/// meaning. Creating a Number that is such an integer yields the immediate;
+/// type tests, casts and the field's read accept both forms.
+/// `OFFSCRIPT_SMALL_INTEGERS=0` turns it off (measurement; not part of any
+/// cache key).
+pub fn offscript_small_integers() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("OFFSCRIPT_SMALL_INTEGERS").as_deref() != Ok("0"))
+}
+
+/// An immediate Number's low bits, under `SMALL_INTEGER_MASK`.
+pub const SMALL_INTEGER_TAG: u32 = 0b10;
+/// The bits that tell references apart: `00` heap, `x1` i31, `10` Number.
+pub const SMALL_INTEGER_MASK: u32 = 0b11;
+/// Immediate Numbers are the integers in `-SMALL_INTEGER_BIAS ..
+/// SMALL_INTEGER_BIAS`.
+pub const SMALL_INTEGER_BIAS: i32 = 1 << 29;
+
+/// Whether `ty` is the Number type of [`offscript_small_integers`].
+pub fn offscript_is_number_type(ty: &WasmSubType) -> bool {
+    ty.is_final
+        && ty.supertype.is_none()
+        && !ty.composite_type.shared
+        && match &ty.composite_type.inner {
+            WasmCompositeInnerType::Struct(s) => {
+                s.fields.len() == 1
+                    && !s.fields[0].mutable
+                    && s.fields[0].element_type == WasmStorageType::Val(WasmValType::F64)
+            }
+            _ => false,
+        }
+}
+
+#[cfg(feature = "compile")]
+mod non_collecting;
+#[cfg(feature = "compile")]
+pub use non_collecting::{non_collecting_functions, NON_COLLECTING_IMPORTS};

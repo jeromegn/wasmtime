@@ -355,7 +355,7 @@ impl DrcHeap {
                                 Self::trace_offset(stack, data, *offset)?;
                             }
                         }
-                        TraceInfo::Array { gc_ref_elems: true } => {
+                        TraceInfo::Array { gc_ref_elems: true, .. } => {
                             let len = this.array_len(gc_ref.as_arrayref_unchecked())?;
                             let len_usize = usize::try_from(len)?;
 
@@ -385,7 +385,7 @@ impl DrcHeap {
                             }
                         }
                         TraceInfo::Array {
-                            gc_ref_elems: false,
+                            gc_ref_elems: false, ..
                         } => {}
                     }
                 } else {

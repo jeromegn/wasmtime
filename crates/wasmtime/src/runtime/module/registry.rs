@@ -225,6 +225,33 @@ impl ModuleRegistry {
         self.modules.iter()
     }
 
+    /// Offscript: forget the module `id`, and its code once no other
+    /// registered module shares it. The caller guarantees that nothing in
+    /// the store refers to the module's code or instances any more
+    /// (`StoreOpaque::release_instances`).
+    pub(crate) fn unregister_module(&mut self, id: RegisteredModuleId) {
+        let Some(module) = self.modules.remove(id) else {
+            return;
+        };
+        let key = module.engine_code().text_range().start;
+        let Some(store_code_pc) = self.store_code.get(key).copied() else {
+            return;
+        };
+        let unused = match self.loaded_code.get_mut(store_code_pc) {
+            Some(loaded) => {
+                if let Some(slot) = loaded.modules.get_mut(module.env_module().module_index) {
+                    *slot = None;
+                }
+                loaded.modules.values().all(Option::is_none)
+            }
+            None => false,
+        };
+        if unused {
+            self.loaded_code.remove(store_code_pc);
+            self.store_code.remove(key);
+        }
+    }
+
     /// Registers a new module with the registry.
     ///
     /// Returns an error if `module` was not compiled by `engine`.
@@ -333,6 +360,18 @@ impl ModuleRegistry {
         }
 
         Ok(id)
+    }
+
+    /// Identity-only lookup for the private suspension gate. Avoid building
+    /// FrameInfo, allocating names, or symbolizing DWARF on each suspension.
+    #[cfg(feature = "stack-switching")]
+    pub(crate) fn lookup_module_function(&self, pc: usize) -> Option<(&Module, u32)> {
+        let (code, offset) = self.loaded_code_by_pc(pc)?;
+        let FuncKey::DefinedWasmFunction(module_index, defined) =
+            code.index.func_by_text_offset(u32::try_from(offset).ok()?)? else { return None };
+        let module_id = (*code.modules.get(module_index)?)?;
+        let module = self.modules.get(module_id)?;
+        Some((module, module.env_module().func_index(defined).as_u32()))
     }
 
     /// Fetches frame information about a program counter in a backtrace.

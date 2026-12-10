@@ -1,4 +1,4 @@
-mod gc;
+pub(crate) mod gc;
 pub(crate) mod stack_switching;
 
 use crate::alias_region::{AliasRegions, GcAccess};
@@ -12,7 +12,7 @@ use crate::{
     BuiltinFunctionSignatures, Reachability, TRAP_ARRAY_OUT_OF_BOUNDS, TRAP_GC_HEAP_CORRUPT,
     TRAP_TABLE_OUT_OF_BOUNDS,
 };
-use cranelift_codegen::cursor::FuncCursor;
+use cranelift_codegen::cursor::{Cursor as _, FuncCursor};
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::immediates::{Ieee32, Ieee64, Imm64, V128Imm};
 use cranelift_codegen::ir::{
@@ -231,6 +231,14 @@ pub struct FuncEnvironment<'module_environment> {
     /// spill, and this isn't any worse than reloading each time.
     epoch_ptr_var: cranelift_frontend::Variable,
 
+    /// Offscript: the `*mut VMStoreContext`, loaded once at the top of the
+    /// entry block of functions compiled without optimization (which has no
+    /// GVN to merge the reloads). Fuel saves and reloads around every call,
+    /// epoch checks and GC heap accesses each reloaded it from the vmctx:
+    /// about half the CLIF of a call-dense GC unit with fuel. As with
+    /// `epoch_ptr_var`, keeping it is no worse than reloading it.
+    vmstore_context_ptr: Option<ir::Value>,
+
     fuel_consumed: i64,
 
     /// A stack limit for when signals-based traps are disabled.
@@ -241,6 +249,15 @@ pub struct FuncEnvironment<'module_environment> {
     /// always present even if this is a "leaf" function, as we have to call
     /// into the host to trap when signal handlers are disabled.
     pub(crate) stack_limit_at_function_entry: Option<VmctxLoadChain>,
+
+    /// Offscript: the function `fs_small_integer` of this module (its
+    /// export or import `func/fs_small_integer`), looked up at the first call.
+    pub(crate) offscript_small_integer: Option<[Option<FuncIndex>; 2]>,
+
+    /// Offscript: this module's `fs_units_index_of_u8` and `_u16`
+    /// (`offscript_array_search_functions`), looked up at the first call.
+    offscript_codec: Option<text_codec::Primitives>,
+    offscript_array_search: Option<[Option<(FuncIndex, ModuleInternedTypeIndex)>; 2]>,
 
     /// Function-local support for translating stack-switching operations.
     stack_switching: StackSwitchingSupport,
@@ -261,6 +278,9 @@ pub struct FuncEnvironment<'module_environment> {
     branch_hints: Option<Peekable<SectionLimitedIntoIter<'module_environment, BranchHint>>>,
     /// Module-relative byte offset of the current function body's start.
     func_body_offset: u64,
+
+    /// Validated bounded helper; no entry epoch callback can collect.
+    non_collecting_function: bool,
 
     /// Cached alias regions for alias analysis.
     pub(crate) alias_regions: AliasRegions<VMOffsets<u8>>,
@@ -292,6 +312,7 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
         let isa = compiler.isa();
         let offsets = VMOffsets::new(isa.pointer_bytes(), &translation.module);
         Self {
+            non_collecting_function: func_index.is_some_and(|i| translation.module.functions[i].non_collecting),
             key,
             isa,
             module: &translation.module,
@@ -314,6 +335,7 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
             fuel_var: Variable::reserved_value(),
             epoch_deadline_var: Variable::reserved_value(),
             epoch_ptr_var: Variable::reserved_value(),
+            vmstore_context_ptr: None,
 
             // Start with at least one fuel being consumed because even empty
             // functions should consume at least some fuel.
@@ -322,6 +344,9 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
             translation,
 
             stack_limit_at_function_entry: None,
+            offscript_small_integer: None,
+            offscript_codec: None,
+            offscript_array_search: None,
 
             stack_switching: StackSwitchingSupport::default(),
 
@@ -578,6 +603,20 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
 
     /// Get the `*mut VMStoreContext` value for our `VMContext`.
     fn get_vmstore_context_ptr(&mut self, builder: &mut FunctionBuilder) -> ir::Value {
+        if let Some(ptr) = self.vmstore_context_ptr {
+            return ptr;
+        }
+        // Offscript: without optimization, load it once, at the top of
+        // the entry block, where it dominates every use.
+        if self.isa.flags().opt_level() == cranelift_codegen::settings::OptLevel::None
+            && let Some(entry) = builder.func.layout.entry_block()
+        {
+            let vmctx = self.vmctx_val(&mut builder.cursor());
+            let mut pos = FuncCursor::new(builder.func).at_first_insertion_point(entry);
+            let ptr = self.alias_regions.vmctx().store_context().load(&mut pos, vmctx);
+            self.vmstore_context_ptr = Some(ptr);
+            return ptr;
+        }
         let vmctx = self.vmctx_val(&mut builder.cursor());
         self.alias_regions
             .vmctx()
@@ -1922,6 +1961,7 @@ struct Call<'a, 'func, 'module_env> {
     env: &'a mut FuncEnvironment<'module_env>,
     srcloc: ir::SourceLoc,
     tail: bool,
+    non_collecting: bool,
 }
 
 enum CheckIndirectCallTypeSignature {
@@ -1948,6 +1988,7 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
             env,
             srcloc,
             tail: false,
+            non_collecting: false,
         }
     }
 
@@ -1962,6 +2003,7 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
             env,
             srcloc,
             tail: true,
+            non_collecting: false,
         }
     }
 
@@ -1972,6 +2014,7 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
         sig_ref: ir::SigRef,
         wasm_call_args: &[ir::Value],
     ) -> WasmResult<Reachability<CallRets>> {
+        self.non_collecting = self.env.module.functions[callee_index].non_collecting;
         let mut real_call_args = Vec::with_capacity(wasm_call_args.len() + 2);
         let caller_vmctx = self
             .builder
@@ -2555,7 +2598,29 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
         }
     }
 
+    // Debug-build executable assertion: collection must fail before moving any
+    // object if an inference bug reaches it while a caller omitted its roots.
+    fn begin_non_collecting_call(&mut self) -> Option<(ir::Value, ir::Value)> {
+        if !cfg!(debug_assertions) || !self.non_collecting || self.tail { return None; }
+        let ptr = self.env.get_vmstore_context_ptr(self.builder);
+        let depth = self.env.alias_regions.vm_store_context().non_collecting_depth()
+            .load(&mut self.builder.cursor(), ptr);
+        let next = self.builder.ins().iadd_imm(depth, 1);
+        self.env.alias_regions.vm_store_context().non_collecting_depth()
+            .store(&mut self.builder.cursor(), ptr, next);
+        Some((ptr, depth))
+    }
+
+    fn finish_non_collecting_call(&mut self, inst: ir::Inst, guard: Option<(ir::Value, ir::Value)>) {
+        if self.non_collecting { self.builder.declare_call_non_collecting(inst); }
+        if let Some((ptr, depth)) = guard {
+            self.env.alias_regions.vm_store_context().non_collecting_depth()
+                .store(&mut self.builder.cursor(), ptr, depth);
+        }
+    }
+
     fn direct_call_inst(&mut self, callee: ir::FuncRef, args: &[ir::Value]) -> CallRets {
+        let guard = self.begin_non_collecting_call();
         let sig_ref = self.builder.func.dfg.ext_funcs[callee].signature;
         if self.tail {
             self.builder.ins().return_call(callee, args);
@@ -2568,12 +2633,14 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
             self.builder.switch_to_block(continuation_block);
             self.builder.seal_block(continuation_block);
             self.attach_tags(inst);
+            self.finish_non_collecting_call(inst, guard);
             results
         } else {
             let inst = self.builder.ins().call(callee, args);
             let results = self.results_from_call_inst(inst);
             self.handle_call_result_stackmap(&results, sig_ref);
             self.attach_tags(inst);
+            self.finish_non_collecting_call(inst, guard);
             results
         }
     }
@@ -2584,6 +2651,7 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
         func_addr: ir::Value,
         args: &[ir::Value],
     ) -> CallRets {
+        let guard = self.begin_non_collecting_call();
         if self.tail {
             self.builder
                 .ins()
@@ -2600,12 +2668,14 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
             self.builder.switch_to_block(continuation_block);
             self.builder.seal_block(continuation_block);
             self.attach_tags(inst);
+            self.finish_non_collecting_call(inst, guard);
             results
         } else {
             let inst = self.builder.ins().call_indirect(sig_ref, func_addr, args);
             let results = self.results_from_call_inst(inst);
             self.handle_call_result_stackmap(&results, sig_ref);
             self.attach_tags(inst);
+            self.finish_non_collecting_call(inst, guard);
             results
         }
     }
@@ -2921,6 +2991,160 @@ impl FuncEnvironment<'_> {
             len,
         )?;
         self.post_translate_bulk_op(builder, fuel)
+    }
+
+    /// Offscript: `Some(false)` when `function` is `fs_is_small_integer`
+    /// and `Some(true)` when it is `fs_small_integer_value`, whose calls
+    /// compile to the test and the decode of an immediate Number
+    /// (`wasmtime_environ::offscript_small_integers`). The functions' own
+    /// bodies compute the same results from the Number's value.
+    pub fn offscript_small_integer_call(&mut self, function: FuncIndex) -> Option<bool> {
+        if !wasmtime_environ::offscript_small_integers() {
+            return None;
+        }
+        let module = self.module;
+        let found = *self.offscript_small_integer.get_or_insert_with(|| {
+            ["func/fs_is_small_integer", "func/fs_small_integer_value"].map(|name| {
+                let atom = module.strings.get_atom(name)?;
+                if let Some(wasmtime_environ::EntityIndex::Function(index)) = module.exports.get(&atom) {
+                    return Some(*index);
+                }
+                module.initializers.iter().find_map(|initializer| match initializer {
+                    wasmtime_environ::Initializer::Import {
+                        field,
+                        index: wasmtime_environ::EntityIndex::Function(index),
+                        ..
+                    } if *field == atom => Some(*index),
+                    _ => None,
+                })
+            })
+        });
+        found.iter().position(|index| *index == Some(function)).map(|position| position == 1)
+    }
+
+    /// Offscript: when `function` is this module's `fs_units_index_of_u8`
+    /// or `fs_units_index_of_u16` (`offscript_array_search_functions`),
+    /// the element size its calls search (1 or 2) and the array type.
+    pub fn offscript_array_search_call(
+        &mut self,
+        function: FuncIndex,
+    ) -> Option<(u8, ModuleInternedTypeIndex)> {
+        let (translation, types) = (self.translation, self.types);
+        let found = *self
+            .offscript_array_search
+            .get_or_insert_with(|| offscript_array_search_functions(translation, types));
+        found.iter().enumerate().find_map(|(position, entry)| match *entry {
+            Some((index, ty)) if index == function => Some((position as u8 + 1, ty)),
+            _ => None,
+        })
+    }
+
+    /// Offscript: a call to `fs_units_index_of_u8`/`_u16`, which search
+    /// `array[max(start, 0) .. min(end, len)]` for the first element equal to
+    /// `code` and return its index or -1, trapping only on a null array (their
+    /// Wasm bodies do exactly this). A range of at least
+    /// `offscript_array_search_min()` elements calls the host's
+    /// `array_index_of_u8`/`_u16` (`memchr`; SSE2 for 16-bit units) on the
+    /// elements' native address; a shorter one calls the function itself,
+    /// whose loop costs less than the crossing.
+    pub fn translate_offscript_array_search(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        function: FuncIndex,
+        (elem_size, array_ty): (u8, ModuleInternedTypeIndex),
+        args: &[ir::Value],
+    ) -> WasmResult<ir::Value> {
+        let &[array, code, start, end] = args else {
+            unreachable!("checked by offscript_array_search_functions");
+        };
+        let len = self.translate_array_len(builder, array)?;
+        let zero = builder.ins().iconst(I32, 0);
+        let first = builder.ins().smax(start, zero);
+        let last = builder.ins().smin(end, len);
+        let count = builder.ins().isub(last, first);
+        let empty = builder.ins().icmp(IntCC::SignedLessThanOrEqual, count, zero);
+        let max_code = if elem_size == 1 { 0xff } else { 0xffff };
+        let out_of_range = builder.ins().icmp_imm(IntCC::UnsignedGreaterThan, code, max_code);
+        let none = builder.ins().bor(empty, out_of_range);
+
+        let search = builder.create_block();
+        let host = builder.create_block();
+        let wasm = builder.create_block();
+        let done = builder.create_block();
+        builder.append_block_param(done, I32);
+        let minus_one = builder.ins().iconst(I32, -1);
+        builder.ins().brif(none, done, &[minus_one.into()], search, &[]);
+
+        builder.seal_block(search);
+        builder.switch_to_block(search);
+        let short = builder.ins().icmp_imm(
+            IntCC::SignedLessThan,
+            count,
+            i64::from(offscript_array_search_min()),
+        );
+        builder.ins().brif(short, wasm, &[], host, &[]);
+
+        // Short: the function's own loop.
+        builder.seal_block(wasm);
+        builder.switch_to_block(wasm);
+        let ty = self.module.functions[function].signature.unwrap_module_type_index();
+        let sig_ref = self.get_or_create_interned_sig_ref(builder.func, ty);
+        let srcloc = builder.srcloc();
+        let found = match self.translate_call(builder, srcloc, function, sig_ref, &[array, code, first, last])? {
+            Reachability::Reachable(results) => results[0],
+            Reachability::Unreachable => {
+                unreachable!("a call to a defined or imported function returns")
+            }
+        };
+        builder.ins().jump(done, &[found.into()]);
+
+        // Long: the host scan. `first < last <= len`, so the element offset
+        // is exact in 32 bits (as in `gc::array_elem_addr`), and nothing
+        // collects between here and the end of the call.
+        builder.seal_block(host);
+        builder.switch_to_block(host);
+        let base_size = self.array_layout(array_ty)?.base_size;
+        let offset = builder.ins().imul_imm(first, i64::from(elem_size));
+        let offset = builder.ins().iadd_imm(offset, i64::from(base_size));
+        let offset = builder.ins().iadd(array, offset);
+        let offset = builder.ins().uextend(I64, offset);
+        let heap_base = self.get_gc_heap_base(builder)?;
+        let ptr = builder.ins().iadd(heap_base, offset);
+        let count64 = builder.ins().uextend(I64, count);
+        let vmctx = self.vmctx_val(&mut builder.cursor());
+        let libcall = if elem_size == 1 {
+            self.builtin_functions.array_index_of_u8(builder.func)
+        } else {
+            self.builtin_functions.array_index_of_u16(builder.func)
+        };
+        let call = builder.ins().call(libcall, &[vmctx, ptr, code, count64]);
+        let at = builder.func.dfg.first_result(call);
+        let at = builder.ins().ireduce(I32, at);
+        let missing = builder.ins().icmp(IntCC::Equal, at, count);
+        let index = builder.ins().iadd(first, at);
+        let result = builder.ins().select(missing, minus_one, index);
+        builder.ins().jump(done, &[result.into()]);
+
+        builder.seal_block(done);
+        builder.switch_to_block(done);
+        Ok(builder.block_params(done)[0])
+    }
+
+    /// Whether `value` is an immediate Number, as an `i32`.
+    pub fn offscript_is_small_integer(&mut self, builder: &mut FunctionBuilder, value: ir::Value) -> ir::Value {
+        let bits = builder
+            .ins()
+            .band_imm_u(value, i64::from(wasmtime_environ::SMALL_INTEGER_MASK));
+        let immediate =
+            builder
+                .ins()
+                .icmp_imm_u(IntCC::Equal, bits, i64::from(wasmtime_environ::SMALL_INTEGER_TAG));
+        builder.ins().uextend(ir::types::I32, immediate)
+    }
+
+    /// The integer of an immediate Number.
+    pub fn offscript_small_integer_value(&mut self, builder: &mut FunctionBuilder, value: ir::Value) -> ir::Value {
+        builder.ins().sshr_imm_u(value, 2)
     }
 
     pub fn translate_ref_i31(
@@ -3407,7 +3631,15 @@ impl FuncEnvironment<'_> {
                         .translate_read_gc_reference(self, builder, ref_ty, src, flags)
                 } else {
                     let ty = super::value_type(self.isa, wasm_ty);
-                    let mut flags = ir::MemFlagsData::trusted();
+                    // Immutable scalar imports include relocatable unit site
+                    // addresses. Their values cannot change across helper calls
+                    // or loop iterations, just like the non-moving references
+                    // above. Preserve that fact for GVN and loop hoisting.
+                    let mut flags = if global_ty.mutability {
+                        ir::MemFlagsData::trusted()
+                    } else {
+                        ir::MemFlagsData::trusted().with_readonly().with_can_move()
+                    };
                     // Store vector globals in little-endian format to avoid
                     // byte swaps on big-endian platforms since at-rest vectors
                     // should already be in little-endian format anyway.
@@ -3936,6 +4168,97 @@ impl FuncEnvironment<'_> {
         if entity.allows_memset(self)
             && let Some(value) = self.fill_value_as_memset(builder, elem_ty, value)
         {
+            // Offscript: a fresh array's zeros, when few, are stored inline
+            // as whole words. The libcall's fixed cost (the transition to
+            // the host and `memset`'s own dispatch) is several times the
+            // work for a short string's backing array. A fresh object's size
+            // is rounded up to 8 bytes and its elements start on a multiple
+            // of 8, so the last word stays inside the object.
+            if let CheckedEntity::Array {
+                initialized: false,
+                ty,
+                ..
+            } = entity
+                && offscript_inline_zero_fill()
+                && self.array_layout(ty)?.base_size % 8 == 0
+                && matches!(
+                    builder.func.dfg.value_def(value).inst().map(|inst| builder.func.dfg.insts[inst]),
+                    Some(ir::InstructionData::UnaryImm { opcode: ir::Opcode::Iconst, imm }) if imm.bits() == 0
+                )
+            {
+                const INLINE_ZERO_MAX_BYTES: i64 = 128;
+                let access = GcAccess::ArrayElements { ty };
+                let region = self
+                    .alias_regions
+                    .gc_access_region(builder.func, self.types, access);
+                let flags = ir::MemFlagsData::trusted()
+                    .with_endianness(Endianness::Little)
+                    .with_alias_region(Some(region));
+                let current_block = builder.current_block().unwrap();
+                let small_block = builder.create_block();
+                let loop_block = builder.create_block();
+                let libcall_block = builder.create_block();
+                let continue_block = builder.create_block();
+                builder.ensure_inserted_block();
+                builder.insert_block_after(small_block, current_block);
+                builder.insert_block_after(loop_block, small_block);
+                builder.insert_block_after(libcall_block, loop_block);
+                builder.insert_block_after(continue_block, libcall_block);
+                builder.set_cold_block(libcall_block);
+                let small = builder.ins().icmp_imm_u(
+                    IntCC::UnsignedLessThanOrEqual,
+                    copy_byte_len,
+                    INLINE_ZERO_MAX_BYTES,
+                );
+                builder
+                    .ins()
+                    .brif(small, small_block, &[], libcall_block, &[]);
+
+                builder.switch_to_block(small_block);
+                builder.seal_block(small_block);
+                let end_addr = builder.ins().iadd(dst_elem_addr, copy_byte_len);
+                let empty = builder.ins().icmp_imm_s(IntCC::Equal, copy_byte_len, 0);
+                builder.ins().brif(
+                    empty,
+                    continue_block,
+                    &[],
+                    loop_block,
+                    &[dst_elem_addr.into()],
+                );
+
+                builder.switch_to_block(loop_block);
+                let word_addr = builder.append_block_param(loop_block, pointer_ty);
+                let zero = builder.ins().iconst(ir::types::I64, 0);
+                builder.ins().store(flags, zero, word_addr, 0);
+                let next_addr = builder.ins().iadd_imm_s(word_addr, 8);
+                let more = builder
+                    .ins()
+                    .icmp(IntCC::UnsignedLessThan, next_addr, end_addr);
+                builder.ins().brif(
+                    more,
+                    loop_block,
+                    &[next_addr.into()],
+                    continue_block,
+                    &[],
+                );
+
+                builder.switch_to_block(libcall_block);
+                builder.seal_block(libcall_block);
+                self.raw_bulk_memory_operation(
+                    builder,
+                    BulkOp::MemoryFill {
+                        dst: dst_elem_addr,
+                        val: value,
+                        len: copy_byte_len,
+                    },
+                )?;
+                builder.ins().jump(continue_block, &[]);
+
+                builder.switch_to_block(continue_block);
+                builder.seal_block(loop_block);
+                builder.seal_block(continue_block);
+                return Ok(());
+            }
             return self.raw_bulk_memory_operation(
                 builder,
                 BulkOp::MemoryFill {
@@ -4631,6 +4954,84 @@ impl FuncEnvironment<'_> {
             );
         }
 
+        // Offscript: the copying and null collectors read and write GC
+        // references in the GC heap as plain 32-bit loads and stores, with no
+        // barriers (`gc::copying`, `gc::null`), and nothing in a copy can
+        // collect, so between two GC arrays a copy of references can be a
+        // `memmove` of their 32-bit elements (the FIXME above). The bounds
+        // checks above and the overlap semantics of `memmove` are unchanged.
+        // A constant length takes `raw_bulk_memory_operation`'s inline copy
+        // or its libcall. Otherwise a copy of up to four references keeps the
+        // per-element loop below and a longer one calls `memmove`: measured
+        // on x86-64, the loop costs about 40 instructions plus 8 per element
+        // and the libcall about 80 plus 0.3 per element.
+        let barrier_free_refs = type_forbids_memcpy
+            && dst_element_size == src_element_size
+            && matches!(
+                (dst_entity, src_entity),
+                (CheckedEntity::Array { .. }, CheckedEntity::Array { .. })
+            )
+            && matches!(
+                self.tunables.collector,
+                // The generational collector marks the destination's cards
+                // after the `memmove` (`gc::emit_card_range_mark`).
+                Some(
+                    wasmtime_environ::Collector::Copying
+                        | wasmtime_environ::Collector::MarkCompact
+                        | wasmtime_environ::Collector::Generational
+                        | wasmtime_environ::Collector::Null
+                )
+            )
+            && match dst_entity.storage_type(self) {
+                WasmStorageType::Val(WasmValType::Ref(ty)) => matches!(
+                    ty.heap_type.top(),
+                    WasmHeapTopType::Extern | WasmHeapTopType::Any | WasmHeapTopType::Exn
+                ),
+                _ => false,
+            };
+        let mut join_block = None;
+        if barrier_free_refs {
+            let memmove = BulkOp::MemoryCopy {
+                dst: dst_elem_addr,
+                src: src_elem_addr,
+                len: dst_copy_byte_len,
+                const_len: const_count.and_then(|c| c.checked_mul(u64::from(dst_element_size))),
+                src_entity,
+                dst_entity,
+            };
+            let generational =
+                self.tunables.collector == Some(wasmtime_environ::Collector::Generational);
+            if const_count.is_some() {
+                self.raw_bulk_memory_operation(builder, memmove)?;
+                if generational {
+                    gc::emit_card_range_mark(self, builder, dst_elem_addr, dst_copy_byte_len)?;
+                }
+                return Ok(());
+            }
+            const LOOP_COPY_MAX_BYTES: i64 = 16;
+            let loop_block = builder.create_block();
+            let memmove_block = builder.create_block();
+            let join = builder.create_block();
+            let short = builder.ins().icmp_imm(
+                IntCC::UnsignedLessThanOrEqual,
+                dst_copy_byte_len,
+                LOOP_COPY_MAX_BYTES,
+            );
+            builder
+                .ins()
+                .brif(short, loop_block, &[], memmove_block, &[]);
+            builder.seal_block(memmove_block);
+            builder.seal_block(loop_block);
+            builder.switch_to_block(memmove_block);
+            self.raw_bulk_memory_operation(builder, memmove)?;
+            if generational {
+                gc::emit_card_range_mark(self, builder, dst_elem_addr, dst_copy_byte_len)?;
+            }
+            builder.ins().jump(join, &[]);
+            builder.switch_to_block(loop_block);
+            join_block = Some(join);
+        }
+
         // For other copies, this is a per-element loop. Use the helper to
         // setup the general structure, and then the per-element closures is
         // used to dispatch `other` further.
@@ -4723,6 +5124,11 @@ impl FuncEnvironment<'_> {
             },
         )?;
 
+        if let Some(join) = join_block {
+            builder.ins().jump(join, &[]);
+            builder.seal_block(join);
+            builder.switch_to_block(join);
+        }
         Ok(())
     }
 
@@ -5347,6 +5753,7 @@ impl FuncEnvironment<'_> {
     }
 
     pub fn before_translate_function(&mut self, builder: &mut FunctionBuilder) -> WasmResult<()> {
+        builder.set_non_collecting_reference_limit(self.tunables.offscript_non_collecting_max_live);
         // If an explicit stack limit is requested, emit one here at the start
         // of the function.
         if let Some(limit) = self.stack_limit_at_function_entry.take() {
@@ -5364,8 +5771,10 @@ impl FuncEnvironment<'_> {
             self.fuel_function_entry(builder);
         }
 
-        // Initialize `epoch_var` with the current epoch.
-        if self.tunables.epoch_interruption {
+        // Proven bounded helpers have neither loops nor recursive call cycles,
+        // nor effects that invoke host code. Omitting their entry check makes
+        // the proof hold with epochs too. All unbounded paths retain checks.
+        if self.tunables.epoch_interruption && !self.non_collecting_function {
             self.epoch_function_entry(builder);
         }
 
@@ -6660,3 +7069,90 @@ impl CheckedEntity {
         }
     }
 }
+
+/// Whether a fresh array's few zeros are stored inline rather than through
+/// the fill libcall (`OFFSCRIPT_INLINE_ZERO_FILL=0` turns it off for
+/// measurement).
+fn offscript_inline_zero_fill() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OFFSCRIPT_INLINE_ZERO_FILL").as_deref() != Ok("0"))
+}
+
+/// Offscript: whether calls to the runtime's `fs_units_index_of_u8`/`_u16`
+/// become a bulk search (`OFFSCRIPT_ARRAY_SEARCH=0` keeps them calls).
+fn offscript_array_search_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OFFSCRIPT_ARRAY_SEARCH").as_deref() != Ok("0"))
+}
+
+/// Offscript: the shortest range, in elements, searched by the host rather
+/// than by the function's own loop (`OFFSCRIPT_ARRAY_SEARCH_MIN`).
+fn offscript_array_search_min() -> u32 {
+    static MIN: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("OFFSCRIPT_ARRAY_SEARCH_MIN")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(OFFSCRIPT_ARRAY_SEARCH_MIN)
+    })
+}
+
+/// See `offscript_array_search_min` and docs/gc-array-access.md.
+const OFFSCRIPT_ARRAY_SEARCH_MIN: u32 = 16;
+
+/// Offscript: the module's functions `fs_units_index_of_u8` and
+/// `fs_units_index_of_u16`, with their array type: defined functions found by
+/// their name-section name (the runtime's), imported ones by their import
+/// name `func/NAME` (a unit's), when the signature is `(ref null? $a, i32,
+/// i32, i32) -> i32` and `$a` is an array of `i8` (`i16`). Also part of the
+/// pre-translation cache's function fingerprint, since calls to them
+/// translate differently. Without a name section, calls stay calls.
+pub(crate) fn offscript_array_search_functions(
+    translation: &ModuleTranslation<'_>,
+    types: &ModuleTypesBuilder,
+) -> [Option<(FuncIndex, ModuleInternedTypeIndex)>; 2] {
+    if !offscript_array_search_enabled() {
+        return [None, None];
+    }
+    let module = &translation.module;
+    let named = translation.debuginfo.name_section.offscript_array_search;
+    let find = |position: usize, name: &str, storage: WasmStorageType| {
+        let index = match named[position] {
+            Some(index) if module.defined_func_index(index).is_some() => index,
+            _ => {
+                let atom = module.strings.get_atom(name)?;
+                module.initializers.iter().find_map(|initializer| match initializer {
+                    wasmtime_environ::Initializer::Import {
+                        field,
+                        index: wasmtime_environ::EntityIndex::Function(index),
+                        ..
+                    } if *field == atom => Some(*index),
+                    _ => None,
+                })?
+            }
+        };
+        let signature = module.functions[index].signature.unwrap_module_type_index();
+        let func = types.unwrap_func(signature).ok()?;
+        let [WasmValType::Ref(array), WasmValType::I32, WasmValType::I32, WasmValType::I32] =
+            func.params()
+        else {
+            return None;
+        };
+        if func.results() != [WasmValType::I32] {
+            return None;
+        }
+        let WasmHeapType::ConcreteArray(EngineOrModuleTypeIndex::Module(array_ty)) = array.heap_type
+        else {
+            return None;
+        };
+        (types.unwrap_array(array_ty).ok()?.0.element_type == storage).then_some((index, array_ty))
+    };
+    [
+        find(0, "func/fs_units_index_of_u8", WasmStorageType::I8),
+        find(1, "func/fs_units_index_of_u16", WasmStorageType::I16),
+    ]
+}
+
+
+mod text_codec;
+pub(crate) use text_codec::{offscript_codec_functions, offscript_codec_bulk_enabled};

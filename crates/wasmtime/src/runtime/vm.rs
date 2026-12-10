@@ -430,6 +430,28 @@ impl ModuleRuntimeInfo {
     }
 }
 
+#[cfg(all(has_native_signals, target_os = "linux", feature = "std"))]
+pub(crate) use self::sys::offscript_file_map;
+
+/// Offscript: see `crate::offscript_file_map_faults`.
+pub fn offscript_file_map_faults() -> u64 {
+    #[cfg(all(feature = "std", has_native_signals, has_virtual_memory, target_os = "linux"))]
+    return sys::offscript_file_map::faults();
+    #[allow(unreachable_code)]
+    0
+}
+
+/// Offscript: see `crate::offscript_file_mapped`.
+pub fn offscript_file_mapped(start: usize, len: usize) -> bool {
+    #[cfg(all(feature = "std", has_native_signals, has_virtual_memory, target_os = "linux"))]
+    return sys::offscript_file_map::overlaps(start, len);
+    #[allow(unreachable_code)]
+    {
+        let _ = (start, len);
+        false
+    }
+}
+
 /// Returns the host OS page size, in bytes.
 #[cfg(has_virtual_memory)]
 pub fn host_page_size() -> usize {

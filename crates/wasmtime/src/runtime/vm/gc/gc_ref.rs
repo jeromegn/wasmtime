@@ -29,6 +29,18 @@ const _: () = {
 };
 
 impl VMGcHeader {
+    /// A Offscript JS host value has a traced payload, not Rust host data.
+    pub(crate) fn offscript_js_box(&self)->bool {
+        self.kind()==Some(VMGcKind::AnyRef) && self.reserved_u26()&!1==wasmtime_environ::OFFSCRIPT_JS_BOX_BITS
+    }
+
+    /// A traced host value outside eqref, without Rust externref data.
+    pub(crate) fn offscript_js_box_header()->Self {
+        let mut header=Self::from_kind_and_index(VMGcKind::AnyRef,VMSharedTypeIndex::reserved_value());
+        header.set_reserved_u26(wasmtime_environ::OFFSCRIPT_JS_BOX_BITS);
+        header
+    }
+
     /// Create the header for an `externref`.
     pub fn externref() -> Self {
         Self::from_kind_and_index(VMGcKind::ExternRef, VMSharedTypeIndex::reserved_value())
@@ -44,6 +56,7 @@ impl VMGcHeader {
     ///
     /// Returns `None` if this header does not name a valid kind, since headers
     /// come out of the untrusted GC heap.
+    #[inline]
     pub fn kind(&self) -> Option<VMGcKind> {
         VMGcKind::from_high_bits_of_u32(self.kind)
     }
@@ -52,6 +65,7 @@ impl VMGcHeader {
     ///
     /// False for a header whose kind bits do not name a valid kind, since
     /// headers come out of the untrusted GC heap.
+    #[inline]
     pub fn matches_kind(&self, kind: VMGcKind) -> bool {
         self.kind().is_some_and(|k| k.matches(kind))
     }
@@ -368,13 +382,23 @@ impl VMGcRef {
     #[inline]
     pub fn is_i31(&self) -> bool {
         let val = self.0.get();
-        (val & Self::I31_REF_DISCRIMINANT) != 0
+        // Offscript: an immediate Number (low bits `10`,
+        // `wasmtime_environ::offscript_small_integers`) is not in the heap
+        // either, which is what every caller of this asks. Heap references
+        // are 8-byte aligned, so no heap reference has bit 1 set.
+        (val & Self::NOT_IN_HEAP_BITS) != 0
     }
+
+    /// Offscript: the bits of which a heap reference has none: bit 0 of an
+    /// `i31`, bit 1 of an immediate Number.
+    pub const NOT_IN_HEAP_BITS: u32 = Self::I31_REF_DISCRIMINANT | 0b10;
 
     /// Get the underlying `i31`, if any.
     #[inline]
     pub fn as_i31(&self) -> Option<I31> {
-        if self.is_i31() {
+        // Offscript: `is_i31` also covers immediate Numbers, which have no
+        // `i31` payload.
+        if self.0.get() & Self::I31_REF_DISCRIMINANT != 0 {
             let val = self.0.get();
             Some(I31::wrapping_u32(val >> 1))
         } else {
@@ -563,7 +587,10 @@ impl VMGcRef {
                 let store = store.require_gc_store_mut()?;
                 store.write_gc_ref(&mut gc_ref, e.as_ref())?;
                 let data = store.gc_object_data(self)?;
-                data.write_u32(offset, gc_ref.map_or(0, |r| r.as_raw_u32()))
+                data.write_u32(offset, gc_ref.map_or(0, |r| r.as_raw_u32()))?;
+                // Offscript: the generational collector's write barrier.
+                store.gc_heap.reference_stored(self, offset);
+                Ok(())
             }
             Val::AnyRef(a) => {
                 let raw = data.read_u32(offset)?;
@@ -575,7 +602,10 @@ impl VMGcRef {
                 let store = store.require_gc_store_mut()?;
                 store.write_gc_ref(&mut gc_ref, a.as_ref())?;
                 let data = store.gc_object_data(self)?;
-                data.write_u32(offset, gc_ref.map_or(0, |r| r.as_raw_u32()))
+                data.write_u32(offset, gc_ref.map_or(0, |r| r.as_raw_u32()))?;
+                // Offscript: the generational collector's write barrier.
+                store.gc_heap.reference_stored(self, offset);
+                Ok(())
             }
             Val::ExnRef(e) => {
                 let raw = data.read_u32(offset)?;
@@ -587,7 +617,10 @@ impl VMGcRef {
                 let store = store.require_gc_store_mut()?;
                 store.write_gc_ref(&mut gc_ref, e.as_ref())?;
                 let data = store.gc_object_data(self)?;
-                data.write_u32(offset, gc_ref.map_or(0, |r| r.as_raw_u32()))
+                data.write_u32(offset, gc_ref.map_or(0, |r| r.as_raw_u32()))?;
+                // Offscript: the generational collector's write barrier.
+                store.gc_heap.reference_stored(self, offset);
+                Ok(())
             }
 
             Val::FuncRef(f) => {

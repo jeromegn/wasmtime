@@ -399,7 +399,7 @@ impl GcCompiler for DrcCompiler {
         let exn_size = exn_layout.size;
         let exn_align = exn_layout.align;
         let field_offsets: SmallVec<[_; 8]> = exn_layout.fields.iter().copied().collect();
-        assert_eq!(field_vals.len(), field_offsets.len());
+        assert_eq!(field_vals.len()+1, field_offsets.len());
 
         let exn_size_val = builder.ins().iconst(ir::types::I32, i64::from(exn_size));
 

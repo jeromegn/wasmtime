@@ -453,19 +453,22 @@ unsafe extern "C" fn fiber_start(
 
         let func_ref = NonNull::new(func_ref).unwrap();
         let caller_vmxtx = NonNull::new_unchecked(caller_vmctx);
-        let args = &mut *args;
-        let params_and_returns: NonNull<[ValRaw]> = if args.capacity == 0 {
-            NonNull::from(&[])
+        // This launch frame can remain suspended while the Store is used
+        // again, including its continuation census and moving-GC tracing.
+        // Keep only raw pointers/scalars across array_call, never a Rust
+        // borrow of a continuation header or its payload storage.
+        let capacity = (*args).capacity;
+        let params_and_returns: NonNull<[ValRaw]> = if capacity == 0 {
+            NonNull::slice_from_raw_parts(NonNull::<ValRaw>::dangling(), 0)
         } else {
-            let data = args
+            let data = (*args)
                 .data
                 .expect("non-empty continuation arguments require an allocated buffer")
                 .as_ptr();
-            std::slice::from_raw_parts_mut(
-                data.cast::<ValRaw>(),
-                usize::try_from(args.capacity).unwrap(),
+            NonNull::slice_from_raw_parts(
+                NonNull::new_unchecked(data.cast::<ValRaw>()),
+                usize::try_from(capacity).unwrap(),
             )
-            .into()
         };
 
         // NOTE(frank-emrich) The usage of the `caller_vmctx` is probably not
@@ -485,7 +488,7 @@ unsafe extern "C" fn fiber_start(
             // The array call trampoline should have just written
             // `return_value_count` values to the `args` buffer. Let's reflect
             // that in its length field, to make various bounds checks happy.
-            args.length = return_value_count;
+            (*args).length = return_value_count;
         }
 
         // Note that after this function returns, wasmtime_continuation_start

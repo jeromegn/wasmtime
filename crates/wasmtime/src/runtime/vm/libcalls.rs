@@ -257,12 +257,13 @@ fn memory_grow(
         let instance = store.instance_mut(instance);
         let module = instance.env_module();
         let page_size_log2 = module.memories[module.memory_index(memory_index)].page_size_log2;
+        let shared=module.memories[module.memory_index(memory_index)].shared;
 
         let result = instance
             .memory_grow(limiter, memory_index, delta)
             .await?
             .map(|size_in_bytes| AllocationSize(size_in_bytes >> page_size_log2));
-
+        if shared && result.is_some(){store.offscript_shared_memory_grew();}
         Ok(result)
     })?
 }
@@ -391,6 +392,80 @@ unsafe fn memory_fill(
                       and semantically that's intentionally truncated"
         )]
         dst.write_bytes(val as u8, len);
+    }
+}
+
+// Offscript: `array_index_of_u8`/`array_index_of_u16`, the bulk search the
+// compiler emits for the runtime's `fs_units_index_of_u8`/`_u16`
+// (wasmtime-internal-cranelift `translate_offscript_array_search`). `ptr`
+// is the first of `len` in-bounds elements of a GC array, already checked;
+// the result is the index of the first element equal to `val`, or `len`.
+// `val` is in the element's range (the caller tests that first). Nothing is
+// allocated and nothing can collect, so the elements stay put.
+unsafe fn array_index_of_u8(
+    _store: &mut dyn VMStore,
+    _instance: InstanceId,
+    ptr: *mut u8,
+    val: u32,
+    len: usize,
+) -> usize {
+    // SAFETY: the compiled caller passes `len` in-bounds bytes of a live GC
+    // array, which nothing writes during this call.
+    let bytes = unsafe { core::slice::from_raw_parts(ptr.cast_const(), len) };
+    #[expect(clippy::cast_possible_truncation, reason = "val < 256, checked by the caller")]
+    memchr::memchr(val as u8, bytes).unwrap_or(len)
+}
+
+unsafe fn array_index_of_u16(
+    _store: &mut dyn VMStore,
+    _instance: InstanceId,
+    ptr: *mut u8,
+    val: u32,
+    len: usize,
+) -> usize {
+    // SAFETY: as for `array_index_of_u8`; i16 elements of a GC array start
+    // at an 8-aligned object's 8-aligned element offset, so `ptr` is aligned.
+    let units = unsafe { core::slice::from_raw_parts(ptr.cast_const().cast::<u16>(), len) };
+    #[expect(clippy::cast_possible_truncation, reason = "val < 65536, checked by the caller")]
+    index_of_u16(units, val as u16)
+}
+
+/// The index of the first `val` in `units`, or `units.len()`.
+fn index_of_u16(units: &[u16], val: u16) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SSE2 is part of x86-64. 32 units per step, then 8, then one.
+        use core::arch::x86_64::*;
+        let n = units.len();
+        let p = units.as_ptr();
+        let mut i = 0;
+        // SAFETY: every load reads 8 units at `i <= n - 8`.
+        unsafe {
+            let needle = _mm_set1_epi16(val as i16);
+            while i + 32 <= n {
+                let a = _mm_cmpeq_epi16(_mm_loadu_si128(p.add(i).cast()), needle);
+                let b = _mm_cmpeq_epi16(_mm_loadu_si128(p.add(i + 8).cast()), needle);
+                let c = _mm_cmpeq_epi16(_mm_loadu_si128(p.add(i + 16).cast()), needle);
+                let d = _mm_cmpeq_epi16(_mm_loadu_si128(p.add(i + 24).cast()), needle);
+                let any = _mm_or_si128(_mm_or_si128(a, b), _mm_or_si128(c, d));
+                if _mm_movemask_epi8(any) != 0 {
+                    break;
+                }
+                i += 32;
+            }
+            while i + 8 <= n {
+                let mask = _mm_movemask_epi8(_mm_cmpeq_epi16(_mm_loadu_si128(p.add(i).cast()), needle));
+                if mask != 0 {
+                    return i + (mask.trailing_zeros() as usize) / 2;
+                }
+                i += 8;
+            }
+        }
+        units[i..].iter().position(|&unit| unit == val).map_or(n, |at| i + at)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        units.iter().position(|&unit| unit == val).unwrap_or(units.len())
     }
 }
 
@@ -524,7 +599,11 @@ fn gc_alloc_raw(
     // Fast path: when the GC store already exists, try to allocate directly to
     // skip the async/fiber machinery.
     let opaque = store.store_opaque_mut();
-    if let Some(gc_store) = opaque.try_gc_store_mut() {
+    // Offscript: unless the collector asks for a collection first.
+    let due = opaque
+        .try_gc_store_mut()
+        .is_some_and(|gc_store| gc_store.gc_heap.collection_due());
+    if !due && let Some(gc_store) = opaque.try_gc_store_mut() {
         if let Ok(gc_ref) = gc_store.alloc_raw(header, layout)? {
             let raw = gc_store.expose_gc_ref_to_wasm(gc_ref)?;
             return Ok(raw);
@@ -533,6 +612,9 @@ fn gc_alloc_raw(
 
     let (mut limiter, store) = store.resource_limiter_and_store_opaque();
     block_on!(store, async |store, asyncness| {
+        if due {
+            store.gc(limiter.as_mut(), None, None, asyncness).await?;
+        }
         let gc_ref = store
             .retry_after_gc_async(limiter.as_mut(), (), asyncness, |store, ()| {
                 store
@@ -629,8 +711,10 @@ unsafe fn intern_contref_for_gc_heap(
 
     let mut store = AutoAssertNoGc::new(store.store_opaque_mut());
     let contobj = unsafe { crate::vm::VMContObj::from_raw_parts(contref, revision.addr()) };
-    let id = unsafe { store.require_gc_store_mut()?.cont_ref_table.intern(contobj) };
-    Ok(id)
+    let Some(contobj) = contobj else { return Ok(0); };
+    let table = store.cont_ref_table
+        .get_or_insert_with(|| Box::new(crate::vm::ContRefTable::default()));
+    Ok(unsafe { table.intern(Some(contobj)) })
 }
 
 // Resolve a continuation reference ID loaded from the GC heap and
@@ -647,7 +731,10 @@ unsafe fn get_interned_contref(
     use crate::store::AutoAssertNoGc;
 
     let store = AutoAssertNoGc::new(store.store_opaque_mut());
-    let contobj = store.unwrap_gc_store().cont_ref_table.get(contref_id)?;
+    let contobj = if contref_id == 0 { None } else {
+        store.cont_ref_table.as_ref()
+            .context("bad continuation-reference table ID")?.get(contref_id)?
+    };
     let raw = match contobj {
         Some(contobj) => VMRawContObj {
             contref: NonNull::new(contobj.contref.as_ptr().cast::<u8>()).map(VmPtr::from),
@@ -704,9 +791,20 @@ fn memory_atomic_wait32(
     addr_index: u64,
     expected: u32,
     timeout: u64,
-) -> Result<u32, Trap> {
+) -> Result<u32> {
     let timeout = (timeout as i64 >= 0).then(|| Duration::from_nanos(timeout));
     let memory = DefinedMemoryIndex::from_u32(memory_index);
+    let shared = store.instance_mut(instance).get_defined_memory_mut(memory).as_shared_memory().cloned();
+    if let Some(shared) = shared.filter(|m| m.offscript_has_wait_queue()) {
+        if !store.offscript_can_block() { bail!("atomic wait cannot block this agent"); }
+        let mut last = std::time::Instant::now();
+        return shared.offscript_wait(addr_index, expected as u64, false, timeout, &mut || {
+            let now = std::time::Instant::now();
+            let cost = now.duration_since(last).as_micros().min(u64::MAX as u128) as u64;
+            last = now;
+            offscript_poll_wait_budget(store, cost)
+        });
+    }
     Ok(store
         .instance_mut(instance)
         .get_defined_memory_mut(memory)
@@ -722,9 +820,20 @@ fn memory_atomic_wait64(
     addr_index: u64,
     expected: u64,
     timeout: u64,
-) -> Result<u32, Trap> {
+) -> Result<u32> {
     let timeout = (timeout as i64 >= 0).then(|| Duration::from_nanos(timeout));
     let memory = DefinedMemoryIndex::from_u32(memory_index);
+    let shared = store.instance_mut(instance).get_defined_memory_mut(memory).as_shared_memory().cloned();
+    if let Some(shared) = shared.filter(|m| m.offscript_has_wait_queue()) {
+        if !store.offscript_can_block() { bail!("atomic wait cannot block this agent"); }
+        let mut last = std::time::Instant::now();
+        return shared.offscript_wait(addr_index, expected as u64, true, timeout, &mut || {
+            let now = std::time::Instant::now();
+            let cost = now.duration_since(last).as_micros().min(u64::MAX as u128) as u64;
+            last = now;
+            offscript_poll_wait_budget(store, cost)
+        });
+    }
     Ok(store
         .instance_mut(instance)
         .get_defined_memory_mut(memory)
@@ -748,6 +857,11 @@ fn out_of_gas(store: &mut dyn VMStore, _instance: InstanceId) -> Result<()> {
 // Hook for when an instance observes that the epoch has changed.
 #[cfg(target_has_atomic = "64")]
 fn new_epoch(store: &mut dyn VMStore, _instance: InstanceId) -> Result<NextEpoch> {
+    offscript_new_epoch(store)
+}
+
+#[cfg(target_has_atomic = "64")]
+fn offscript_new_epoch(store: &mut dyn VMStore) -> Result<NextEpoch> {
     use crate::UpdateDeadline;
 
     #[cfg(feature = "debug")]
@@ -1227,5 +1341,20 @@ fn breakpoint(store: &mut dyn VMStore, _instance: InstanceId) -> Result<()> {
     }
     // Avoid unused-argument warning in no-debugger builds.
     let _ = store;
+    Ok(())
+}
+
+/// Native waits must not bypass execution budgets. One unit is charged per
+/// elapsed microsecond by the caller; fuel/epoch termination stays a host trap.
+pub(crate) fn offscript_poll_wait_budget(store: &mut dyn VMStore, cost: u64) -> Result<()> {
+    if store.engine().tunables().consume_fuel {
+        let left = store.get_fuel()?;
+        store.set_fuel(left.saturating_sub(cost))?;
+        if left <= cost { return Err(Trap::OutOfFuel.into()); }
+    }
+    #[cfg(target_has_atomic = "64")]
+    if store.engine().tunables().epoch_interruption && store.engine().current_epoch() >= store.get_epoch_deadline() {
+        offscript_new_epoch(store)?;
+    }
     Ok(())
 }

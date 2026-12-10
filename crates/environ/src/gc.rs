@@ -25,6 +25,10 @@ use crate::{
 use alloc::sync::Arc;
 use core::alloc::Layout;
 
+/// Private traced-JS-value host reference: the inline bitmap traces offset 16.
+/// This is never emitted by author instructions and remains outside eqref.
+pub const OFFSCRIPT_JS_BOX_BITS:u32=(1<<1)|((1<<1)<<3);
+
 /// Poison byte written over unallocated GC heap memory when `cfg(gc_zeal)` is
 /// enabled.
 pub const POISON: u8 = 0b00001111;
@@ -141,6 +145,7 @@ fn common_array_layout(
         align,
         elem_size,
         elems_are_gc_refs,
+        offscript_wrapper: false,
     }
 }
 
@@ -201,6 +206,7 @@ fn common_struct_layout(
         align,
         fields,
         is_exception: false,
+        offscript_wrapper: false,
     })
 }
 
@@ -221,13 +227,21 @@ fn common_exn_layout(
     assert!(header_align >= 8);
     let header_size = header_size + 2 * u32::try_from(core::mem::size_of::<u32>()).unwrap();
 
-    let (size, align, fields) = common_struct_or_exn_layout(&ty.fields, header_size, header_align)?;
+    let (mut size, mut align, mut fields) = common_struct_or_exn_layout(&ty.fields, header_size, header_align)?;
+    // Offscript: a private, traced identity edge. It is outside the Wasm
+    // payload and cannot be read by author code. Cycles between an exception
+    // and its JS wrapper remain ordinary collectible GC cycles.
+    let offset = field(&mut size, &mut align, 4);
+    fields.push(GcStructLayoutField { offset, is_gc_ref: true })?;
+    let final_align=align;
+    align_up(&mut size,&mut align,final_align);
 
     Ok(GcStructLayout {
         size,
         align,
         fields,
         is_exception: true,
+        offscript_wrapper: false,
     })
 }
 
@@ -312,6 +326,25 @@ impl TryClone for GcLayout {
 }
 
 impl GcLayout {
+    /// Extend only the isolated author type domain. Public field offsets and
+    /// array length stay unchanged; Wasm cannot address the private edge.
+    pub fn offscript_author_wrapper(self) -> Result<Self,OutOfMemory> {
+        match self {
+            Self::Array(mut array)=>{
+                array.offscript_wrapper=true;
+                array.base_size=(20+array.elem_size-1)&!(array.elem_size-1);
+                Ok(Self::Array(array))
+            },
+            Self::Struct(layout) if !layout.is_exception=>{
+                let mut layout=layout.as_ref().try_clone()?;
+                let offset=layout.size;layout.fields.push(GcStructLayoutField{offset,is_gc_ref:true})?;
+                layout.size=(offset+4+layout.align-1)&!(layout.align-1);layout.offscript_wrapper=true;
+                Ok(Self::Struct(try_new::<Arc<_>>(layout)?))
+            },
+            other=>Ok(other),
+        }
+    }
+
     /// Get the underlying `GcStructLayout`, or panic.
     #[track_caller]
     pub fn unwrap_struct(&self) -> &Arc<GcStructLayout> {
@@ -360,6 +393,8 @@ pub struct GcArrayLayout {
 
     /// Whether or not the elements of this array are GC references or not.
     pub elems_are_gc_refs: bool,
+    /// Private traced JS-wrapper edge at offset 16, before author array elements.
+    pub offscript_wrapper: bool,
 }
 
 impl GcArrayLayout {
@@ -410,11 +445,14 @@ pub struct GcStructLayout {
     pub align: u32,
 
     /// The fields of this struct. The `i`th entry contains information about
-    /// the `i`th struct field's layout.
+    /// the `i`th struct field's layout. Exceptions append one private traced
+    /// wrapper-identity field after the public Wasm payload fields.
     pub fields: TryVec<GcStructLayoutField>,
 
     /// Whether this is an exception object layout.
     pub is_exception: bool,
+    /// Private final traced field for author GC object identity.
+    pub offscript_wrapper: bool,
 }
 
 impl TryClone for GcStructLayout {
@@ -424,6 +462,7 @@ impl TryClone for GcStructLayout {
             align: self.align,
             fields: self.fields.try_clone()?,
             is_exception: self.is_exception,
+            offscript_wrapper: self.offscript_wrapper,
         })
     }
 }

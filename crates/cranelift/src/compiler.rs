@@ -1,4 +1,6 @@
 use crate::TRAP_INTERNAL_ASSERT;
+use crate::function_cache_stats::{self as stats, Timer, Stamp};
+use std::sync::atomic::Ordering::Relaxed;
 use crate::alias_region::AliasRegions;
 use crate::debug::DwarfSectionRelocTarget;
 use crate::func_environ::FuncEnvironment;
@@ -33,7 +35,8 @@ use std::collections::HashMap;
 use std::mem;
 use std::ops::Range;
 use std::path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use crate::pretranslation_cache::{self, Entry as PretranslationEntry, EntryRef as PretranslationEntryRef};
 use wasmparser::{FuncValidatorAllocations, FunctionBody};
 use wasmtime_environ::error::{Context as _, Result};
 use wasmtime_environ::obj::{ELF_WASMTIME_EXCEPTIONS, ELF_WASMTIME_FRAMES};
@@ -55,6 +58,10 @@ struct IncrementalCacheContext {
     num_cached: usize,
 }
 
+struct CachedInlining {
+    compiled: Option<CompiledFunction>,
+}
+
 struct CompilerContext {
     func_translator: FuncTranslator,
     codegen_context: Context,
@@ -62,6 +69,10 @@ struct CompilerContext {
     validator_allocations: FuncValidatorAllocations,
     debug_slot_descriptor: Option<FrameStateSlotBuilder>,
     abi: Option<Abi>,
+    numeric_entry: Option<(Vec<u8>, FuncKey)>,
+    pretranslation: Option<([u8; 32], bool)>,
+    pretranslation_reloc_funcs: Vec<ir::UserExternalName>,
+    verify_pretranslation: Option<Box<(CompiledCode, Vec<ir::UserExternalName>)>>,
 }
 
 impl Default for CompilerContext {
@@ -73,6 +84,10 @@ impl Default for CompilerContext {
             validator_allocations: Default::default(),
             debug_slot_descriptor: None,
             abi: None,
+            numeric_entry: None,
+            pretranslation: None,
+            pretranslation_reloc_funcs: Vec::new(),
+            verify_pretranslation: None,
         }
     }
 }
@@ -84,12 +99,17 @@ pub struct Compiler {
     // Note that `CompilerContext` is quite large so the `Box` here is intended
     // to ensure that this can be efficiently removed/added from this list.
     contexts: Mutex<Vec<Box<CompilerContext>>>,
+    numeric_entries: Mutex<Vec<(Vec<u8>, CompiledFunction)>>,
     isa: OwnedTargetIsa,
     emit_debug_checks: bool,
     linkopts: LinkOptions,
     cache_store: Option<Arc<dyn CacheStore>>,
     clif_dir: Option<path::PathBuf>,
     pub(crate) wmemcheck: bool,
+    pretranslation_engine_key: OnceLock<[u8; 32]>,
+    pretranslation_enabled: bool,
+    pretranslation_verify: bool,
+    profile_cache: bool,
 }
 
 impl Drop for Compiler {
@@ -133,6 +153,7 @@ impl Compiler {
         let _ = wmemcheck;
         Compiler {
             contexts: Default::default(),
+            numeric_entries: Default::default(),
             tunables,
             isa,
             emit_debug_checks,
@@ -140,7 +161,246 @@ impl Compiler {
             cache_store,
             clif_dir,
             wmemcheck,
+            pretranslation_engine_key: OnceLock::new(),
+            pretranslation_enabled: std::env::var_os("WASMTIME_PRETRANSLATION_CACHE").as_deref() != Some(std::ffi::OsStr::new("0")),
+            pretranslation_verify: std::env::var_os("WASMTIME_PRETRANSLATION_VERIFY").is_some(),
+            profile_cache: std::env::var_os("WASMTIME_FUNCTION_CACHE_PROFILE").is_some(),
         }
+    }
+
+    fn translate_function(
+        &self,
+        translation: &ModuleTranslation<'_>,
+        key: FuncKey,
+        input: FunctionBodyData<'_>,
+        types: &ModuleTypesBuilder,
+        symbol: &str,
+    ) -> Result<CompiledFunctionBody, CompileError> {
+        let _timer = Timer::new(self.profile_cache, &stats::TRANSLATE_NS);
+        log::trace!("compiling Wasm function: {key:?} = {symbol:?}");
+
+        let isa = &*self.isa;
+        let module = &translation.module;
+
+        let (module_index, def_func_index) = key.unwrap_defined_wasm_function();
+        debug_assert_eq!(translation.module_index(), module_index);
+
+        let func_index = module.func_index(def_func_index);
+        let sig = translation.module.functions[func_index]
+            .signature
+            .unwrap_module_type_index();
+        let wasm_func_ty = types[sig].unwrap_func();
+
+        let mut compiler = self.function_compiler();
+
+        let context = &mut compiler.cx.codegen_context;
+        context.func.signature = wasm_call_signature(isa, wasm_func_ty, &self.tunables);
+        let (namespace, index) = key.into_raw_parts();
+        context.func.name = UserFuncName::User(UserExternalName { namespace, index });
+
+        if self.tunables.debug_native {
+            context.func.collect_debug_info();
+        }
+
+        // Branch hints are keyed by function-body-relative offset, so the body's
+        // module-relative start is needed to convert source locations later.
+        let FunctionBodyData { validator, body } = input;
+        let func_body_offset = body.get_binary_reader().original_position();
+
+        let mut func_env = FuncEnvironment::new(
+            self,
+            translation,
+            types,
+            wasm_func_ty,
+            key,
+            Some(func_index),
+            func_body_offset,
+        );
+
+        // The `stack_limit` global value below is the implementation of stack
+        // overflow checks in Wasmtime.
+        //
+        // The Wasm spec defines that stack overflows will raise a trap, and
+        // there's also an added constraint where as an embedder you frequently
+        // are running host-provided code called from wasm. WebAssembly and
+        // native code currently share the same call stack, so Wasmtime needs to
+        // make sure that host-provided code will have enough call-stack
+        // available to it.
+        //
+        // The way that stack overflow is handled here is by adding a prologue
+        // check to all functions for how much native stack is remaining. The
+        // `VMContext` pointer is the first argument to all functions, and the
+        // first field of this structure is `*const VMStoreContext` and the
+        // third field of that is the stack limit. Note that the stack limit in
+        // this case means "if the stack pointer goes below this, trap". Each
+        // function which consumes stack space or isn't a leaf function starts
+        // off by loading the stack limit, checking it against the stack
+        // pointer, and optionally traps.
+        //
+        // This manual check allows the embedder to give wasm a relatively
+        // precise amount of stack allocation. Using this scheme we reserve a
+        // chunk of stack for wasm code relative from where wasm code was
+        // called. This ensures that native code called by wasm should have
+        // native stack space to run, and the numbers of stack spaces here
+        // should all be configurable for various embeddings.
+        //
+        // Note that this check is independent of each thread's stack guard page
+        // here. If the stack guard page is reached that's still considered an
+        // abort for the whole program since the runtime limits configured by
+        // the embedder should cause wasm to trap before it reaches that
+        // (ensuring the host has enough space as well for its functionality).
+        if !isa.triple().is_pulley() {
+            let store_ctx = func_env
+                .alias_regions
+                .vmctx()
+                .store_context()
+                .to_deferred_load(&mut context.func);
+            let stack_limit = func_env
+                .alias_regions
+                .vm_store_context()
+                .stack_limit()
+                .to_deferred_load(&mut context.func);
+            let stack_limit = VmctxLoadChain::new([store_ctx, stack_limit].into());
+            if self.tunables.signals_based_traps {
+                let stack_limit = stack_limit.emit_global(&mut context.func);
+                context.func.stack_limit = Some(stack_limit);
+            } else {
+                func_env.stack_limit_at_function_entry = Some(stack_limit);
+            }
+        }
+        let mut validator =
+            validator.into_validator(mem::take(&mut compiler.cx.validator_allocations));
+        compiler.cx.func_translator.translate_body(
+            &mut validator,
+            body.clone(),
+            &mut context.func,
+            &mut func_env,
+        )?;
+
+        // Reuse ordinary validator scratch, but do not pin the buffers of a
+        // giant body or a compressed declaration of many locals in the Engine.
+        compiler.cx.validator_allocations = if body.as_bytes().len() <= 64 * 1024 && validator.len_locals() <= 4096 {
+            validator.into_allocations()
+        } else { Default::default() };
+        let needs_gc_heap = func_env.needs_gc_heap();
+
+        if let Some((_, slot_builder)) = func_env.state_slot {
+            compiler.cx.debug_slot_descriptor = Some(slot_builder);
+        }
+
+        #[cfg(feature = "timing")]
+        {
+            let timing = cranelift_codegen::timing::take_current();
+            log::debug!("`{symbol}` translated to CLIF in {:?}", timing.total());
+            log::trace!("`{symbol}` timing info\n{timing}");
+        }
+
+        Ok(CompiledFunctionBody {
+            code: box_dyn_any_compiler_context(Some(compiler.cx)),
+            needs_gc_heap,
+        })
+    }
+
+    fn compile_function_cached(
+        &self,
+        translation: &ModuleTranslation<'_>,
+        key: FuncKey,
+        input: FunctionBodyData<'_>,
+        types: &ModuleTypesBuilder,
+        symbol: &str,
+        inlining: bool,
+    ) -> Result<CompiledFunctionBody, CompileError> {
+        // The caller restricts this to standalone modules. Inlining uses an
+        // exact-module key and requires a complete native hit before inlining
+        // can be skipped. Partial hits are retranslated by the caller.
+        // Debug source/value labels, branch hints and instrumentation need a
+        // wider audit and retain ordinary translation.
+        let Some(store) = self.cache_store.as_ref().filter(|_| self.pretranslation_enabled
+            && !self.tunables.debug_native && !self.tunables.debug_guest
+            && !self.tunables.branch_hinting && !self.wmemcheck && self.clif_dir.is_none()) else {
+            return self.translate_function(translation, key, input, types, symbol);
+        };
+        let key_timer = Timer::new(self.profile_cache, &stats::PRE_KEY_NS);
+        let engine_key = self.pretranslation_engine_key.get_or_init(|| pretranslation_cache::engine_key(self, self.emit_debug_checks));
+        let (_, def) = key.unwrap_defined_wasm_function();
+        let cache_key = if inlining { Some((pretranslation_cache::inlining_key(engine_key, translation, types, key), Vec::new())) } else { pretranslation_cache::key(self, engine_key, translation, types, translation.module.func_index(def), &input.body) };
+        let Some((cache_key, reloc_funcs)) = cache_key else {
+            drop(key_timer);
+            return self.translate_function(translation, key, input, types, symbol);
+        };
+        drop(key_timer);
+        stats::PRE_LOOKUPS.fetch_add(1, Relaxed);
+        let cached = (|| {
+            let bytes = {
+                let _timer = Timer::new(self.profile_cache, &stats::PRE_LOOKUP_NS);
+                store.get(&cache_key)
+            }?;
+            let entry = {
+                let _timer = Timer::new(self.profile_cache, &stats::PRE_DECODE_NS);
+                let mut entry = postcard::from_bytes::<PretranslationEntry>(&bytes).ok()?;
+                if entry.magic != *b"FSWASM1\0" { return None; }
+                entry.remap_calls(&reloc_funcs)?;
+                entry
+            };
+            let code_bytes = {
+                let _timer = Timer::new(self.profile_cache, &stats::PRE_LOOKUP_NS);
+                store.get(&entry.compiled_key)
+            }?;
+            let code = {
+                let _timer = Timer::new(self.profile_cache, &stats::PRE_DECODE_NS);
+                entry.decode_code(&input.body, &code_bytes)
+            }?;
+            Some((entry, code))
+        })();
+        let mut verify = None;
+        let mut verify_needs_gc_heap = None;
+        if let Some((entry, code)) = cached {
+            stats::PRE_HITS.fetch_add(1, Relaxed);
+            if self.pretranslation_verify || self.isa.flags().enable_incremental_compilation_cache_checks() {
+                verify = Some(Box::new((code, entry.names)));
+                verify_needs_gc_heap = Some(entry.needs_gc_heap);
+            } else {
+                // A cache hit never bypasses validation under the *current*
+                // module resources and feature set.
+                let mut compiler = self.function_compiler();
+                let mut validator = input.validator.into_validator(mem::take(&mut compiler.cx.validator_allocations));
+                let validation_timer = Timer::new(self.profile_cache, &stats::VALIDATE_NS);
+                let result = validator.validate(&input.body);
+                drop(validation_timer);
+                compiler.cx.validator_allocations = if result.is_ok() && input.body.as_bytes().len() <= 64 * 1024 && validator.len_locals() <= 4096 {
+                    validator.into_allocations()
+                } else { Default::default() };
+                self.contexts.lock().unwrap().push(compiler.cx);
+                result.map_err(wasmtime_environ::WasmError::from)?;
+                let needs_gc_heap = entry.needs_gc_heap;
+                let function = self.materialize_pretranslated(entry, code, &input.body)?;
+                let code = if inlining {
+                    box_dyn_any(CachedInlining { compiled: Some(function) })
+                } else { box_dyn_any_compiled_function(function) };
+                return Ok(CompiledFunctionBody { code, needs_gc_heap });
+            }
+        }
+        let mut result = self.translate_function(translation, key, input, types, symbol)?;
+        if let Some(expected) = verify_needs_gc_heap {
+            assert_eq!(expected, result.needs_gc_heap, "pretranslation GC-heap verification: {symbol}");
+        }
+        let cx = result.code.downcast_mut::<Option<Box<CompilerContext>>>().unwrap().as_mut().unwrap();
+        cx.pretranslation = Some((cache_key, result.needs_gc_heap));
+        cx.pretranslation_reloc_funcs = reloc_funcs;
+        cx.verify_pretranslation = verify;
+        Ok(result)
+    }
+
+    fn materialize_pretranslated(&self, entry: PretranslationEntry, code: CompiledCode, body: &FunctionBody<'_>) -> Result<CompiledFunction, CompileError> {
+        let _timer = Timer::new(self.profile_cache, &stats::MATERIALIZE_NS);
+        let alignment = code.buffer.min_alignment.max(self.isa.function_alignment().preferred);
+        let unwind = if self.isa.flags().unwind_info() {
+            code.create_unwind_info(&*self.isa).map_err(|e| CompileError::Codegen(e.to_string()))?
+        } else { None };
+        let mut result = CompiledFunction::new(code.buffer, PrimaryMap::from(entry.names), alignment);
+        result.set_address_map(body.range().start.try_into().unwrap(), body.as_bytes().len().try_into().unwrap(), self.tunables.generate_address_map);
+        if let Some(unwind) = unwind { result.set_unwind_info(unwind); }
+        Ok(result)
     }
 
     /// Perform an indirect call from Cranelift-generated code to native code in
@@ -481,132 +741,36 @@ fn box_dyn_any(x: impl Any + Send + Sync) -> Box<dyn Any + Send + Sync> {
 }
 
 impl wasmtime_environ::Compiler for Compiler {
+    fn supports_offscript_code_limits(&self)->bool { true }
+    fn supports_non_collecting_calls(&self) -> bool { true }
+
     fn inlining_compiler(&self) -> Option<&dyn wasmtime_environ::InliningCompiler> {
         Some(self)
     }
 
     fn compile_function(
-        &self,
-        translation: &ModuleTranslation<'_>,
-        key: FuncKey,
-        input: FunctionBodyData<'_>,
-        types: &ModuleTypesBuilder,
-        symbol: &str,
+        &self, translation: &ModuleTranslation<'_>, key: FuncKey,
+        input: FunctionBodyData<'_>, types: &ModuleTypesBuilder, symbol: &str,
     ) -> Result<CompiledFunctionBody, CompileError> {
-        log::trace!("compiling Wasm function: {key:?} = {symbol:?}");
-
-        let isa = &*self.isa;
-        let module = &translation.module;
-
-        let (module_index, def_func_index) = key.unwrap_defined_wasm_function();
-        debug_assert_eq!(translation.module_index(), module_index);
-
-        let func_index = module.func_index(def_func_index);
-        let sig = translation.module.functions[func_index]
-            .signature
-            .unwrap_module_type_index();
-        let wasm_func_ty = types[sig].unwrap_func();
-
-        let mut compiler = self.function_compiler();
-
-        let context = &mut compiler.cx.codegen_context;
-        context.func.signature = wasm_call_signature(isa, wasm_func_ty, &self.tunables);
-        let (namespace, index) = key.into_raw_parts();
-        context.func.name = UserFuncName::User(UserExternalName { namespace, index });
-
-        if self.tunables.debug_native {
-            context.func.collect_debug_info();
+        if translation.pretranslation_inlining {
+            self.compile_function_cached(translation, key, input, types, symbol, true)
+        } else {
+            self.translate_function(translation, key, input, types, symbol)
         }
+    }
 
-        // Branch hints are keyed by function-body-relative offset, so the body's
-        // module-relative start is needed to convert source locations later.
-        let FunctionBodyData { validator, body } = input;
-        let func_body_offset = body.get_binary_reader().original_position();
+    fn compile_function_no_inlining(
+        &self, translation: &ModuleTranslation<'_>, key: FuncKey,
+        input: FunctionBodyData<'_>, types: &ModuleTypesBuilder, symbol: &str,
+    ) -> Result<CompiledFunctionBody, CompileError> {
+        self.compile_function_cached(translation, key, input, types, symbol, false)
+    }
 
-        let mut func_env = FuncEnvironment::new(
-            self,
-            translation,
-            types,
-            wasm_func_ty,
-            key,
-            Some(func_index),
-            func_body_offset,
-        );
-
-        // The `stack_limit` global value below is the implementation of stack
-        // overflow checks in Wasmtime.
-        //
-        // The Wasm spec defines that stack overflows will raise a trap, and
-        // there's also an added constraint where as an embedder you frequently
-        // are running host-provided code called from wasm. WebAssembly and
-        // native code currently share the same call stack, so Wasmtime needs to
-        // make sure that host-provided code will have enough call-stack
-        // available to it.
-        //
-        // The way that stack overflow is handled here is by adding a prologue
-        // check to all functions for how much native stack is remaining. The
-        // `VMContext` pointer is the first argument to all functions, and the
-        // first field of this structure is `*const VMStoreContext` and the
-        // third field of that is the stack limit. Note that the stack limit in
-        // this case means "if the stack pointer goes below this, trap". Each
-        // function which consumes stack space or isn't a leaf function starts
-        // off by loading the stack limit, checking it against the stack
-        // pointer, and optionally traps.
-        //
-        // This manual check allows the embedder to give wasm a relatively
-        // precise amount of stack allocation. Using this scheme we reserve a
-        // chunk of stack for wasm code relative from where wasm code was
-        // called. This ensures that native code called by wasm should have
-        // native stack space to run, and the numbers of stack spaces here
-        // should all be configurable for various embeddings.
-        //
-        // Note that this check is independent of each thread's stack guard page
-        // here. If the stack guard page is reached that's still considered an
-        // abort for the whole program since the runtime limits configured by
-        // the embedder should cause wasm to trap before it reaches that
-        // (ensuring the host has enough space as well for its functionality).
-        if !isa.triple().is_pulley() {
-            let store_ctx = func_env
-                .alias_regions
-                .vmctx()
-                .store_context()
-                .to_deferred_load(&mut context.func);
-            let stack_limit = func_env
-                .alias_regions
-                .vm_store_context()
-                .stack_limit()
-                .to_deferred_load(&mut context.func);
-            let stack_limit = VmctxLoadChain::new([store_ctx, stack_limit].into());
-            if self.tunables.signals_based_traps {
-                let stack_limit = stack_limit.emit_global(&mut context.func);
-                context.func.stack_limit = Some(stack_limit);
-            } else {
-                func_env.stack_limit_at_function_entry = Some(stack_limit);
-            }
-        }
-        let mut validator =
-            validator.into_validator(mem::take(&mut compiler.cx.validator_allocations));
-        compiler.cx.func_translator.translate_body(
-            &mut validator,
-            body.clone(),
-            &mut context.func,
-            &mut func_env,
-        )?;
-
-        let needs_gc_heap = func_env.needs_gc_heap();
-
-        if let Some((_, slot_builder)) = func_env.state_slot {
-            compiler.cx.debug_slot_descriptor = Some(slot_builder);
-        }
-
-        let timing = cranelift_codegen::timing::take_current();
-        log::debug!("`{symbol}` translated to CLIF in {:?}", timing.total());
-        log::trace!("`{symbol}` timing info\n{timing}");
-
-        Ok(CompiledFunctionBody {
-            code: box_dyn_any_compiler_context(Some(compiler.cx)),
-            needs_gc_heap,
-        })
+    fn retranslate_function(
+        &self, translation: &ModuleTranslation<'_>, key: FuncKey,
+        input: FunctionBodyData<'_>, types: &ModuleTypesBuilder, symbol: &str,
+    ) -> Result<CompiledFunctionBody, CompileError> {
+        self.translate_function(translation, key, input, types, symbol)
     }
 
     fn compile_trampoline(
@@ -616,6 +780,7 @@ impl wasmtime_environ::Compiler for Compiler {
         types: &ModuleTypesBuilder,
         symbol: &str,
     ) -> Result<CompiledFunctionBody, CompileError> {
+        let _timer = Timer::new(self.profile_cache, &stats::TRANSLATE_NS);
         match key {
             FuncKey::ArrayToWasmTrampoline(module_index, def_func_index) => {
                 let translation = translation.unwrap();
@@ -695,6 +860,7 @@ impl wasmtime_environ::Compiler for Compiler {
         funcs: &[(String, FuncKey, Box<dyn Any + Send + Sync>)],
         resolve_reloc: &dyn Fn(usize, FuncKey) -> usize,
     ) -> Result<Vec<(Option<SymbolId>, FunctionLoc)>> {
+        let _timer = Timer::new(self.profile_cache, &stats::LINK_NS);
         log::trace!(
             "appending functions to object file: {:#?}",
             funcs.iter().map(|(sym, _, _)| sym).collect::<Vec<_>>()
@@ -962,10 +1128,78 @@ impl wasmtime_environ::Compiler for Compiler {
 
     fn release_caches(&self) {
         *self.contexts.lock().unwrap() = Vec::new();
+        self.numeric_entries.lock().unwrap().clear();
     }
 }
 
+/// The largest callee `wasmtime::compile` inlines (`INLINING_CALLEE_CEILING`).
+const INLINING_CALLEE_CEILING: u32 = 250;
+
+fn loop_first_inlining() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("OFFSCRIPT_INLINE_LOOPS_FIRST").is_none_or(|v| v != "0"))
+}
+
+/// The function's direct calls by loop depth, deepest first, when inlining
+/// them all could exceed `threshold` values and one of them is in a loop.
+/// `None` keeps the single walk in layout order, which then inlines the same
+/// calls whatever the order.
+fn loop_first_order(
+    context: &mut cranelift_codegen::Context,
+    threshold: u32,
+) -> Option<Vec<std::collections::HashSet<ir::Inst>>> {
+    fn direct_call(func: &ir::Function, inst: ir::Inst) -> bool {
+        matches!(
+            func.dfg.insts[inst],
+            ir::InstructionData::Call { .. } | ir::InstructionData::TryCall { .. }
+        )
+    }
+    if !loop_first_inlining() {
+        return None;
+    }
+    let func = &context.func;
+    let mut calls = 0u32;
+    for block in func.layout.blocks() {
+        for inst in func.layout.block_insts(block) {
+            calls += u32::from(direct_call(func, inst));
+        }
+    }
+    let size = u32::try_from(func.dfg.values().len()).unwrap_or(u32::MAX);
+    if calls < 2 || size.saturating_add(calls.saturating_mul(INLINING_CALLEE_CEILING)) <= threshold {
+        return None;
+    }
+    context.compute_cfg();
+    context.compute_domtree();
+    context.compute_loop_analysis();
+    // Depths past three share a walk: the budget rarely reaches further in.
+    let mut levels: Vec<std::collections::HashSet<ir::Inst>> = Vec::new();
+    for block in context.func.layout.blocks() {
+        let depth = context.loop_analysis.loop_level(block).level().min(3);
+        for inst in context.func.layout.block_insts(block) {
+            if direct_call(&context.func, inst) {
+                if levels.len() <= depth {
+                    levels.resize_with(depth + 1, Default::default);
+                }
+                levels[depth].insert(inst);
+            }
+        }
+    }
+    // Inlining changes the control flow these describe.
+    context.cfg.clear();
+    context.domtree.clear();
+    context.loop_analysis.clear();
+    if levels.len() < 2 {
+        return None;
+    }
+    levels.reverse();
+    Some(levels)
+}
+
 impl InliningCompiler for Compiler {
+    fn is_pretranslated(&self, body: &CompiledFunctionBody) -> bool {
+        body.code.is::<CachedInlining>()
+    }
+
     fn calls(&self, func_body: &CompiledFunctionBody, calls: &mut IndexSet<FuncKey>) -> Result<()> {
         debug_assert!(!func_body.code.is::<CompiledFunction>());
         debug_assert!(func_body.code.is::<Option<Box<CompilerContext>>>());
@@ -1009,6 +1243,7 @@ impl InliningCompiler for Compiler {
         func_body: &mut CompiledFunctionBody,
         get_callee: &'a mut dyn FnMut(FuncKey) -> Option<&'a CompiledFunctionBody>,
     ) -> Result<()> {
+        let _timer = Timer::new(self.profile_cache, &stats::INLINE_NS);
         debug_assert!(!func_body.code.is::<CompiledFunction>());
         debug_assert!(func_body.code.is::<Option<Box<CompilerContext>>>());
         let code = func_body
@@ -1017,20 +1252,41 @@ impl InliningCompiler for Compiler {
             .unwrap();
         let cx = code.as_mut().unwrap();
 
-        cx.codegen_context.inline(Inliner(get_callee))?;
+        // Offscript: the caller's size budget is spent in the order its
+        // calls are offered. In layout order a large function gave it to the
+        // helpers at its start and kept the calls of its innermost loops.
+        // Offer the deepest loops first (docs/loop-first-inlining.md).
+        match loop_first_order(&mut cx.codegen_context, self.tunables.inlining_sum_size_threshold) {
+            None => {
+                cx.codegen_context.inline(Inliner(get_callee, None))?;
+            }
+            Some(levels) => {
+                for level in &levels {
+                    cx.codegen_context.inline(Inliner(&mut *get_callee, Some(level)))?;
+                }
+            }
+        }
         return Ok(());
 
-        struct Inliner<'a>(&'a mut dyn FnMut(FuncKey) -> Option<&'a CompiledFunctionBody>);
+        struct Inliner<'a, 'b>(
+            &'b mut (dyn FnMut(FuncKey) -> Option<&'a CompiledFunctionBody> + 'a),
+            // The call instructions this walk may inline; a call an earlier
+            // walk copied in from a callee is in none of them.
+            Option<&'b std::collections::HashSet<ir::Inst>>,
+        );
 
-        impl cranelift_codegen::inline::Inline for Inliner<'_> {
+        impl cranelift_codegen::inline::Inline for Inliner<'_, '_> {
             fn inline(
                 &mut self,
                 caller: &ir::Function,
-                _call_inst: ir::Inst,
+                call_inst: ir::Inst,
                 _call_opcode: ir::Opcode,
                 callee: ir::FuncRef,
                 _call_args: &[ir::Value],
             ) -> InlineCommand<'_> {
+                if self.1.is_some_and(|only| !only.contains(&call_inst)) {
+                    return InlineCommand::KeepCall;
+                }
                 let callee = &caller.dfg.ext_funcs[callee].name;
                 let callee = match callee {
                     ir::ExternalName::User(callee) => *callee,
@@ -1074,6 +1330,19 @@ impl InliningCompiler for Compiler {
         symbol: &str,
     ) -> Result<()> {
         log::trace!("finish compiling {symbol:?}");
+        if let Some(cached) = func_body.code.downcast_mut::<CachedInlining>() {
+            stats::PRE_SKIPPED.fetch_add(1, Relaxed);
+            let function = cached.compiled.take().unwrap();
+            func_body.code = box_dyn_any_compiled_function(function);
+            if let Some(body) = input { crate::compilation_progress::finished(body.as_bytes().len()); }
+            return Ok(());
+        }
+        if func_body.code.is::<CompiledFunction>() {
+            stats::PRE_SKIPPED.fetch_add(1, Relaxed);
+            if let Some(body) = input { crate::compilation_progress::finished(body.as_bytes().len()); }
+            return Ok(());
+        }
+
         debug_assert!(!func_body.code.is::<CompiledFunction>());
         debug_assert!(func_body.code.is::<Option<Box<CompilerContext>>>());
         let cx = func_body
@@ -1082,6 +1351,20 @@ impl InliningCompiler for Compiler {
             .unwrap()
             .take()
             .unwrap();
+        let numeric_entry = cx.numeric_entry.clone();
+        // Compilation orchestration can translate all entries before any is
+        // finished. Look up again here to share codegen within that batch.
+        if let Some((key, callee)) = &numeric_entry {
+            let entries = self.numeric_entries.lock().unwrap();
+            if let Some((_, template)) = entries.iter().find(|(k, _)| k == key) {
+                if let Some(compiled) = template.numeric_entry_copy(*callee) {
+                    drop(entries);
+                    self.contexts.lock().unwrap().push(cx);
+                    func_body.code = box_dyn_any_compiled_function(compiled);
+                    return Ok(());
+                }
+            }
+        }
         let compiler = FunctionCompiler { compiler: self, cx };
 
         let symbol = match compiler.cx.abi {
@@ -1091,29 +1374,74 @@ impl InliningCompiler for Compiler {
             Some(Abi::Patchable) => Cow::Owned(format!("{symbol}_patchable_call")),
         };
 
+        let progress_bytes = input.as_ref().map(|body| body.get_binary_reader().bytes_remaining());
         let compiled_func = if let Some(input) = input {
             compiler.finish_with_info(Some((&input, &self.tunables)), &symbol)?
         } else {
             compiler.finish(&symbol)?
         };
 
-        let timing = cranelift_codegen::timing::take_current();
-        log::debug!("`{symbol}` compiled in {:?}", timing.total());
-        log::trace!("`{symbol}` timing info\n{timing}");
+        #[cfg(feature = "timing")]
+        {
+            let timing = cranelift_codegen::timing::take_current();
+            log::debug!("`{symbol}` compiled in {:?}", timing.total());
+            log::trace!("`{symbol}` timing info\n{timing}");
+        }
 
+        if let Some((key, callee)) = numeric_entry {
+            // At most sixteen signatures, with at most 16 KiB of code each.
+            // Do not hold the lock during compilation; duplicate cold builds
+            // in parallel are harmless. This cache owns no store/GC values.
+            if compiled_func.buffer.data().len() <= 16384 {
+                if let Some(template) = compiled_func.numeric_entry_copy(callee) {
+                    let mut entries = self.numeric_entries.lock().unwrap();
+                    if !entries.iter().any(|(k, _)| *k == key) {
+                        if entries.len() == 16 { entries.remove(0); }
+                        entries.push((key, template));
+                    }
+                }
+            }
+        }
         func_body.code = box_dyn_any_compiled_function(compiled_func);
+        if let Some(bytes) = progress_bytes { crate::compilation_progress::finished(bytes); }
         Ok(())
     }
 }
 
-struct CraneliftCacheStore(Arc<dyn CacheStore>);
+struct CraneliftCacheStore {
+    store: Arc<dyn CacheStore>,
+    key: std::cell::Cell<Option<[u8; 32]>>,
+    profile: bool,
+    start: Option<Stamp>,
+    excluded_ns: std::cell::Cell<u64>,
+}
 
 impl cranelift_codegen::incremental_cache::CacheKvStore for CraneliftCacheStore {
     fn get(&self, key: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
-        self.0.get(key)
+        stats::CLIF_LOOKUPS.fetch_add(1, Relaxed);
+        if let Some(start) = self.start {
+            let ns = start.elapsed_ns();
+            stats::CLIF_KEY_NS.fetch_add(ns, Relaxed);
+            self.excluded_ns.set(ns);
+        }
+        self.key.set(Some(key.try_into().unwrap()));
+        let start = self.profile.then(Stamp::now);
+        let value = self.store.get(key);
+        if let Some(start) = start {
+            let ns = start.elapsed_ns();
+            stats::CLIF_LOOKUP_NS.fetch_add(ns, Relaxed);
+            self.excluded_ns.set(self.excluded_ns.get() + ns);
+        }
+        value
     }
     fn insert(&mut self, key: &[u8], val: Vec<u8>) {
-        self.0.insert(key, val);
+        let start = self.profile.then(Stamp::now);
+        self.store.insert(key, val);
+        if let Some(start) = start {
+            let ns = start.elapsed_ns();
+            stats::CLIF_STORE_NS.fetch_add(ns, Relaxed);
+            self.excluded_ns.set(self.excluded_ns.get() + ns);
+        }
     }
 }
 
@@ -1121,18 +1449,26 @@ fn compile_maybe_cached<'a>(
     context: &'a mut Context,
     isa: &dyn TargetIsa,
     cache_ctx: Option<&mut IncrementalCacheContext>,
+    compiled_key: &mut Option<[u8; 32]>,
+    profile: bool,
 ) -> Result<CompiledCode, CompileError> {
     let cache_ctx = match cache_ctx {
         Some(ctx) => ctx,
         None => return compile_uncached(context, isa),
     };
 
-    let mut cache_store = CraneliftCacheStore(cache_ctx.cache_store.clone());
+    let start = profile.then(Stamp::now);
+    let mut cache_store = CraneliftCacheStore { store: cache_ctx.cache_store.clone(), key: Default::default(), profile, start, excluded_ns: Default::default() };
     let (_compiled_code, from_cache) = context
         .compile_with_cache(isa, &mut cache_store, &mut Default::default())
         .map_err(|error| CompileError::Codegen(pretty_error(&error.func, error.inner)))?;
 
+    if let Some(start) = start {
+        stats::CLIF_REST_NS.fetch_add((start.elapsed_ns()).saturating_sub(cache_store.excluded_ns.get()), Relaxed);
+    }
+    *compiled_key = cache_store.key.get();
     if from_cache {
+        stats::CLIF_HITS.fetch_add(1, Relaxed);
         cache_ctx.num_hits += 1;
     } else {
         cache_ctx.num_cached += 1;
@@ -1305,6 +1641,14 @@ impl Compiler {
             cx: saved_context
                 .map(|mut ctx| {
                     ctx.codegen_context.clear();
+                    ctx.numeric_entry = None;
+                    // Offscript: `DataFlowGraph::clear` (Cranelift 0.137)
+                    // keeps the exception tables of earlier functions. They
+                    // are hashed into the incremental cache key, so without
+                    // this a function's key depended on what the context
+                    // compiled before it, and the quick tier, which reuses
+                    // contexts, almost never hit the cache.
+                    ctx.codegen_context.func.dfg.exception_tables.clear();
                     ctx
                 })
                 .unwrap_or_else(|| {
@@ -1470,6 +1814,36 @@ impl Compiler {
     ) -> Result<CompiledFunctionBody, CompileError> {
         log::trace!("compiling array-to-wasm trampoline: {trampoline_key:?} = {symbol:?}");
 
+        // Only ordinary core-function entries have this invariant. Component
+        // and startup entries can use different store-context accessors. Ref
+        // signatures require type/collector metadata and are not templates.
+        let numeric_entry = if matches!(trampoline_key, FuncKey::ArrayToWasmTrampoline(..))
+            && matches!(self.tunables.inlining, wasmtime_environ::Inlining::No)
+            && !self.tunables.debug_guest && !self.tunables.debug_native
+            && callee_sig.params().len() <= 128 && callee_sig.results().len() <= 16 {
+            let numeric = |ty: &WasmValType| Some(match ty {
+                WasmValType::I32 => 1, WasmValType::I64 => 2,
+                WasmValType::F32 => 3, WasmValType::F64 => 4,
+                WasmValType::V128 => 5, _ => return None,
+            });
+            (|| {
+                let mut key=Vec::with_capacity(callee_sig.params().len()+1+callee_sig.results().len());
+                for ty in callee_sig.params() { key.push(numeric(ty)?); }
+                key.push(0);
+                for ty in callee_sig.results() { key.push(numeric(ty)?); }
+                Some(key)
+            })()
+        } else { None };
+        if let Some(key) = &numeric_entry {
+            let entries = self.numeric_entries.lock().unwrap();
+            if let Some((_, template)) = entries.iter().find(|(k, _)| k == key) {
+                if let Some(compiled) = template.numeric_entry_copy(callee_key) {
+                    return Ok(CompiledFunctionBody {
+                        code: box_dyn_any_compiled_function(compiled), needs_gc_heap: false,
+                    });
+                }
+            }
+        }
         let isa = &*self.isa;
         let pointer_type = isa.pointer_type();
         let mut alias_regions = AliasRegions::new(isa.pointer_bytes());
@@ -1477,6 +1851,7 @@ impl Compiler {
         let array_call_sig = array_call_signature(isa);
 
         let mut compiler = self.function_compiler();
+        compiler.cx.numeric_entry = numeric_entry.map(|key| (key, callee_key));
         let func = ir::Function::with_name_signature(key_to_name(trampoline_key), array_call_sig);
         let (mut builder, block0) = compiler.builder(func);
 
@@ -1679,8 +2054,29 @@ impl FunctionCompiler<'_> {
         // fail if the backend has a bug in it. Use `context` after this
         // finishes to optionally emit CLIF and then after that's done actually
         // propagate the error if one happened.
+        let mut compiled_key = None;
+        let slow_probe_started = std::time::Instant::now();
         let compilation_result =
-            compile_maybe_cached(context, isa, self.cx.incremental_cache_ctx.as_mut());
+            compile_maybe_cached(context, isa, self.cx.incremental_cache_ctx.as_mut(), &mut compiled_key, self.compiler.profile_cache);
+        // Offscript: `OFFSCRIPT_SLOW_COMPILE_MS=N` reports each function
+        // whose compile takes at least N ms (and writes its optimized CLIF
+        // under `OFFSCRIPT_SLOW_COMPILE_DIR`), to find compile-time cliffs.
+        static SLOW_COMPILE_MS: std::sync::OnceLock<Option<u128>> = std::sync::OnceLock::new();
+        if let Some(limit) = *SLOW_COMPILE_MS.get_or_init(|| std::env::var("OFFSCRIPT_SLOW_COMPILE_MS").ok().and_then(|v| v.parse::<u128>().ok())) {
+            let elapsed = slow_probe_started.elapsed().as_millis();
+            if elapsed >= limit {
+                let blocks = context.func.layout.blocks().count();
+                let insts: usize = context.func.layout.blocks().map(|b| context.func.layout.block_insts(b).count()).sum();
+                eprintln!("OFFSCRIPT_SLOW_COMPILE {symbol} ms={elapsed} blocks={blocks} insts={insts} values={}", context.func.dfg.num_values());
+                if let Ok(dir) = std::env::var("OFFSCRIPT_SLOW_COMPILE_DIR") {
+                    use std::io::Write;
+                    let name = format!("{}-{}ms.clif", symbol.replace(":", "-").replace("/", "_"), elapsed);
+                    if let Ok(mut output) = std::fs::File::create(std::path::Path::new(&dir).join(name)) {
+                        let _ = write!(output, "{}", context.func.display());
+                    }
+                }
+            }
+        }
 
         if let Some(path) = &self.compiler.clif_dir {
             use std::io::Write;
@@ -1698,7 +2094,22 @@ impl FunctionCompiler<'_> {
         }
 
         let compiled_code = compilation_result?;
+        if let Some(expected) = self.cx.verify_pretranslation.take() {
+            assert!(expected.0 == compiled_code, "pretranslation cache verification: {symbol}");
+            assert_eq!(expected.1.as_slice(), context.func.params.user_named_funcs().values().as_slice(), "pretranslation relocation verification: {symbol}");
+        }
+        if let Some((key, needs_gc_heap)) = self.cx.pretranslation.take() {
+            if let Some(compiled_key) = compiled_key {
+                let _timer = Timer::new(self.compiler.profile_cache, &stats::PRE_STORE_NS);
+                let entry = PretranslationEntryRef { magic: *b"FSWASM1\0", compiled_key, names: context.func.params.user_named_funcs().values().as_slice(), needs_gc_heap, base_srcloc_delta: if context.func.params.base_srcloc().is_default() { None } else { Some(context.func.params.base_srcloc().bits().checked_sub(u32::try_from(body_and_tunables.unwrap().0.range().start).unwrap()).expect("function source location precedes body")) }, reloc_funcs: &self.cx.pretranslation_reloc_funcs };
+                if let Ok(bytes) = postcard::to_allocvec(&entry) {
+                    self.compiler.cache_store.as_ref().unwrap().insert(&key, bytes);
+                }
+            }
+        }
 
+
+        let _materialize_timer = Timer::new(self.compiler.profile_cache, &stats::MATERIALIZE_NS);
         // Give wasm functions, user defined code, a "preferred" alignment
         // instead of the minimum alignment as this can help perf in niche
         // situations.
@@ -1709,8 +2120,27 @@ impl FunctionCompiler<'_> {
         };
 
         let alignment = compiled_code.buffer.min_alignment.max(preferred_alignment);
+        // Finish readers of the code buffer before transferring it to Wasmtime.
+        // Cloning it duplicates the machine code, relocations, stack maps and
+        // exception metadata for every function, only to drop the original.
+        let unwind = if isa.flags().unwind_info() {
+            compiled_code
+                .create_unwind_info(isa)
+                .map_err(|error| CompileError::Codegen(pretty_error(&context.func, error)))?
+        } else {
+            None
+        };
+        let debug_native = body_and_tunables.is_some_and(|(_, t)| t.debug_native);
+        // DWARF debugging needs CFA-based unwind information even on Windows.
+        let cfa_unwind = if debug_native && !matches!(unwind.as_ref(), Some(UnwindInfo::SystemV(_))) {
+            compiled_code
+                .create_unwind_info_of_kind(isa, UnwindInfoKind::SystemV)
+                .map_err(|error| CompileError::Codegen(pretty_error(&context.func, error)))?
+        } else {
+            None
+        };
         let mut compiled_function = CompiledFunction::new(
-            compiled_code.buffer.clone(),
+            compiled_code.buffer,
             context.func.params.user_named_funcs().clone(),
             alignment,
         );
@@ -1726,41 +2156,23 @@ impl FunctionCompiler<'_> {
             );
         }
 
-        if isa.flags().unwind_info() {
-            let unwind = compiled_code
-                .create_unwind_info(isa)
-                .map_err(|error| CompileError::Codegen(pretty_error(&context.func, error)))?;
-
-            if let Some(unwind_info) = unwind {
-                compiled_function.set_unwind_info(unwind_info);
-            }
+        if let Some(unwind_info) = unwind {
+            compiled_function.set_unwind_info(unwind_info);
         }
 
         if let Some(builder) = self.cx.debug_slot_descriptor.take() {
             compiled_function.debug_slot_descriptor = Some(builder);
         }
 
-        if body_and_tunables
-            .map(|(_, t)| t.debug_native)
-            .unwrap_or(false)
-        {
-            compiled_function.set_value_labels_ranges(compiled_code.value_labels_ranges.clone());
-
-            // DWARF debugging needs the CFA-based unwind information even on Windows.
-            if !matches!(
-                compiled_function.metadata().unwind_info,
-                Some(UnwindInfo::SystemV(_))
-            ) {
-                let cfa_unwind = compiled_code
-                    .create_unwind_info_of_kind(isa, UnwindInfoKind::SystemV)
-                    .map_err(|error| CompileError::Codegen(pretty_error(&context.func, error)))?;
-
-                if let Some(UnwindInfo::SystemV(cfa_unwind_info)) = cfa_unwind {
-                    compiled_function.set_cfa_unwind_info(cfa_unwind_info);
-                }
+        if debug_native {
+            compiled_function.set_value_labels_ranges(compiled_code.value_labels_ranges);
+            if let Some(UnwindInfo::SystemV(cfa_unwind_info)) = cfa_unwind {
+                compiled_function.set_cfa_unwind_info(cfa_unwind_info);
             }
         }
 
+        // Relocation bookkeeping belongs to this request, not to the pool.
+        self.cx.pretranslation_reloc_funcs = Vec::new();
         self.compiler.contexts.lock().unwrap().push(self.cx);
 
         Ok(compiled_function)

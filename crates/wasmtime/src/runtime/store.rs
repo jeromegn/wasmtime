@@ -94,7 +94,7 @@ use crate::trampoline::VMHostGlobalContext;
 #[cfg(feature = "debug")]
 use crate::{BreakpointState, DebugHandler, FrameDataCache};
 use crate::{Engine, Module, Val, ValRaw, module::ModuleRegistry};
-use crate::{Global, Instance, Table};
+use crate::{Extern, Global, Instance, Table, instance::ExportKey};
 use core::convert::Infallible;
 use core::fmt;
 #[cfg(any(feature = "async", feature = "gc"))]
@@ -126,6 +126,8 @@ pub use self::async_::CallHookHandler;
 
 #[cfg(feature = "gc")]
 mod gc;
+#[cfg(feature = "gc")]
+mod release;
 #[cfg(not(feature = "gc"))]
 mod gc_disabled;
 
@@ -466,14 +468,24 @@ pub struct StoreOpaque {
     // Contains all continuations ever allocated throughout the lifetime of this
     // store.
     #[cfg(feature = "stack-switching")]
-    continuations: Vec<Box<VMContRef>>,
+    pub(crate) continuations: Vec<Box<VMContRef>>,
+    #[cfg(all(feature = "stack-switching", feature = "gc"))]
+    pub(crate) owned_continuations: Option<Box<crate::runtime::owned_continuation::OwnedContinuations>>,
+    // Keep the ordinary GcStore layout intact. Heap continuation references
+    // are an optional, cold Store service, not eagerly initialized GC state.
+    #[cfg(all(feature = "stack-switching", feature = "gc"))]
+    pub(crate) cont_ref_table: Option<Box<crate::vm::ContRefTable>>,
 
     instances: TryPrimaryMap<InstanceId, StoreInstance>,
+    /// Offscript: slots of released instances, which new instances reuse.
+    released_instances: TryVec<InstanceId>,
 
     signal_handler: Option<SignalHandler>,
     modules: ModuleRegistry,
     func_refs: FuncRefs,
     host_globals: TryPrimaryMap<DefinedGlobalIndex, StoreBox<VMHostGlobalContext>>,
+    #[cfg(feature = "gc")]
+    host_reference_globals: TryVec<DefinedGlobalIndex>,
     // GC-related fields.
     gc_store: Option<GcStore>,
     #[cfg(feature = "gc")]
@@ -551,6 +563,22 @@ pub struct StoreOpaque {
     frame_data_cache: FrameDataCache,
 }
 
+struct OffscriptSharedStore {
+    can_block: bool,
+    signal: core::sync::atomic::AtomicPtr<crate::runtime::vm::VMGlobalDefinition>,
+}
+
+// No feature field in the hot Store/GC layout. One record per live configured
+// Store, initialized only on shared use and removed before that Store's globals
+// are freed. No GC roots or pointers into a different Store are kept here.
+static OFFSCRIPT_SHARED_STORES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<StoreId,OffscriptSharedStore>>> = std::sync::OnceLock::new();
+fn offscript_shared_stores()->&'static std::sync::Mutex<std::collections::HashMap<StoreId,OffscriptSharedStore>> {
+    OFFSCRIPT_SHARED_STORES.get_or_init(||std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+impl Default for OffscriptSharedStore {
+    fn default()->Self{Self{can_block:true,signal:core::sync::atomic::AtomicPtr::new(core::ptr::null_mut())}}
+}
+
 /// Self-pointer to `StoreInner<T>` from within a `StoreOpaque` which is chiefly
 /// used to copy into instances during instantiation.
 ///
@@ -620,6 +648,13 @@ impl<'a> AutoAssertNoGc<'a> {
         AutoAssertNoGc { store, entered }
     }
 
+    // The numeric WasmTy implementations only copy primitive bits. No
+    // collector or Store root is involved in lowering or lifting those lanes.
+    #[inline]
+    pub(crate) fn for_typed_lanes(store: &'a mut StoreOpaque, has_refs: bool) -> Self {
+        if has_refs { Self::new(store) } else { Self { store, entered: false } }
+    }
+
     /// Creates an `AutoAssertNoGc` value which is forcibly "not entered" and
     /// disables checks for no GC happening for the duration of this value.
     ///
@@ -676,6 +711,12 @@ impl Drop for AutoAssertNoGc<'_> {
 struct StoreInstance {
     handle: InstanceHandle,
     kind: StoreInstanceKind,
+    /// Fixed host entry points, populated only by explicit cached lookups.
+    entry_exports: Option<Box<TryHashMap<ExportKey, Option<Extern>, foldhash::fast::RandomState>>>,
+    /// Stable backing definitions for immutable i32 imports that this
+    /// instance cannot export. Drop them only after deallocating its VMContext.
+    #[cfg(feature = "gc")]
+    private_i32_imports: Option<StoreBox<[vm::VMGlobalDefinition]>>,
 }
 
 enum StoreInstanceKind {
@@ -693,6 +734,40 @@ enum StoreInstanceKind {
     /// Regardless of the configured instance allocator for the engine, dummy
     /// instances always use the on-demand allocator to deallocate the instance.
     Dummy,
+
+    /// Offscript: an instance released by `release_instances`. Its slot
+    /// holds an instance of the empty module (allocated on demand, like a
+    /// dummy) until a new instance reuses the slot.
+    Released,
+}
+
+impl StoreOpaque {
+    #[inline]
+    pub(crate) fn cached_instance_export(
+        &self,
+        id: StoreInstanceId,
+        key: ExportKey,
+    ) -> Option<Option<Extern>> {
+        id.assert_belongs_to(self.id());
+        self.instances[id.instance()].entry_exports.as_ref()?.get(&key).cloned()
+    }
+
+    pub(crate) fn cache_instance_export(
+        &mut self,
+        id: StoreInstanceId,
+        key: ExportKey,
+        value: Option<Extern>,
+    ) {
+        let exports = &mut self.instances[id.instance()].entry_exports;
+        if exports.is_none() {
+            *exports = try_new::<Box<_>>(TryHashMap::default()).ok();
+        }
+        // Static host call sites are finite. Bound retention even when an
+        // embedder uses this API for entries outside the runtime interface.
+        if let Some(cache) = exports.as_mut().filter(|cache| cache.len() < 256) {
+            let _ = cache.insert(key, value);
+        }
+    }
 }
 
 impl<T> Store<T> {
@@ -730,7 +805,12 @@ impl<T> Store<T> {
             vm_store_context: Default::default(),
             #[cfg(feature = "stack-switching")]
             continuations: Vec::new(),
+            #[cfg(all(feature = "stack-switching", feature = "gc"))]
+            owned_continuations: None,
+            #[cfg(all(feature = "stack-switching", feature = "gc"))]
+            cont_ref_table: None,
             instances: TryPrimaryMap::new(),
+            released_instances: TryVec::new(),
             signal_handler: None,
             gc_store: None,
             #[cfg(feature = "gc")]
@@ -738,6 +818,8 @@ impl<T> Store<T> {
             modules: ModuleRegistry::default(),
             func_refs: FuncRefs::default(),
             host_globals: TryPrimaryMap::new(),
+            #[cfg(feature = "gc")]
+            host_reference_globals: TryVec::new(),
             instance_count: 0,
             instance_limit: crate::DEFAULT_INSTANCE_LIMIT,
             memory_count: 0,
@@ -1285,6 +1367,17 @@ impl<'a, T> StoreContext<'a, T> {
 }
 
 impl<'a, T> StoreContextMut<'a, T> {
+    /// Engine-owned shared-wait agent policy; no memory or callbacks are allocated.
+    #[doc(hidden)]
+    pub fn offscript_set_can_block(&mut self, value: bool) {
+        self.0.inner.offscript_set_can_block(value);
+    }
+    /// Charge native blocking time and honor the same epoch callback as Wasm.
+    #[doc(hidden)]
+    pub fn offscript_poll_wait_budget(&mut self, fuel: u64) -> Result<()> {
+        crate::runtime::vm::libcalls::offscript_poll_wait_budget(self.0, fuel)
+    }
+
     /// Access the underlying data owned by this `Store`.
     ///
     /// Same as [`Store::data`].
@@ -1399,8 +1492,13 @@ impl<T> StoreInner<T> {
     }
 
     #[inline]
+    pub(crate) fn has_call_hooks(&self) -> bool {
+        self.inner.pkey.is_some() || self.call_hook.is_some()
+    }
+
+    #[inline]
     pub fn call_hook(&mut self, s: CallHook) -> Result<()> {
-        if self.inner.pkey.is_none() && self.call_hook.is_none() {
+        if !self.has_call_hooks() {
             Ok(())
         } else {
             self.call_hook_slow_path(s)
@@ -1522,6 +1620,49 @@ impl StoreOpaque {
         self.store_data.id()
     }
 
+    pub(crate) fn offscript_resource_count_snapshot(&self)->[usize;3] {
+        [self.memory_count,self.table_count,self.instances.len()-self.released_instances.len()]
+    }
+    pub(crate) fn offscript_rollback_unallocated_counts(&mut self,snapshot:[usize;3]) {
+        // Failed initialization may leave a Store-owned instance. Keep those
+        // counts; refund only attempts that never installed an instance. The
+        // synchronous author path runs no start/import callback before here.
+        // Keep the cumulative instance-attempt count: failed registration can
+        // retain compiled-module metadata even without an allocated instance.
+        if self.instances.len()-self.released_instances.len()==snapshot[2] {
+            self.memory_count=snapshot[0];self.table_count=snapshot[1];
+        }
+    }
+
+    pub(crate) fn offscript_reserve_host_memory(&mut self)->Result<()> {
+        ensure!(self.memory_count<self.memory_limit,"resource limit exceeded: memory count");
+        self.memory_count+=1;Ok(())
+    }
+    pub(crate) fn offscript_rollback_host_memory(&mut self){self.memory_count-=1;}
+    pub(crate) fn offscript_can_block(&self)->bool {
+        let Some(states)=OFFSCRIPT_SHARED_STORES.get() else{return true};
+        states.lock().unwrap_or_else(|e|e.into_inner()).get(&self.id()).is_none_or(|s|s.can_block)
+    }
+    fn offscript_set_can_block(&mut self,value:bool) {
+        if value {
+            if let Some(states)=OFFSCRIPT_SHARED_STORES.get() {
+                if let Some(state)=states.lock().unwrap_or_else(|e|e.into_inner()).get_mut(&self.id()) {state.can_block=true;}
+            }
+        }else{offscript_shared_stores().lock().unwrap_or_else(|e|e.into_inner()).entry(self.id()).or_default().can_block=false;}
+    }
+    pub(crate) fn offscript_set_shared_signal(&mut self,signal:*mut crate::runtime::vm::VMGlobalDefinition) {
+        offscript_shared_stores().lock().unwrap_or_else(|e|e.into_inner()).entry(self.id()).or_default().signal.store(signal,core::sync::atomic::Ordering::Relaxed);
+    }
+    pub(crate) fn offscript_shared_memory_grew(&self) {
+        let Some(states)=OFFSCRIPT_SHARED_STORES.get() else{return};
+        let signal=states.lock().unwrap_or_else(|e|e.into_inner()).get(&self.id()).map_or(core::ptr::null_mut(),|s|s.signal.load(core::sync::atomic::Ordering::Relaxed));
+        if !signal.is_null() {
+            // The lock is released before accessing the currently borrowed
+            // Store. No other thread can destroy that Store during this call.
+            unsafe {let flags=(*signal).as_i32_mut();if *flags&1!=0 {*flags|=2;}}
+        }
+    }
+
     pub fn bump_resource_counts(&mut self, module: &Module) -> Result<()> {
         fn bump(slot: &mut usize, max: usize, amt: usize, desc: &str) -> Result<()> {
             let new = slot.saturating_add(amt);
@@ -1613,16 +1754,26 @@ impl StoreOpaque {
         &self.host_globals
     }
 
-    pub(crate) fn host_globals_mut(
+    pub(crate) fn insert_host_global(
         &mut self,
-    ) -> &mut TryPrimaryMap<DefinedGlobalIndex, StoreBox<VMHostGlobalContext>> {
-        &mut self.host_globals
+        global: StoreBox<VMHostGlobalContext>,
+        is_reference: bool,
+    ) -> Result<DefinedGlobalIndex> {
+        #[cfg(feature = "gc")]
+        if is_reference {
+            self.host_reference_globals.reserve(1)?;
+            let index = self.host_globals.push(global)?;
+            self.host_reference_globals.push(index).expect("reserved capacity");
+            return Ok(index);
+        }
+        let _ = is_reference;
+        Ok(self.host_globals.push(global)?)
     }
 
     pub fn module_for_instance(&self, instance: StoreInstanceId) -> Option<&'_ Module> {
         instance.store_id().assert_belongs_to(self.id());
         match self.instances[instance.instance()].kind {
-            StoreInstanceKind::Dummy => None,
+            StoreInstanceKind::Dummy | StoreInstanceKind::Released => None,
             StoreInstanceKind::Real { module_id } => {
                 let module = self
                     .modules()
@@ -1730,7 +1881,7 @@ impl StoreOpaque {
             .instances
             .iter()
             .filter_map(|(id, inst)| {
-                if let StoreInstanceKind::Dummy = inst.kind {
+                if let StoreInstanceKind::Dummy | StoreInstanceKind::Released = inst.kind {
                     None
                 } else {
                     Some(id)
@@ -1768,6 +1919,7 @@ impl StoreOpaque {
     }
 
     /// Iterate over all globals (host- or Wasm-defined) within this store.
+    #[cfg(feature = "coredump")]
     pub fn for_each_global(&mut self, mut f: impl FnMut(&mut Self, Global)) {
         // First enumerate all the host-created globals.
         for global in self.host_globals.keys() {
@@ -1781,6 +1933,37 @@ impl StoreOpaque {
                 let index = DefinedGlobalIndex::new(index);
                 let global = Global::new_instance(self, id, index);
                 f(self, global);
+            }
+        }
+    }
+
+    /// Visit reference-typed definitions once, regardless of how many
+    /// instances import a definition.
+    #[cfg(feature = "gc")]
+    pub(crate) fn for_each_reference_global(&self, mut f: impl FnMut(Global)) {
+        use wasmtime_environ::WasmValType;
+
+        for &index in &self.host_reference_globals {
+            f(Global::new_host(self, index));
+        }
+        for (id, instance) in &self.instances {
+            let instance = instance.handle.get();
+            if let Some(indices) = instance.reference_globals() {
+                for &index in indices {
+                    f(Global::new_instance(self, id, index));
+                }
+                continue;
+            }
+            // Bare instances have no compiled-module metadata. Also used if
+            // allocating the index for a real module failed.
+            let module = instance.env_module();
+            for (index, global) in module.globals.as_values_slice()[module.num_imported_globals..]
+                .iter()
+                .enumerate()
+            {
+                if matches!(global.wasm_ty, WasmValType::Ref(_)) {
+                    f(Global::new_instance(self, id, DefinedGlobalIndex::new(index)));
+                }
             }
         }
     }
@@ -2147,6 +2330,12 @@ at https://bytecodealliance.org/security.
     /// throughout the store's lifetime.
     #[cfg(feature = "stack-switching")]
     pub fn allocate_continuation(&mut self) -> Result<*mut VMContRef> {
+        #[cfg(feature = "gc")]
+        if self.owned_continuations.is_some() {
+            return self.allocate_owned_continuation();
+        }
+        // Private adapters cannot allocate outside the owned admission path.
+        ensure!(self.engine().features().stack_switching(), "private continuation creation requires an owned lease");
         // FIXME(frank-emrich) Do we need to pin this?
         let mut continuation = Box::new(VMContRef::empty());
         let stack_size = self.engine.config().async_stack_size;
@@ -2196,7 +2385,10 @@ at https://bytecodealliance.org/security.
     ) -> Result<InstanceId> {
         self.instances.reserve(1)?;
 
-        let id = self.instances.next_key();
+        // Offscript: a released instance's slot is reused before the map
+        // grows (`release_instances`).
+        let reuse = self.released_instances.last().copied();
+        let id = reuse.unwrap_or_else(|| self.instances.next_key());
 
         let allocator = match kind {
             AllocateInstanceKind::Module(_) => self.engine().allocator(),
@@ -2216,31 +2408,53 @@ at https://bytecodealliance.org/security.
                 .await?
         };
 
-        let actual = match kind {
+        let instance = match kind {
             AllocateInstanceKind::Module(module_id) => {
                 log::trace!(
                     "Adding instance to store: store={:?}, module={module_id:?}, instance={id:?}",
                     self.id()
                 );
-                self.instances
-                    .push(StoreInstance {
-                        handle,
-                        kind: StoreInstanceKind::Real { module_id },
-                    })
-                    .expect("capacity was reserved above")
+                StoreInstance {
+                    handle,
+                    kind: StoreInstanceKind::Real { module_id },
+                    entry_exports: None,
+                    #[cfg(feature = "gc")]
+                    private_i32_imports: None,
+                }
             }
             AllocateInstanceKind::Dummy { .. } => {
                 log::trace!(
                     "Adding dummy instance to store: store={:?}, instance={id:?}",
                     self.id()
                 );
-                self.instances
-                    .push(StoreInstance {
-                        handle,
-                        kind: StoreInstanceKind::Dummy,
-                    })
-                    .expect("capacity was reserved above")
+                StoreInstance {
+                    handle,
+                    kind: StoreInstanceKind::Dummy,
+                    entry_exports: None,
+                    #[cfg(feature = "gc")]
+                    private_i32_imports: None,
+                }
             }
+        };
+
+        let actual = match reuse {
+            Some(reused) => {
+                self.released_instances.pop();
+                let mut placeholder = core::mem::replace(&mut self.instances[reused], instance);
+                debug_assert!(matches!(placeholder.kind, StoreInstanceKind::Released));
+                // SAFETY: released slots hold an instance of the empty module
+                // allocated on demand.
+                let ondemand = OnDemandInstanceAllocator::default();
+                let ondemand: &dyn InstanceAllocator = &ondemand;
+                unsafe {
+                    ondemand.deallocate_module(&mut placeholder.handle);
+                }
+                reused
+            }
+            None => self
+                .instances
+                .push(instance)
+                .expect("capacity was reserved above"),
         };
 
         // double-check we didn't accidentally allocate two instances and our
@@ -2248,6 +2462,45 @@ at https://bytecodealliance.org/security.
         assert_eq!(id, actual);
 
         Ok(id)
+    }
+
+    #[cfg(feature = "gc")]
+    pub(crate) fn own_private_i32_imports(
+        &mut self,
+        id: InstanceId,
+        imports: StoreBox<[vm::VMGlobalDefinition]>,
+    ) {
+        debug_assert!(self.instances[id].private_i32_imports.is_none());
+        self.instances[id].private_i32_imports = Some(imports);
+    }
+
+    /// Offscript: an instance of the empty module for slot `id`, which
+    /// `release_instances` puts in place of a released instance.
+    #[cfg(feature = "gc")]
+    async unsafe fn allocate_placeholder(
+        &mut self,
+        allocator: &dyn InstanceAllocator,
+        id: InstanceId,
+        runtime_info: &ModuleRuntimeInfo,
+    ) -> Result<StoreInstance> {
+        // SAFETY: the empty module has no imports.
+        let handle = unsafe {
+            allocator
+                .allocate_module(InstanceAllocationRequest {
+                    id,
+                    runtime_info,
+                    imports: Default::default(),
+                    store: self,
+                    limiter: None,
+                })
+                .await?
+        };
+        Ok(StoreInstance {
+            handle,
+            kind: StoreInstanceKind::Released,
+            entry_exports: None,
+            private_i32_imports: None,
+        })
     }
 
     #[cfg(target_has_atomic = "64")]
@@ -2456,6 +2709,12 @@ impl<T> Drop for Store<T> {
 
 impl Drop for StoreOpaque {
     fn drop(&mut self) {
+        if let Some(states)=OFFSCRIPT_SHARED_STORES.get() {
+            let mut states=states.lock().unwrap_or_else(|e|e.into_inner());
+            states.remove(&self.id());
+            if states.is_empty(){states.shrink_to_fit();}
+            else if states.capacity()>64 && states.len()<states.capacity()/8 {let len=states.len();states.shrink_to(len.max(16));}
+        }
         // NB it's important that this destructor does not access `self.data`.
         // That is deallocated by `Drop for Store<T>` above.
 
@@ -2478,7 +2737,7 @@ impl Drop for StoreOpaque {
             for (id, instance) in self.instances.iter_mut() {
                 log::trace!("store {store_id:?} is deallocating {id:?}");
                 let allocator = match instance.kind {
-                    StoreInstanceKind::Dummy => &ondemand,
+                    StoreInstanceKind::Dummy | StoreInstanceKind::Released => &ondemand,
                     _ => allocator,
                 };
                 allocator.deallocate_module(&mut instance.handle);

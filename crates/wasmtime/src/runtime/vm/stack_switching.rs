@@ -84,6 +84,7 @@ unsafe impl Sync for VMContObj {}
 
 impl VMCommonStackInformation {
     /// Default value with state set to `Running`
+    #[inline]
     pub fn running_default() -> Self {
         Self {
             limits: VMStackLimits::default(),
@@ -242,10 +243,16 @@ pub fn cont_new(
     let stack_pointer = contref.stack.control_context_stack_pointer();
     // Same caveat regarding stack_limit here as described in
     // `wasmtime::runtime::func::EntryStoreContext::enter_wasm`.
-    let wasm_stack_limit = core::cmp::max(
+    let mut wasm_stack_limit = core::cmp::max(
         stack_pointer - store.engine().config().max_wasm_stack,
         tsp as usize - stack_size,
     );
+    #[cfg(feature = "gc")]
+    if store.owned_continuations.is_some() {
+        // Owned guest stacks may enter bounded Rust bridges before yielding.
+        // Keep native bridge headroom even when max_wasm_stack == stack_size.
+        wasm_stack_limit = wasm_stack_limit.max(tsp as usize - stack_size + (256 << 10));
+    }
     let limits = VMStackLimits::with_stack_limit(wasm_stack_limit);
     let csi = &mut contref.common_stack_information;
     csi.state = VMStackState::Fresh;

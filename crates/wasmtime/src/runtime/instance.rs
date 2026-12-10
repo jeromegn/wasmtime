@@ -13,10 +13,52 @@ use crate::{
     StoreContext, StoreContextMut, Table, Tag, TypedFunc,
 };
 use alloc::sync::Arc;
+use core::hash::{Hash, Hasher};
 use core::ptr::NonNull;
 use wasmtime_environ::{
     EntityIndex, EntityType, FuncIndex, GlobalIndex, MemoryIndex, TableIndex, TagIndex, TypeTrace,
 };
+
+/// A fixed runtime export name for repeated host entry. Construct it in a
+/// const expression to precompute the hash.
+#[derive(Clone, Copy)]
+pub struct ExportKey {
+    name: &'static str,
+    hash: u64,
+}
+
+impl ExportKey {
+    /// Construct a key for an export with a fixed name.
+    pub const fn new(name: &'static str) -> Self {
+        let mut hash = 0xcbf29ce484222325u64;
+        let bytes = name.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            hash = (hash ^ bytes[i] as u64).wrapping_mul(0x100000001b3);
+            i += 1;
+        }
+        Self { name, hash }
+    }
+
+    /// The export's name.
+    pub const fn name(self) -> &'static str {
+        self.name
+    }
+}
+
+impl Hash for ExportKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash);
+    }
+}
+
+impl PartialEq for ExportKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.hash == other.hash && (core::ptr::eq(self.name, other.name) || self.name == other.name)
+    }
+}
+
+impl Eq for ExportKey {}
 
 /// An instantiated WebAssembly module.
 ///
@@ -128,6 +170,154 @@ impl Instance {
         })
     }
 
+    /// Offscript needs to charge retained instances even if active segment
+    /// initialization traps. `allocated` becomes true exactly when the VM
+    /// instance has entered the Store; import mismatches never set it.
+    #[doc(hidden)]
+    pub fn offscript_new(mut store:impl AsContextMut,module:&Module,imports:&[Extern],allocated:&mut bool)->Result<Instance> {
+        *allocated=false;
+        let mut store=store.as_context_mut();
+        store.0.validate_sync_call()?;
+        let imports=Self::typecheck_externs(store.0,module,imports)?;
+        let counts=store.0.offscript_resource_count_snapshot();
+        let outcome={
+            let (mut limiter,store)=store.0.resource_limiter_and_store_opaque();
+            // SAFETY: typecheck_externs validated every same-Store import.
+            vm::assert_ready(unsafe {Self::new_raw(store,limiter.as_mut(),module,imports.as_ref())})
+        };
+        let (instance,needs_startup)=match outcome {Ok(value)=>value,Err(error)=>{
+            store.0.offscript_rollback_unallocated_counts(counts);return Err(error);
+        }};
+        *allocated=true;
+        if needs_startup {instance.start_raw(&mut store)?;}
+        Ok(instance)
+    }
+
+    /// Instantiate using private immutable i32 imports at the given import
+    /// positions. Positions are strictly increasing. `externs` supplies the
+    /// remaining imports, in declaration order. The module cannot re-export a
+    /// private import, so its definition has exactly the instance's lifetime.
+    #[cfg(feature = "gc")]
+    #[doc(hidden)]
+    pub fn offscript_new_with_i32_imports(
+        mut store: impl AsContextMut,
+        module: &Module,
+        externs: &[Extern],
+        constants: &[(usize, i32)],
+    ) -> Result<Instance> {
+        use crate::runtime::vm::{StoreBox, VMGlobalDefinition, VMGlobalKind};
+        use wasmtime_environ::WasmValType;
+
+        if constants.is_empty() {
+            return Self::new(store, module, externs);
+        }
+        let mut store = store.as_context_mut();
+        store.0.validate_sync_call()?;
+        let count = module.env_module().imports().len();
+        ensure!(
+            count.checked_sub(constants.len()) == Some(externs.len())
+                && constants.last().is_none_or(|&(index, _)| index < count)
+                && constants.windows(2).all(|w| w[0].0 < w[1].0),
+            "invalid private i32 import positions"
+        );
+        let bindings = || {
+            let mut next_extern = externs.iter();
+            let mut next_constant = constants.iter().peekable();
+            (0..count).map(move |index| {
+                if next_constant.next_if(|&&(slot, _)| slot == index).is_some() {
+                    ImportBinding::I32
+                } else {
+                    ImportBinding::Extern(next_extern.next().expect("validated import counts"))
+                }
+            })
+        };
+        let mut function_index = 0;
+        typecheck(store.0.engine(), module, bindings(), |cx, ty, binding| {
+            match binding {
+                ImportBinding::Extern(item) => {
+                    ensure!(item.comes_from_same_store(store.0), "cross-`Store` import");
+                    cx.definition(ty, &DefinitionType::from(store.0, item))?;
+                    if let Extern::Func(function) = item {
+                        check_non_collecting_import(store.0, module, function_index, function)?;
+                        function_index += 1;
+                    }
+                    Ok(())
+                }
+                ImportBinding::I32 => {
+                    ensure!(
+                        matches!(ty, EntityType::Global(global)
+                            if !global.mutability && global.wasm_ty == WasmValType::I32),
+                        "expected an immutable i32 global"
+                    );
+                    Ok(())
+                }
+            }
+        })?;
+
+        let mut definitions = TryVec::new();
+        definitions.reserve_exact(constants.len())?;
+        for &(_, value) in constants {
+            let mut def = VMGlobalDefinition::new();
+            // SAFETY: the definition is aligned, initialized and used as i32.
+            unsafe { *def.as_i32_mut() = value; }
+            definitions.push(def).expect("reserved capacity");
+        }
+        let definitions = StoreBox::from_box(definitions.into_boxed_slice()?);
+        let definitions_ptr = definitions.get().as_ptr().cast::<VMGlobalDefinition>();
+        Self::prepare_import_trampolines(store.0, module)?;
+        let mut imports = OwnedImports::new(module)?;
+        let mut externs = externs;
+        let mut start = 0;
+        for (constant, &(position, _)) in constants.iter().enumerate() {
+            let (chunk, remaining) = externs.split_at(position - start);
+            for item in chunk {
+                imports.push(item, store.0)?;
+            }
+            imports.globals.push(VMGlobalImport {
+                from: NonNull::new(definitions_ptr.wrapping_add(constant)).unwrap().into(),
+                vmctx: None,
+                kind: VMGlobalKind::PrivateI32,
+            })?;
+            externs = remaining;
+            start = position + 1;
+        }
+        for item in externs {
+            imports.push(item, store.0)?;
+        }
+        // No public Global handle may alias a retiring instance's private
+        // definitions. Test the actual resolved bindings, including mixed
+        // imported and defined globals.
+        for export in module.env_module().exports.values() {
+            if let EntityIndex::Global(index) = export {
+                ensure!(
+                    imports.globals.get(*index).is_none_or(|import|
+                        !matches!(import.kind, VMGlobalKind::PrivateI32)),
+                    "a private i32 import cannot be re-exported"
+                );
+            }
+        }
+
+        let counts = store.0.offscript_resource_count_snapshot();
+        let outcome = {
+            let (mut limiter, store) = store.0.resource_limiter_and_store_opaque();
+            // SAFETY: all imports were validated. Move their stable backing
+            // owner into the instance before startup can run guest code.
+            vm::assert_ready(unsafe { Self::new_raw(store, limiter.as_mut(), module, imports.as_ref()) })
+        };
+        let (instance, needs_startup) = match outcome {
+            Ok(value) => value,
+            Err(error) => {
+                store.0.offscript_rollback_unallocated_counts(counts);
+                return Err(error);
+            }
+        };
+        store.0.own_private_i32_imports(instance.id.instance(), definitions);
+        if needs_startup {
+            instance.start_raw(&mut store)?;
+        }
+        Ok(instance)
+    }
+
     /// Same as [`Instance::new`], except for usage in [asynchronous stores].
     ///
     /// For more details about this function see the documentation on
@@ -219,11 +409,33 @@ impl Instance {
             }
         }
 
-        typecheck(store.engine(), module, imports, |cx, ty, item| {
+        typecheck(store.engine(), module, imports.iter(), |cx, ty, item| {
             let item = DefinitionType::from(store, item);
             cx.definition(ty, &item)
         })?;
 
+        Self::check_extern_effects(store, module, imports)?;
+        Self::prepare_import_trampolines(store, module)?;
+
+        let mut owned_imports = OwnedImports::new(module)?;
+        for import in imports {
+            owned_imports.push(import, store)?;
+        }
+        Ok(owned_imports)
+    }
+
+    fn check_extern_effects(store: &StoreOpaque, module: &Module, imports: &[Extern]) -> Result<()> {
+        let mut function_index = 0;
+        for import in imports {
+            if let Extern::Func(function) = import {
+                check_non_collecting_import(store, module, function_index, function)?;
+                function_index += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare_import_trampolines(store: &mut StoreOpaque, module: &Module) -> Result<()> {
         // When pushing functions into `OwnedImports` it's required that their
         // `wasm_call` fields are all filled out. This `module` is guaranteed
         // to have any trampolines necessary for functions so register the
@@ -237,12 +449,7 @@ impl Instance {
         modules.register_module(module, engine, breakpoints)?;
         let (funcrefs, modules) = store.func_refs_and_modules();
         funcrefs.fill(modules);
-
-        let mut owned_imports = OwnedImports::new(module)?;
-        for import in imports {
-            owned_imports.push(import, store)?;
-        }
-        Ok(owned_imports)
+        Ok(())
     }
 
     /// Internal function to create an instance and run the start function.
@@ -298,6 +505,16 @@ impl Instance {
     ) -> Result<(Instance, bool)> {
         if !Engine::same(store.engine(), module.engine()) {
             bail!("cross-`Engine` instantiation is not currently supported");
+        }
+        // An annotation is an import requirement, never an assertion trusted
+        // from the input binary. Check even InstancePre's fast path, before
+        // allocating an instance or executing its start function.
+        for (index, import) in imports.functions.iter().enumerate() {
+            if module.env_module().functions[FuncIndex::from_u32(index as u32)].non_collecting
+                && import.non_collecting == 0
+            {
+                bail!("function import {index} requires a proven non-collecting callee");
+            }
         }
         store.bump_resource_counts(module)?;
 
@@ -427,10 +644,76 @@ impl Instance {
     /// mutable context.
     pub fn get_export(&self, mut store: impl AsContextMut, name: &str) -> Option<Extern> {
         let store = store.as_context_mut().0;
+        self.get_export_by_name(store, name)
+    }
+
+    fn get_export_by_name(&self, store: &mut StoreOpaque, name: &str) -> Option<Extern> {
         let module = store[self.id].env_module();
         let name = module.strings.get_atom(name)?;
         let entity = *module.exports.get(&name)?;
         Some(self._get_export(store, entity))
+    }
+
+    /// Resolve a fixed runtime export once for this instance. The cache
+    /// belongs to the instance and is discarded with it. Beyond 256 cached
+    /// keys per instance, further keys use ordinary lookup. Dynamic names
+    /// should use [`Instance::get_export`].
+    #[inline]
+    pub fn get_cached_export(&self, mut store: impl AsContextMut, key: ExportKey) -> Option<Extern> {
+        let store = store.as_context_mut().0;
+        if let Some(export) = store.cached_instance_export(self.id, key) {
+            return export;
+        }
+        self.cache_export(store, key)
+    }
+
+    #[cold]
+    fn cache_export(&self, store: &mut StoreOpaque, key: ExportKey) -> Option<Extern> {
+        let export = self.get_export_by_name(store, key.name);
+        store.cache_instance_export(self.id, key, export.clone());
+        export
+    }
+
+    /// Function handle corresponding to [`Instance::get_cached_export`].
+    #[inline]
+    pub fn get_cached_func(&self, store: impl AsContextMut, key: ExportKey) -> Option<Func> {
+        self.get_cached_export(store, key)?.into_func()
+    }
+
+    /// Typed function corresponding to [`Instance::get_cached_export`].
+    /// The signature is checked against the cached function on each call.
+    #[inline]
+    pub fn get_cached_typed_func<Params, Results>(
+        &self,
+        mut store: impl AsContextMut,
+        key: ExportKey,
+    ) -> Result<TypedFunc<Params, Results>>
+    where
+        Params: crate::WasmParams,
+        Results: crate::WasmResults,
+    {
+        let f = self.get_cached_func(store.as_context_mut(), key)
+            .ok_or_else(|| format_err!("failed to find function export `{}`", key.name))?;
+        f.typed(store)
+            .with_context(|| format!("failed to convert function `{}` to given type", key.name))
+    }
+
+    /// Global handle corresponding to [`Instance::get_cached_export`].
+    #[inline]
+    pub fn get_cached_global(&self, store: impl AsContextMut, key: ExportKey) -> Option<Global> {
+        self.get_cached_export(store, key)?.into_global()
+    }
+
+    /// Linear-memory handle corresponding to [`Instance::get_cached_export`].
+    #[inline]
+    pub fn get_cached_memory(&self, store: impl AsContextMut, key: ExportKey) -> Option<Memory> {
+        self.get_cached_export(store, key)?.into_memory()
+    }
+
+    /// Table handle corresponding to [`Instance::get_cached_export`].
+    #[inline]
+    pub fn get_cached_table(&self, store: impl AsContextMut, key: ExportKey) -> Option<Table> {
+        self.get_cached_export(store, key)?.into_table()
     }
 
     /// Looks up an exported [`Extern`] value by a [`ModuleExport`] value.
@@ -615,7 +898,7 @@ impl Instance {
     pub(crate) fn all_globals<'a>(
         &'a self,
         store: &'a mut StoreOpaque,
-    ) -> impl ExactSizeIterator<Item = (GlobalIndex, Global)> + 'a {
+    ) -> impl ExactSizeIterator<Item = (GlobalIndex, Option<Global>)> + 'a {
         let store_id = store.id();
         store[self.id].all_globals(store_id)
     }
@@ -828,7 +1111,7 @@ impl<T: 'static> InstancePre<T> {
         module: &Module,
         items: TryVec<Definition>,
     ) -> Result<InstancePre<T>> {
-        typecheck(engine, module, &items, |cx, ty, item| {
+        typecheck(engine, module, items.iter(), |cx, ty, item| {
             cx.definition(ty, &item.ty())
         })?;
 
@@ -969,6 +1252,27 @@ fn pre_instantiate_raw(
     func_refs: &Arc<TryVec<VMFuncRef>>,
     asyncness: Asyncness,
 ) -> Result<OwnedImports> {
+    let mut function_index = 0;
+    for item in items.iter() {
+        match item {
+            Definition::HostFunc(_) => {
+                if module.env_module().functions[FuncIndex::from_u32(function_index)].non_collecting {
+                    bail!("function import {function_index} requires a proven non-collecting callee");
+                }
+                function_index += 1;
+            }
+            Definition::Extern { item, .. } => {
+                if !item.comes_from_same_store(store) {
+                    bail!("cross-`Store` instantiation is not currently supported");
+                }
+                if let Extern::Func(function) = item {
+                    check_non_collecting_import(store, module, function_index, function)?;
+                    function_index += 1;
+                }
+            }
+        }
+    }
+
     // Register this module and use it to fill out any funcref wasm_call holes
     // we can. For more comments on this see `typecheck_externs`.
     let (modules, engine, breakpoints) = store.modules_and_engine_and_breakpoints_mut();
@@ -1038,6 +1342,30 @@ unsafe trait ImportArg {
     fn engine(&self) -> Option<&Engine>;
 }
 
+// SAFETY: borrowing preserves the underlying argument's engine.
+unsafe impl<I: ImportArg> ImportArg for &I {
+    fn engine(&self) -> Option<&Engine> {
+        (*self).engine()
+    }
+}
+
+#[cfg(feature = "gc")]
+enum ImportBinding<'a> {
+    Extern(&'a Extern),
+    I32,
+}
+
+// SAFETY: a private i32 has no engine. Other bindings delegate to Extern.
+#[cfg(feature = "gc")]
+unsafe impl ImportArg for ImportBinding<'_> {
+    fn engine(&self) -> Option<&Engine> {
+        match self {
+            Self::Extern(item) => item.engine(),
+            Self::I32 => None,
+        }
+    }
+}
+
 // SAFETY: `Extern::SharedMemory` is the only variant with an `Engine` handle.
 unsafe impl ImportArg for Extern {
     fn engine(&self) -> Option<&Engine> {
@@ -1069,8 +1397,8 @@ unsafe impl ImportArg for Definition {
 fn typecheck<I>(
     engine: &Engine,
     module: &Module,
-    import_args: &[I],
-    check: impl Fn(&matching::MatchCx<'_>, &EntityType, &I) -> Result<()>,
+    import_args: impl ExactSizeIterator<Item = I>,
+    mut check: impl FnMut(&matching::MatchCx<'_>, &EntityType, &I) -> Result<()>,
 ) -> Result<()>
 where
     I: ImportArg,
@@ -1096,8 +1424,20 @@ where
                  different engine than the module being instantiated"
             );
         }
-        check(&cx, &expected_ty, actual)
+        check(&cx, &expected_ty, &actual)
             .with_context(|| format!("incompatible import type for `{name}::{field}`"))?;
+    }
+    Ok(())
+}
+
+// Must run while borrowing the owning Store and after ordinary import type
+// validation. Never dereference a Func stored in a Linker without that borrow:
+// its original store may already have been dropped.
+fn check_non_collecting_import(store: &StoreOpaque, module: &Module, index: u32, function: &crate::Func) -> Result<()> {
+    if module.env_module().functions[FuncIndex::from_u32(index)].non_collecting {
+        // The store ownership and lifetime were checked by the caller.
+        let effect = unsafe { function.vm_func_ref(store).as_ref().non_collecting };
+        if effect == 0 { bail!("function import {index} requires a proven non-collecting callee"); }
     }
     Ok(())
 }

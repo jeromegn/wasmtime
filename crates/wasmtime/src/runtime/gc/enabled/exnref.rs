@@ -352,6 +352,8 @@ impl ExnRef {
         match (|| {
             let (instance, index) = tag.to_raw_indices();
             exnref.initialize_tag(&mut store, instance, index)?;
+            let offset=allocator.layout().fields.last().unwrap().offset;
+            exnref.as_gc_ref().initialize_val(&mut store,&crate::StorageType::ValType(crate::ValType::ANYREF),offset,Val::AnyRef(None))?;
             for (index, (ty, val)) in allocator.ty.fields().zip(fields).enumerate() {
                 exnref.initialize_field(
                     &mut store,
@@ -612,6 +614,24 @@ impl ExnRef {
         let field_ty = self.field_ty(store, index)?;
         let layout = self.layout(store)?;
         exnref.read_field(store, &layout, field_ty.element_type(), index)
+    }
+
+    /// Offscript's private traced JS-wrapper identity edge. Not a Wasm field.
+    #[doc(hidden)]
+    pub fn offscript_wrapper(&self,mut store:impl AsContextMut)->Result<Option<Rooted<crate::AnyRef>>> {
+        let mut store=AutoAssertNoGc::new(store.as_context_mut().0);
+        let offset=self.layout(&store)?.fields.last().unwrap().offset;
+        let exn=self.exnref(&store)?.unchecked_copy();
+        let value=exn.as_gc_ref().read_val(&mut store,&crate::StorageType::ValType(crate::ValType::ANYREF),offset)?;
+        Ok(value.unwrap_anyref().copied())
+    }
+    /// Set the private identity edge, using the collector's full write barrier.
+    #[doc(hidden)]
+    pub fn offscript_set_wrapper(&self,mut store:impl AsContextMut,value:Option<Rooted<crate::AnyRef>>)->Result<()> {
+        let mut store=AutoAssertNoGc::new(store.as_context_mut().0);
+        let offset=self.layout(&store)?.fields.last().unwrap().offset;
+        let exn=self.exnref(&store)?.unchecked_copy();
+        exn.as_gc_ref().write_val(&mut store,&crate::StorageType::ValType(crate::ValType::ANYREF),offset,Val::AnyRef(value))
     }
 
     /// Get this exception object's associated tag.

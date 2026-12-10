@@ -99,6 +99,12 @@ pub enum KnownGlobal {
 /// Function bodies are not yet translated, and data initializers have not yet
 /// been copied out of the original buffer.
 pub struct ModuleTranslation<'data> {
+    /// Standalone full-tier compilation may use an exact-module cache key.
+    pub pretranslation_inlining: bool,
+    /// Compiler-owned immutable per-module metadata. Lives only for this compile;
+    /// never retained by the Engine or the host's incremental store.
+    pub pretranslation_metadata: std::sync::OnceLock<Box<dyn std::any::Any + Send + Sync>>,
+
     /// Module information.
     pub module: Module,
 
@@ -322,6 +328,8 @@ impl<'data> ModuleTranslation<'data> {
     pub fn new(module_index: StaticModuleIndex) -> Self {
         Self {
             module: Module::new(module_index),
+            pretranslation_metadata: Default::default(),
+            pretranslation_inlining: false,
             wasm: &[],
             wasm_module_offset: 0,
             function_body_inputs: PrimaryMap::default(),
@@ -397,12 +405,40 @@ pub type Dwarf<'input> = gimli::Dwarf<Reader<'input>>;
 
 type Reader<'input> = gimli::EndianSlice<'input, gimli::LittleEndian>;
 
+/// Reserved codec primitive names, recorded once while reading a name section.
+/// Their signatures are checked by the native compiler before any lowering.
+pub const OFFSCRIPT_TEXT_CODEC_NAMES: [&str; 17] = [
+    "fs_codec_copy_from_memory",
+    "fs_codec_copy_to_memory",
+    "fs_codec_ascii_gc",
+    "fs_codec_widen_memory",
+    "fs_codec_widen_gc",
+    "fs_codec_narrow_memory",
+    "fs_codec_narrow_gc",
+    "fs_codec_ascii_chars",
+    "fs_codec_copy_from_external_memory",
+    "fs_codec_copy_to_external_memory",
+    "fs_codec_write_bytes",
+    "fs_codec_write_units",
+    "fs_codec_read_bytes",
+    "fs_string_narrow_from_memory",
+    "fs_string_units_from_memory",
+    "fs_regex_widen_units",
+    "fs_regex_copy_units",
+];
+
 #[derive(Debug, Default)]
 #[expect(missing_docs, reason = "self-describing fields")]
 pub struct NameSection<'a> {
     pub module_name: Option<&'a str>,
     pub func_names: HashMap<FuncIndex, &'a str>,
     pub locals_names: HashMap<FuncIndex, HashMap<u32, &'a str>>,
+    /// Offscript: the functions named `fs_units_index_of_u8` and
+    /// `fs_units_index_of_u16`, whose calls the compiler may turn into a bulk
+    /// search after checking their signatures.
+    pub offscript_array_search: [Option<FuncIndex>; 2],
+    /// Codec primitives, indexed by `OFFSCRIPT_TEXT_CODEC_NAMES`.
+    pub offscript_text_codec: [Option<FuncIndex>; 17],
 }
 
 #[derive(Debug, Default)]
@@ -1122,6 +1158,15 @@ and for re-adding support for interface types you can see this issue:
                         // names are almost always present in the
                         // final compilation artifact.
                         let index = FuncIndex::from_u32(index);
+                        let search = &mut self.result.debuginfo.name_section.offscript_array_search;
+                        match name {
+                            "fs_units_index_of_u8" => search[0] = Some(index),
+                            "fs_units_index_of_u16" => search[1] = Some(index),
+                            _ => {}
+                        }
+                        if let Some(slot) = OFFSCRIPT_TEXT_CODEC_NAMES.iter().position(|candidate| *candidate == name) {
+                            self.result.debuginfo.name_section.offscript_text_codec[slot] = Some(index);
+                        }
                         self.result
                             .debuginfo
                             .name_section

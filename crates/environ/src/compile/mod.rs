@@ -87,6 +87,28 @@ pub trait CacheStore: Send + Sync + std::fmt::Debug {
     fn insert(&self, key: &[u8], value: Vec<u8>) -> bool;
 }
 
+/// Immutable resolved settings, independent of compiler contexts and pools.
+#[derive(Clone)]
+pub struct CompilerMetadata {
+    /// Resolved compilation target.
+    pub triple: target_lexicon::Triple,
+    /// Resolved shared backend settings.
+    pub flags: Vec<(&'static str, FlagValue<'static>)>,
+    /// Resolved target-specific backend settings.
+    pub isa_flags: Vec<(&'static str, FlagValue<'static>)>,
+    /// Whether generated code requires target branch protection.
+    pub branch_protection: bool,
+}
+
+impl CompilerMetadata {
+    /// Compilation target.
+    pub fn triple(&self) -> &target_lexicon::Triple { &self.triple }
+    /// Shared settings.
+    pub fn flags(&self) -> &[(&'static str, FlagValue<'static>)] { &self.flags }
+    /// Target-specific settings.
+    pub fn isa_flags(&self) -> &[(&'static str, FlagValue<'static>)] { &self.isa_flags }
+}
+
 /// Abstract trait representing the ability to create a `Compiler` below.
 ///
 /// This is used in Wasmtime to separate compiler implementations, currently
@@ -132,6 +154,18 @@ pub trait CompilerBuilder: Send + Sync + fmt::Debug {
 
     /// Get the tunables used by this compiler.
     fn tunables(&self) -> Option<&Tunables>;
+
+    /// Resolve and validate configuration without retaining a compiler.
+    /// Backends can avoid compiler construction entirely (as Cranelift does).
+    fn metadata(&self) -> Result<CompilerMetadata> {
+        let compiler = self.build()?;
+        Ok(CompilerMetadata {
+            triple: compiler.triple().clone(),
+            flags: compiler.flags(),
+            isa_flags: compiler.isa_flags(),
+            branch_protection: compiler.is_branch_protection_enabled(),
+        })
+    }
 
     /// Builds a new [`Compiler`] object from this configuration.
     fn build(&self) -> Result<Box<dyn Compiler>>;
@@ -228,6 +262,14 @@ pub struct CompiledFunctionBody {
 ///           +--------+
 /// ```
 pub trait Compiler: Send + Sync {
+    /// Whether this backend enforces Offscript's per-function emission limit.
+    fn supports_offscript_code_limits(&self) -> bool { false }
+
+    /// Whether this backend honors bounded non-collecting effects, including
+    /// omitting entry epoch checks in those helpers. Unpatched backends must
+    /// never advertise the effect on their exported functions.
+    fn supports_non_collecting_calls(&self) -> bool { false }
+
     /// Get this compiler's inliner.
     ///
     /// Consumers of this trait **must** check for when when this method returns
@@ -255,6 +297,28 @@ pub trait Compiler: Send + Sync {
         types: &ModuleTypesBuilder,
         symbol: &str,
     ) -> Result<CompiledFunctionBody, CompileError>;
+
+    /// Compile without module-wide inlining. Implementations may reuse native
+    /// code before translation; the default preserves the ordinary path.
+    fn compile_function_no_inlining(
+        &self,
+        translation: &ModuleTranslation<'_>,
+        key: FuncKey,
+        data: FunctionBodyData<'_>,
+        types: &ModuleTypesBuilder,
+        symbol: &str,
+    ) -> Result<CompiledFunctionBody, CompileError> {
+        self.compile_function(translation, key, data, types, symbol)
+    }
+
+    /// Reconstruct ordinary IR after a partial full-tier cache hit. This must
+    /// bypass native lookups so inlining sees every original callee again.
+    fn retranslate_function(
+        &self, translation: &ModuleTranslation<'_>, key: FuncKey,
+        data: FunctionBodyData<'_>, types: &ModuleTypesBuilder, symbol: &str,
+    ) -> Result<CompiledFunctionBody, CompileError> {
+        self.compile_function(translation, key, data, types, symbol)
+    }
 
     /// Compile a trampoline for an array-call host function caller calling the
     /// `index`th Wasm function.
@@ -441,6 +505,10 @@ pub trait Compiler: Send + Sync {
 
 /// An inlining compiler.
 pub trait InliningCompiler: Sync + Send {
+    /// Whether this body is already native code from a pre-translation lookup.
+    /// Consumers must bypass inlining only when *all* relevant bodies hit.
+    fn is_pretranslated(&self, _func: &CompiledFunctionBody) -> bool { false }
+
     /// Enumerate the function calls that the given `func` makes.
     fn calls(&self, func: &CompiledFunctionBody, calls: &mut IndexSet<FuncKey>) -> Result<()>;
 

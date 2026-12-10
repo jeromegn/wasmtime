@@ -16,7 +16,7 @@ workspace = true
 
 [dependencies]
 log = { workspace = true }
-cranelift-codegen = { workspace = true, features = ["host-arch", "timing", "incremental-cache"] }
+cranelift-codegen = { workspace = true, features = ["host-arch", "incremental-cache"] }
 cranelift-frontend = { workspace = true }
 cranelift-entity = { workspace = true }
 cranelift-native = { workspace = true }
@@ -32,6 +32,13 @@ itertools = { workspace = true }
 pulley-interpreter = { workspace = true, optional = true }
 wasmtime-core = { workspace = true }
 wasmtime-unwinder = { workspace = true, features = ["cranelift"] }
+# Offscript: persistent pretranslation/function caches.
+sha2 = "0.10"
+serde = { version = "1.0", features = ["derive"] }
+postcard = { version = "1.1.3", default-features = false, features = ["alloc"] }
+
+[build-dependencies]
+sha2 = "0.10"
 
 [dependencies.wasmtime-environ]
 workspace = true
@@ -50,3 +57,5 @@ all-arch = ["cranelift-codegen/all-arch"]
 host-arch = ["cranelift-codegen/host-arch"]
 pulley = ["cranelift-codegen/pulley", "dep:pulley-interpreter"]
 trace-log = ["cranelift-codegen/trace-log"]
+# Offscript: pass clocks/boxed timing tokens are diagnostic, not production work.
+timing = ["cranelift-codegen/timing"]

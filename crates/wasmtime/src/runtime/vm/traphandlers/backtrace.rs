@@ -111,6 +111,55 @@ impl Backtrace {
         Backtrace(frames)
     }
 
+    /// Offscript: give `f` the program counter of each Wasm frame of the
+    /// current stack, innermost first, stopping after `limit` frames or when
+    /// `f` breaks.
+    ///
+    /// This is `trace` for callers that need only the return addresses: the
+    /// frame pointer chain is followed directly, without the per-frame
+    /// dynamic dispatch, assertions and logging of the frame iterator, which
+    /// cost about a hundred instructions a frame. Following the chain is
+    /// what `FrameCursor::advance` does; the walk of an activation ends at its
+    /// entry trampoline, and a chain that does not rise ends it too.
+    pub fn visit_pcs(
+        store: &StoreOpaque,
+        limit: usize,
+        mut f: impl FnMut(usize) -> ControlFlow<()>,
+    ) {
+        let vm_store_context = store.vm_store_context();
+        let unwind = store.unwinder();
+        tls::with(|state| match state {
+            Some(state) => unsafe {
+                let mut seen = 0_usize;
+                Self::trace_with_trap_state(
+                    vm_store_context,
+                    state,
+                    None,
+                    |activation: Activation| {
+                        debug_assert_eq!(unwind.next_older_fp_from_fp_offset(), 0);
+                        let mut pc = activation.exit_pc;
+                        let mut fp = activation.exit_fp;
+                        while fp != activation.entry_trampoline_fp {
+                            if seen == limit {
+                                return ControlFlow::Break(());
+                            }
+                            seen += 1;
+                            f(pc)?;
+                            pc = unwind.get_next_older_pc_from_fp(fp);
+                            let older = *(fp as *const usize);
+                            if older <= fp {
+                                return ControlFlow::Break(());
+                            }
+                            fp = older;
+                        }
+                        ControlFlow::Continue(())
+                    },
+                );
+            },
+            None => {}
+        });
+    }
+
     /// Walk the current Wasm stack, calling `f` for each frame we walk.
     #[cfg(feature = "gc")]
     pub fn trace(store: &StoreOpaque, mut f: impl FnMut(Frame) -> ControlFlow<()>) {

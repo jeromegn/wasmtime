@@ -1,4 +1,4 @@
-use crate::Result;
+use crate::{Result, prelude::*};
 use crate::runtime::types::TagType;
 use crate::trampoline::generate_tag_export;
 use crate::{
@@ -21,6 +21,33 @@ pub struct Tag {
 }
 
 impl Tag {
+    /// Offscript's private trap landing pad, in a trusted runtime only.
+    ///
+    /// # Safety
+    /// Every catch of this empty tag must use `catch`, never `catch_ref`, and
+    /// immediately invoke the trap-consumption host service. No exception
+    /// reference exists: the exception ABI passes null to an empty, non-ref
+    /// landing pad, which performs no payload loads. Author Wasm must never
+    /// receive this tag, its index, or this host permission.
+    pub unsafe fn offscript_trap_boundary(&self, store: impl AsContext) -> Result<()> {
+        let store = store.as_context();
+        ensure!(self.ty(&store).ty().params().len() == 0, "trap tag must be empty");
+        let instance = &store[self.instance];
+        let module = instance.runtime_module().ok_or_else(|| format_err!("trap boundary requires a module"))?;
+        let tag = instance.env_module().tag_index(self.index).as_u32();
+        module.engine_code().offscript_trap_boundary(tag);
+        if let Some(code) = store.0.modules().store_code(module.engine_code()) {
+            code.code_memory().offscript_trap_boundary.store(tag, core::sync::atomic::Ordering::Release);
+        }
+        Ok(())
+    }
+
+    /// Stable VM definition identity, including imported aliases.
+    #[doc(hidden)]
+    pub fn offscript_identity(&self,store:impl AsContext)->usize {
+        self.vmimport(store.as_context().0).from.as_ptr() as usize
+    }
+
     pub(crate) fn from_raw(instance: StoreInstanceId, index: DefinedTagIndex) -> Tag {
         Tag { instance, index }
     }

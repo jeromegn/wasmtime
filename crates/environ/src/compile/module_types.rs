@@ -65,6 +65,11 @@ pub struct ModuleTypesBuilder {
 }
 
 impl ModuleTypesBuilder {
+    /// Select the private author-GC type domain before compilation.
+    pub fn offscript_author_gc(&mut self, enabled: bool) { self.types.offscript_author_gc = enabled; }
+    /// Query the isolated author GC layout domain.
+    pub fn offscript_author_gc_enabled(&self)->bool {self.types.offscript_author_gc}
+
     /// Construct a new `ModuleTypesBuilder` using the given validator.
     pub fn new(validator: &Validator) -> Self {
         Self {

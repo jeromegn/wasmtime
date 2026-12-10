@@ -145,6 +145,10 @@ pub unsafe trait GcHeap: 'static + Send + Sync {
     /// failures such as panics or incorrect results.
     fn clone_gc_ref(&mut self, gc_ref: &VMGcRef) -> VMGcRef;
 
+    /// These collectors trace host roots and Wasm stack maps directly. They
+    /// implement clone, drop and exposure of a host root as bit copies.
+    fn traces_host_roots_without_barriers(&self) -> bool { false }
+
     /// Write barrier called whenever the runtime is nulling out a GC reference.
     ///
     /// Default implemented in terms of the `write_gc_ref` barrier.
@@ -339,6 +343,21 @@ pub unsafe trait GcHeap: 'static + Send + Sync {
         layout: &GcArrayLayout,
     ) -> Result<Result<VMArrayRef, u64>>;
 
+    /// Optionally allocate and publish a packed array without collecting,
+    /// growing, or entering guest code. None requests the rooted allocator.
+    ///
+    /// # Safety
+    /// The live array type must match the layout and its element count must
+    /// describe exactly the source bytes. Only i8 and i16 elements are allowed.
+    unsafe fn try_leaf_packed_array(
+        &mut self,
+        _ty: VMSharedTypeIndex,
+        _len: u32,
+        _layout: &GcArrayLayout,
+        _bytes: &[u8],
+    ) -> Option<u32> {
+        None
+    }
     /// Deallocate an uninitialized, GC-managed array.
     ///
     /// This is useful for if initialization of the array's fields fails, so
@@ -365,6 +384,82 @@ pub unsafe trait GcHeap: 'static + Send + Sync {
     /// This is distinct from the heap capacity.
     fn allocated_bytes(&self) -> usize;
 
+    /// Optional active/reserve semi-space offsets and capacities for diagnostics.
+    fn space_ranges(&self) -> Option<[(usize, usize); 2]> {
+        None
+    }
+
+    /// Diagnostic census of active-space objects: (type id, count, bytes).
+    /// Only a census immediately after collection describes live objects.
+    fn object_statistics(&self) -> Result<Vec<(u32, u64, u64)>> {
+        Ok(Vec::new())
+    }
+
+    /// Offscript: call `visit` with the heap index and type of every object
+    /// in the active space, in address order, and return `true`; return
+    /// `false` without visiting anything when this collector cannot walk its
+    /// heap. Immediately after a collection these are the live objects; at
+    /// any other time they are a superset of them.
+    fn visit_objects(
+        &self,
+        _visit: &mut dyn FnMut(u32, Option<VMSharedTypeIndex>),
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Offscript: forget cached tracing information, because a module that
+    /// provided some of it is being unregistered. Returns `false` when this
+    /// collector caches tracing information it cannot forget.
+    fn forget_trace_infos(&mut self) -> bool {
+        false
+    }
+
+    /// Release backing pages that contain no allocated objects, retaining at
+    /// least `keep_bytes` of allocation headroom per space. Does not change
+    /// logical capacity. Unsupported collectors/platforms return zero.
+    fn reclaim_unused_pages(&mut self, _keep_bytes: usize) -> Result<usize> {
+        Ok(0)
+    }
+
+    /// Convert allocated object bytes to the total heap capacity they require.
+    ///
+    /// Some collectors reserve space that cannot be used for allocation. The
+    /// growth heuristic must account for that reserve when comparing a live
+    /// set with the physical capacity, just as allocation failures account for
+    /// it in the requested growth size.
+    fn capacity_required_for_live_bytes(&self, allocated_bytes: usize) -> usize {
+        allocated_bytes
+    }
+
+    /// Offscript: the bytes the growth heuristics take as the heap's live set
+    /// after a collection. A generational heap reports the live set of its
+    /// last full collection, not what minor collections promoted since, which
+    /// includes old garbage that only a full collection frees.
+    fn post_gc_live_bytes(&self) -> usize {
+        self.allocated_bytes()
+    }
+
+    /// Offscript: the host stored a reference into the field at `offset` of
+    /// `object` (`write_val`). Compiled code marks the card itself; the
+    /// generational collector's host writes come through here.
+    fn reference_stored(&mut self, _object: &VMGcRef, _offset: u32) {}
+
+    /// Prepare a validated range of four-byte fields for a bulk write from
+    /// host roots. Return false for collectors requiring per-value barriers.
+    fn prepare_host_root_range(&mut self, _start: u32, _end: u32) -> bool { false }
+
+
+    /// Offscript: collector-specific event counters for diagnostics
+    /// (`Store::gc_heap_diagnostics`).
+    fn statistics(&self) -> Vec<(&'static str, u64)> {
+        Vec::new()
+    }
+
+    /// Offscript: make the next collection a full one. Called for explicit
+    /// collections (`Store::gc`), which are expected to find every
+    /// unreachable object; collectors without partial collections ignore it.
+    fn request_full_collection(&mut self) {}
+
     /// Whether a GC should be performed before the next heap growth.
     ///
     /// Some collectors (e.g. the copying collector) need to perform a GC before
@@ -373,6 +468,16 @@ pub unsafe trait GcHeap: 'static + Send + Sync {
     ///
     /// Defaults to `false`.
     fn needs_gc_before_next_growth(&self) -> bool {
+        false
+    }
+
+    /// Offscript: whether the collector asks for a collection at the next
+    /// allocation libcall, although the heap has room (the generational
+    /// collector starts and finishes incremental marking this way). The
+    /// libcall then collects (`StoreOpaque::gc`) before it allocates.
+    ///
+    /// Defaults to `false`.
+    fn collection_due(&self) -> bool {
         false
     }
 
@@ -669,6 +774,19 @@ impl GcRootsList {
         }
     }
 
+    #[cfg(all(feature = "gc", feature = "stack-switching"))]
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[cfg(all(feature = "gc", feature = "stack-switching"))]
+    pub(crate) fn into_stack_slots(self) -> Result<Box<[SendSyncPtr<u32>]>> {
+        self.0.into_iter().map(|root| match root {
+            RawGcRoot::Stack(slot) => Ok(slot),
+            _ => bail_bug!("invalid suspended stack root"),
+        }).collect()
+    }
+
     /// Is this list empty?
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
@@ -685,6 +803,16 @@ impl GcRootsList {
 pub struct GcRootsIter<'a> {
     list: &'a mut GcRootsList,
     index: usize,
+}
+
+impl GcRootsIter<'_> {
+    /// Offscript: start over from the first root, for collectors that
+    /// visit the roots twice (the mark-compact collector marks from them,
+    /// then updates them after computing new addresses).
+    #[inline]
+    pub fn rewind(&mut self) {
+        self.index = 0;
+    }
 }
 
 impl<'a> Iterator for GcRootsIter<'a> {

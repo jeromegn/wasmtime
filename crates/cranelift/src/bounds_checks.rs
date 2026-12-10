@@ -164,6 +164,41 @@ pub fn bounds_check_and_compute_addr(
     }
 }
 
+/// Offscript: when every access at a 32-bit index into `heap` needs no
+/// explicit bounds check (the condition under which
+/// `bounds_check_field_access` elides one), how far past 4 GiB the
+/// reservation and guard region extend: an access of `size` bytes at any
+/// `index < 4 GiB` plus a constant `offset` with `offset + size <= slack`
+/// stays inside them, so it is in bounds or traps in the guard.
+pub(crate) fn index_space_slack(env: &mut FuncEnvironment<'_>, heap: &HeapData) -> Option<u64> {
+    let host_page_size_log2 = env.target_config().page_size_align_log2;
+    let memory_tunables = heap.memory_tunables(env.tunables());
+    let covered = heap.index_type() == ir::types::I32
+        && env.clif_memory_traps_enabled()
+        && heap
+            .memory
+            .can_elide_bounds_check(&memory_tunables, host_page_size_log2)
+        && heap
+            .memory
+            .can_use_virtual_memory(memory_tunables.tunables(), host_page_size_log2);
+    if !covered {
+        return None;
+    }
+    (memory_tunables.reservation() + memory_tunables.guard_size()).checked_sub(1 << 32)
+}
+
+/// Offscript: `value`'s constant, if an `iconst` defines it.
+pub(crate) fn constant_u32(func: &ir::Function, value: ir::Value) -> Option<u32> {
+    let inst = func.dfg.value_def(value).inst()?;
+    match func.dfg.insts[inst] {
+        ir::InstructionData::UnaryImm {
+            opcode: ir::Opcode::Iconst,
+            imm,
+        } => u32::try_from(imm.zero_extend_from_width(32).bits().cast_unsigned()).ok(),
+        _ => None,
+    }
+}
+
 fn bounds_check_field_access(
     builder: &mut FunctionBuilder,
     env: &mut FuncEnvironment<'_>,

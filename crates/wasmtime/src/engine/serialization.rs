@@ -36,7 +36,25 @@ use object::{
 use serde_derive::{Deserialize, Serialize};
 use wasmtime_environ::{FlagValue, ObjectKind, OperatorCostStrategy, Tunables, obj};
 
-const VERSION: u8 = 0;
+/// Offscript: compiled code embeds the copying collector's object layout
+/// (`wasmtime_environ::copying::HEADER_SIZE` and `ALIGN`), which Offscript's
+/// vendored `wasmtime-environ` changes from upstream's 16 and 16. Artifacts of
+/// the other layout must not load, so it has its own version byte.
+/// Versions 6/7 add the isolated author GC domain and traced wrapper layout.
+/// Versions 4/5 add the traced exception-wrapper identity slot. Older native
+/// code does not initialize/trace that edge and must be rejected.
+/// Versions 2/3 also require the non-collecting function flags and Store context
+/// depth field. Reject earlier ABIs before decoding their serialized metadata.
+#[cfg(feature = "gc-copying")]
+pub(crate) const VERSION: u8 = if wasmtime_environ::copying::HEADER_SIZE == 16
+    && wasmtime_environ::copying::ALIGN == 16
+{
+    6
+} else {
+    7
+};
+#[cfg(not(feature = "gc-copying"))]
+pub(crate) const VERSION: u8 = 4;
 
 /// Verifies that the serialized engine in `mmap` is compatible with the
 /// `engine` provided.
@@ -191,11 +209,11 @@ pub struct Metadata<'a> {
 impl Metadata<'_> {
     #[cfg(any(feature = "cranelift", feature = "winch"))]
     pub fn new(engine: &Engine) -> Result<Metadata<'static>> {
-        let compiler = engine.try_compiler()?;
+        let compiler = engine.compiler_metadata().ok_or_else(|| format_err!("Engine was not configured with a compiler"))?;
         Ok(Metadata {
             target: compiler.triple().to_string().into(),
-            shared_flags: compiler.flags().into(),
-            isa_flags: compiler.isa_flags().into(),
+            shared_flags: compiler.flags().to_vec().into(),
+            isa_flags: compiler.isa_flags().to_vec().into(),
             tunables: engine.tunables().clone(),
             features: engine.features().bits(),
         })
@@ -349,6 +367,11 @@ impl Metadata<'_> {
             // Only affects cold-block layout; a compiled artifact loads into an
             // engine configured either way.
             branch_hinting: _,
+
+            // Effects are checked in the compiled module's own metadata; both
+            // forms are safe to load. Compilation caches still hash this knob.
+            offscript_non_collecting_calls: _,
+            offscript_non_collecting_max_live: _,
         } = self.tunables;
 
         Self::check_collector(collector, other.collector)?;

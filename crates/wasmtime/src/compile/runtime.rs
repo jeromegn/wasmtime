@@ -31,6 +31,8 @@ impl<'a> CodeBuilder<'a> {
         {
             let state = (
                 crate::compile::HashedEngineCompileEnv(self.engine),
+                // Offscript: quick and fully optimized code differ.
+                self.quick && self.engine.offscript_has_quick_compiler(),
                 &wasm,
                 &dwarf_package,
                 &unsafe_intrinsics_import,
@@ -48,6 +50,7 @@ impl<'a> CodeBuilder<'a> {
                         // Cache miss, compute the actual artifacts
                         |(
                             engine,
+                            _quick,
                             wasm,
                             dwarf_package,
                             unsafe_intrinsics_import,
@@ -66,11 +69,11 @@ impl<'a> CodeBuilder<'a> {
                             Ok((code, info))
                         },
                         // Implementation of how to serialize artifacts
-                        |(_engine, _wasm, _, _, _, _), (code, _info_and_types)| {
+                        |(_engine, _, _wasm, _, _, _, _), (code, _info_and_types)| {
                             Some(code.mmap().to_vec())
                         },
                         // Cache hit, deserialize the provided artifacts
-                        |(engine, wasm, _, _, _, _), serialized_bytes| {
+                        |(engine, _, wasm, _, _, _, _), serialized_bytes| {
                             let kind = if wasmparser::Parser::is_component(&wasm) {
                                 wasmtime_environ::ObjectKind::Component
                             } else {
@@ -121,13 +124,31 @@ impl<'a> CodeBuilder<'a> {
         );
 
         let custom_alignment = self.custom_alignment();
-        let (code, info_and_types) = self.compile_cached(
+        if let Some(limit)=self.code_limit {
+            let wasm=self.get_wasm()?;
+            let dwarf=self.get_dwarf_package();
+            let (mmap,info)=super::build_module_artifacts::<MmapVecWrapper>(self.engine,&wasm,dwarf.as_deref(),&custom_alignment,self.quick,Some(limit),self.author_gc,#[cfg(feature = "stack-switching")] self.owned_continuations)?;
+            let code=publish_mmap(self.engine,mmap.0)?;
+            let module = Module::from_parts(self.engine,code,info)?;
+            #[cfg(feature = "stack-switching")]
+            let module = if self.owned_continuations { module.private_continuation_adapter()? } else { module };
+            return Ok(module);
+        }
+        ensure!(!self.author_gc,"author GC requires bounded compilation");
+        // Offscript: `CodeBuilder::offscript_quick`, through the build
+        // function, which cannot capture it.
+        let build: fn(&Engine, &[u8], Option<&[u8]>, Option<&str>, &_) -> _ = if self.quick {
             |engine, wasm, dwarf, unsafe_intrinsics_import, state| {
                 assert!(unsafe_intrinsics_import.is_none());
-                super::build_module_artifacts(engine, wasm, dwarf, state)
-            },
-            &custom_alignment,
-        )?;
+                super::build_module_artifacts(engine, wasm, dwarf, state, true, None, false, #[cfg(feature = "stack-switching")] false)
+            }
+        } else {
+            |engine, wasm, dwarf, unsafe_intrinsics_import, state| {
+                assert!(unsafe_intrinsics_import.is_none());
+                super::build_module_artifacts(engine, wasm, dwarf, state, false, None, false, #[cfg(feature = "stack-switching")] false)
+            }
+        };
+        let (code, info_and_types) = self.compile_cached(build, &custom_alignment)?;
         Module::from_parts(self.engine, code, info_and_types)
     }
 

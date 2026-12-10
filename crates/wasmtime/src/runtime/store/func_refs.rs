@@ -25,6 +25,14 @@ pub struct FuncRefs {
     /// in.
     with_holes: TryVec<SendSyncPtr<VMFuncRef>>,
 
+    /// Offscript: pointers into `self.bump` for entries whose `wasm_call`
+    /// was filled in from a registered module's trampolines, so that a module
+    /// whose code they point into is not unregistered while they do.
+    filled: TryVec<SendSyncPtr<VMFuncRef>>,
+
+    /// Offscript: `filled` missed an entry (an allocation failed).
+    filled_incomplete: bool,
+
     /// General-purpose storage of "function things" that need to live as long
     /// as the entire store.
     storage: TryVec<Storage>,
@@ -104,14 +112,34 @@ impl FuncRefs {
         let unpatched = SendSyncPtr::from(func_ref);
         if has_hole {
             self.with_holes.push(unpatched)?;
+        } else if self.filled.push(unpatched).is_err() {
+            self.filled_incomplete = true;
         }
         Ok(unpatched.as_non_null())
     }
 
     /// Patch any `VMFuncRef::wasm_call`s that need filling in.
     pub fn fill(&mut self, modules: &ModuleRegistry) {
-        self.with_holes
-            .retain_mut(|f| unsafe { !try_fill(f.as_mut(), modules) });
+        let (filled, incomplete) = (&mut self.filled, &mut self.filled_incomplete);
+        self.with_holes.retain_mut(|f| {
+            if unsafe { !try_fill(f.as_mut(), modules) } {
+                return true;
+            }
+            if filled.push(*f).is_err() {
+                *incomplete = true;
+            }
+            false
+        });
+    }
+
+    /// Offscript: whether any entry's filled-in `wasm_call` points into
+    /// `text`, the code of a module about to be unregistered.
+    pub fn uses_code(&self, text: core::ops::Range<usize>) -> bool {
+        self.filled_incomplete
+            || self.filled.iter().any(|f| {
+                unsafe { f.as_ref().wasm_call }
+                    .is_some_and(|call| text.contains(&(call.as_ptr() as usize)))
+            })
     }
 
     /// Reserves `amt` space for extra items in "storage" for this store.

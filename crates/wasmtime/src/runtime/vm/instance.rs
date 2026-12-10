@@ -19,6 +19,7 @@ use crate::runtime::vm::{
 };
 use crate::store::{InstanceId, StoreId, StoreInstanceId, StoreOpaque, StoreResourceLimiter};
 use crate::vm::{VMWasmCallFunction, ValRaw};
+use crate::runtime::vm::vmcontext::VMArrayCallFunction;
 use alloc::sync::Arc;
 use core::alloc::Layout;
 use core::marker;
@@ -340,6 +341,35 @@ impl Instance {
         catch_unwind_and_record_trap(store, |store| f(store, instance))
     }
 
+    /// Borrow the Store in a private non-collecting leaf. No Rust reference
+    /// may escape the closure. Code called during the borrow must have no way
+    /// to access this Store, enter its guest, grow its memory, or collect.
+    /// The caller must satisfy the vmctx contract of enter_host_from_wasm.
+    #[cfg(all(feature="std",feature="gc"))]
+    #[inline]
+    pub(crate) unsafe fn borrow_leaf_store<R>(vmctx: NonNull<VMContext>,
+        f: impl FnOnce(&mut crate::store::StoreOpaque, InstanceId) -> R) -> R {
+        let (store,id) = unsafe {
+            let instance = Self::from_vmctx(vmctx).as_ref();
+            (instance.store.unwrap().0,instance.id)
+        };
+        unsafe { f((*store.as_ptr()).store_opaque_mut(),id) }
+    }
+
+    /// Inspect the same typed Store as an array entry without constructing a
+    /// Caller. The borrow ends before a hook or embedder closure can run.
+    ///
+    /// # Safety
+    /// The caller must satisfy enter_host_from_wasm's vmctx contract and
+    /// registration must guarantee the concrete Store data type T.
+    #[cfg(all(feature = "std", feature = "call-hook"))]
+    #[inline]
+    pub(crate) unsafe fn scalar_call_has_hooks<T: 'static>(vmctx: NonNull<VMContext>) -> bool {
+        let instance = unsafe { Self::from_vmctx(vmctx).as_ref() };
+        let store = instance.store.unwrap().0.as_ptr() as *const crate::store::StoreInner<T>;
+        unsafe { (*store).has_call_hooks() }
+    }
+
     /// Converts the provided `*mut VMContext` to an `Instance` pointer and
     /// returns it with the same lifetime as `self`.
     ///
@@ -393,6 +423,14 @@ impl Instance {
         unsafe { Pin::new_unchecked(ptr.as_mut()) }
     }
 
+    #[cfg(feature = "gc")]
+    pub(crate) fn reference_globals(&self) -> Option<&[DefinedGlobalIndex]> {
+        match &self.runtime_info {
+            ModuleRuntimeInfo::Module(module) => module.reference_globals(),
+            ModuleRuntimeInfo::Bare(_) => None,
+        }
+    }
+
     pub(crate) fn env_module(&self) -> &Arc<wasmtime_environ::Module> {
         self.runtime_info.env_module()
     }
@@ -414,6 +452,17 @@ impl Instance {
     #[inline]
     fn offsets(&self) -> &VMOffsets<HostPtr> {
         self.runtime_info.offsets()
+    }
+
+    /// Offscript: the addresses of this instance's `VMContext`, which holds
+    /// the `VMFuncRef`s of its functions.
+    pub(crate) fn vmctx_range(&self) -> core::ops::Range<usize> {
+        let start = self.vmctx().as_ptr() as usize;
+        start..start + self.offsets().size_of_vmctx() as usize
+    }
+
+    pub(crate) fn offscript_allocation_bytes(&self) -> usize {
+        Self::alloc_layout(self.runtime_info.offsets()).size()
     }
 
     /// Return the indexed `VMFunctionImport`.
@@ -501,27 +550,57 @@ impl Instance {
         }
     }
 
+    /// Read the Browser's private i64 mirror in the calling instance. Only
+    /// the layout offset is cached. A different Store or a recycled instance
+    /// of the same compiled module always uses its own live VMContext.
+    #[cfg(feature = "std")]
+    pub(crate) fn page_realm_id(&self) -> Option<u64> {
+        use crate::vm::CompiledModuleId;
+        std::thread_local! {
+            static LAST: core::cell::Cell<Option<(CompiledModuleId, u32)>> = const { core::cell::Cell::new(None) };
+        }
+        let id = self.runtime_module()?.id();
+        let offset = match LAST.get() {
+            Some((previous, offset)) if previous == id => offset,
+            _ => {
+                let module = self.env_module();
+                let name = module.strings.get_atom("page_host_realm_key")?;
+                let EntityIndex::Global(index) = *module.exports.get(&name)? else { return None };
+                if module.globals[index].wasm_ty != wasmtime_environ::WasmValType::I64 { return None; }
+                let index = module.defined_global_index(index)?;
+                let offset: u32 = self.offsets().globals().at(index).into();
+                LAST.set(Some((id, offset)));
+                offset
+            }
+        };
+        // SAFETY: the unique live module determines the immutable VMContext
+        // layout. The resolved global is locally defined and contains an i64.
+        let ptr = unsafe { self.vmctx_plus_offset_raw::<VMGlobalDefinition>(offset) };
+        Some(unsafe { *ptr.as_ref().as_i64() as u64 })
+    }
+
     /// Return the indexed `VMGlobalDefinition`.
     pub fn global_ptr(&self, index: DefinedGlobalIndex) -> NonNull<VMGlobalDefinition> {
         unsafe { self.vmctx_plus_offset_raw(self.offsets().globals().at(index)) }
     }
 
-    /// Get all globals within this instance.
-    ///
-    /// Returns both import and defined globals.
-    ///
-    /// Returns both exported and non-exported globals.
-    ///
-    /// Gives access to the full globals space.
+    /// Get imported and defined globals in index order. Private relocation
+    /// imports have no Global handle and are omitted from core dumps.
+    #[cfg(feature = "coredump")]
     pub fn all_globals(
         &self,
         store: StoreId,
-    ) -> impl ExactSizeIterator<Item = (GlobalIndex, crate::Global)> + '_ {
+    ) -> impl ExactSizeIterator<Item = (GlobalIndex, Option<crate::Global>)> + '_ {
         let module = self.env_module();
-        module
-            .globals
-            .keys()
-            .map(move |idx| (idx, self.get_exported_global(store, idx)))
+        module.globals.keys().map(move |idx| {
+            #[cfg(feature = "gc")]
+            if module.defined_global_index(idx).is_none()
+                && matches!(self.imported_global(idx).kind, VMGlobalKind::PrivateI32)
+            {
+                return (idx, None);
+            }
+            (idx, Some(self.get_exported_global(store, idx)))
+        })
     }
 
     /// Get the globals defined in this instance (not imported).
@@ -529,10 +608,11 @@ impl Instance {
         &self,
         store: StoreId,
     ) -> impl ExactSizeIterator<Item = (DefinedGlobalIndex, crate::Global)> + '_ {
-        let module = self.env_module();
-        self.all_globals(store)
-            .skip(module.num_imported_globals)
-            .map(move |(i, global)| (module.defined_global_index(i).unwrap(), global))
+        let instance = StoreInstanceId::new(store, self.id);
+        (0..self.env_module().num_defined_globals()).map(move |index| {
+            let index = DefinedGlobalIndex::new(index);
+            (index, crate::Global::from_core(instance, index))
+        })
     }
 
     /// Return a pointer to the interrupts structure
@@ -720,6 +800,8 @@ impl Instance {
         let import = self.imported_global(index);
         match import.kind {
             VMGlobalKind::Host(index) => crate::Global::from_host(store, index),
+            #[cfg(feature = "gc")]
+            VMGlobalKind::PrivateI32 => unreachable!("private i32 imports cannot be exported"),
             VMGlobalKind::Instance(index) => {
                 // SAFETY: validity of this `&Instance` means validity of its
                 // imports meaning we can read the id of the vmctx within.
@@ -946,15 +1028,24 @@ impl Instance {
         // it's better for instantiation performance if we don't have to track
         // "is-initialized" state at all!
 
-        let module_with_code = ModuleWithCode::in_store(
+        let module_with_code = ModuleWithCode::for_instance(
             registry,
             self.runtime_module()
                 .expect("funcref impossible in fake module"),
         )
         .expect("module not in store");
 
-        let array_call =
-            VmPtr::from(NonNull::from(module_with_code.function(array_to_wasm_key)).cast());
+        // Offscript: a module compiled with
+        // `Config::offscript_host_entries_for_exports_only` has no host
+        // entry for unexported functions.
+        let array_call = match module_with_code.try_function(array_to_wasm_key) {
+            Some(code) => VmPtr::from(NonNull::from(code).cast()),
+            None => VmPtr::from(
+                NonNull::new(host_entry_unavailable as *mut u8)
+                    .unwrap()
+                    .cast::<VMArrayCallFunction>(),
+            ),
+        };
 
         let wasm_call = Some(VmPtr::from(
             NonNull::new(
@@ -967,6 +1058,13 @@ impl Instance {
             .unwrap(),
         ));
 
+        let non_collecting = match wasm_key {
+            FuncKey::DefinedWasmFunction(_, index) => {
+                let module = self.env_module();
+                u32::from(module.functions[module.func_index(index)].non_collecting)
+            }
+            _ => 0,
+        };
         let vmctx = VMOpaqueContext::from_vmcontext(self.vmctx()).into();
 
         // SAFETY: the offset calculated here should be correct with
@@ -981,6 +1079,7 @@ impl Instance {
                 wasm_call,
                 vmctx,
                 type_index,
+                non_collecting,
             });
         }
 
@@ -1886,4 +1985,19 @@ impl PassiveElementSegment {
     pub(crate) fn elements_mut(&mut self) -> &mut [ValRaw] {
         &mut self.elements
     }
+}
+
+/// Offscript: the host entry of a function compiled without one (see
+/// `Config::offscript_host_entries_for_exports_only`).
+unsafe extern "C" fn host_entry_unavailable(
+    _callee: NonNull<VMOpaqueContext>,
+    _caller: NonNull<VMContext>,
+    _args_and_results: NonNull<ValRaw>,
+    _len: usize,
+) -> bool {
+    eprintln!(
+        "wasmtime: the host called a function compiled without a host entry \
+         (Config::offscript_host_entries_for_exports_only)"
+    );
+    std::process::abort()
 }

@@ -194,6 +194,8 @@ pub struct Config {
     pub(crate) memory_guaranteed_dense_image_size: u64,
     pub(crate) force_memory_init_memfd: bool,
     pub(crate) wmemcheck: bool,
+    pub(crate) host_entries_for_exports_only: bool,
+    pub(crate) quick_compiler: Option<(OptLevel, RegallocAlgorithm)>,
     #[cfg(feature = "coredump")]
     pub(crate) coredump_on_trap: bool,
     pub(crate) macos_use_mach_ports: bool,
@@ -307,6 +309,8 @@ impl Config {
             memory_guaranteed_dense_image_size: 16 << 20,
             force_memory_init_memfd: false,
             wmemcheck: false,
+            host_entries_for_exports_only: false,
+            quick_compiler: None,
             #[cfg(feature = "coredump")]
             coredump_on_trap: false,
             macos_use_mach_ports: !cfg!(miri),
@@ -2248,6 +2252,62 @@ impl Config {
         Ok(self)
     }
 
+    /// Offscript: compile the host entry (array-to-wasm trampoline) only of
+    /// a module's exported functions.
+    ///
+    /// Every function that escapes (exported, in a table or element segment,
+    /// or named by `ref.func`) normally gets one, so that the host can call it
+    /// through a `Func`, about 200 bytes of machine code each. An embedder
+    /// whose host calls guest functions only through exports does not need
+    /// the others; a reference to such a function that the host nevertheless
+    /// calls aborts the process. Calls from Wasm (`call_ref`,
+    /// `call_indirect`) do not use the host entry. Native code only: Pulley
+    /// has no such stub. The default is `false`.
+    pub fn offscript_host_entries_for_exports_only(&mut self, enable: bool) -> &mut Self {
+        self.host_entries_for_exports_only = enable;
+        self
+    }
+
+    /// Infer bounded non-collecting callees and omit their GC safepoints.
+    /// Import requirements are checked against actual linked functions.
+    /// Enabled by default for the copying, mark-compact and generational
+    /// collectors, without fuel, debugging or wmemcheck instrumentation.
+    /// Disabling this restores ordinary safepoints and entry epoch checks.
+    pub fn offscript_non_collecting_calls(&mut self, enable: bool) -> &mut Self {
+        self.tunables.offscript_non_collecting_calls = Some(enable);
+        self
+    }
+
+    /// Limit GC spill elision at non-collecting calls to this many live GC
+    /// references. Higher pressure keeps ordinary spill placement. Default: 8.
+    /// Use `u32::MAX` to elide at every proven call.
+    pub fn offscript_non_collecting_max_live(&mut self, max: u32) -> &mut Self {
+        self.tunables.offscript_non_collecting_max_live = Some(max);
+        self
+    }
+
+    /// Offscript: give the engine a second Cranelift compiler, with this
+    /// optimization level and register allocator and every other setting
+    /// the engine's own, for modules compiled with
+    /// [`CodeBuilder::offscript_quick`](crate::CodeBuilder::offscript_quick)
+    /// (code compiled while a user waits for it, for example).
+    ///
+    /// Neither setting changes a module's interface or semantics, so such
+    /// modules link and run in the engine's stores like any other, and their
+    /// serialized form records the engine's own settings: it deserializes in
+    /// this engine. The engine's other modules and its
+    /// [`Engine::precompile_compatibility_hash`](crate::Engine::precompile_compatibility_hash)
+    /// are unchanged; telling quick from fully optimized native code apart
+    /// in a cache is the embedder's job. Quick modules are compiled without
+    /// inlining. Cranelift only. The default is `None`.
+    pub fn offscript_quick_compiler(
+        &mut self,
+        settings: Option<(OptLevel, RegallocAlgorithm)>,
+    ) -> &mut Self {
+        self.quick_compiler = settings;
+        self
+    }
+
     /// Configure whether wasmtime should compile a module using multiple
     /// threads.
     ///
@@ -2818,6 +2878,8 @@ impl Config {
                     Collector::DeferredReferenceCounting => EnvCollector::DeferredReferenceCounting,
                     Collector::Null => EnvCollector::Null,
                     Collector::Copying => EnvCollector::Copying,
+                    Collector::MarkCompact => EnvCollector::MarkCompact,
+                    Collector::Generational => EnvCollector::Generational,
                     Collector::Auto => unreachable!(),
                 })
             }
@@ -2991,6 +3053,20 @@ impl Config {
                 #[cfg(not(feature = "gc-copying"))]
                 Collector::Copying => unreachable!(),
 
+                #[cfg(feature = "gc-copying")]
+                Collector::MarkCompact => {
+                    try_new::<Arc<_>>(crate::runtime::vm::MarkCompactCollector::default())? as _
+                }
+                #[cfg(not(feature = "gc-copying"))]
+                Collector::MarkCompact => unreachable!(),
+
+                #[cfg(feature = "gc-copying")]
+                Collector::Generational => try_new::<Arc<_>>(
+                    crate::runtime::vm::MarkCompactCollector::generational(),
+                )? as _,
+                #[cfg(not(feature = "gc-copying"))]
+                Collector::Generational => unreachable!(),
+
                 Collector::Auto => unreachable!(),
             }))
         }
@@ -3008,11 +3084,11 @@ impl Config {
     }
 
     #[cfg(any(feature = "cranelift", feature = "winch"))]
-    pub(crate) fn build_compiler(
+    pub(crate) fn prepare_compiler(
         mut self,
         tunables: &mut Tunables,
         features: WasmFeatures,
-    ) -> Result<(Self, Box<dyn wasmtime_environ::Compiler>)> {
+    ) -> Result<(Self, Box<dyn wasmtime_environ::CompilerBuilder>)> {
         let target = self.compiler_target();
 
         // The target passed to the builders below is an `Option<Triple>` where
@@ -3159,7 +3235,65 @@ impl Config {
 
         compiler.wmemcheck(self.compiler_config_mut().wmemcheck);
 
-        Ok((self, compiler.build()?))
+        Ok((self, compiler))
+    }
+
+    /// Offscript: the quick compiler (`Config::offscript_quick_compiler`)
+    /// of an engine whose compiler `prepare_compiler` returned with this
+    /// configuration and these tunables, or `None`.
+    #[cfg(any(feature = "cranelift", feature = "winch"))]
+    pub(crate) fn prepare_quick_compiler(
+        &self,
+        tunables: &Tunables,
+        features: WasmFeatures,
+    ) -> Result<Option<Box<dyn wasmtime_environ::CompilerBuilder>>> {
+        let Some((opt_level, regalloc)) = self.quick_compiler else {
+            return Ok(None);
+        };
+        let Some(compiler_config) = &self.compiler_config else {
+            return Ok(None);
+        };
+        ensure!(
+            matches!(compiler_config.strategy, Some(Strategy::Cranelift)),
+            "a quick compiler needs Cranelift"
+        );
+        let mut config = self.clone();
+        config
+            .cranelift_opt_level(opt_level)
+            .cranelift_regalloc_algorithm(regalloc);
+        // `prepare_compiler` already settled these tunables for the engine's
+        // compiler; building the quick one must agree with them.
+        let mut quick_tunables = tunables.clone();
+        // Quick compilation already bypasses the module inliner in
+        // compile.rs. Tell the compiler the same fact, enabling reuse of
+        // numeric entry stubs independently of their author callee bodies.
+        // This is an optimization setting, not a calling-convention change.
+        config.compiler_inlining(Inlining::No);
+        quick_tunables.inlining = Inlining::No;
+        let (_, compiler) = config.prepare_compiler(&mut quick_tunables, features)?;
+        let mut expected = tunables.clone();
+        expected.inlining = Inlining::No;
+        debug_assert_eq!(
+            format!("{quick_tunables:?}"),
+            format!("{expected:?}"),
+            "the quick compiler's ABI tunables differ from the engine's"
+        );
+        Ok(Some(compiler))
+    }
+
+    /// Build a separate non-inlining compiler only for private continuation
+    /// adapters. The Engine's ordinary validation and compiler stay unchanged.
+    #[cfg(all(feature = "stack-switching", any(feature = "cranelift", feature = "winch")))]
+    pub(crate) fn prepare_owned_continuation_compiler(&self, tunables: &Tunables, features: WasmFeatures)
+        -> Result<Box<dyn wasmtime_environ::CompilerBuilder>>
+    {
+        ensure!(cfg!(all(unix, target_arch = "x86_64")), "private continuation adapters require x86-64 Unix");
+        let mut config = self.clone();
+        config.compiler_inlining(Inlining::No);
+        let mut tunables = tunables.clone();
+        tunables.inlining = Inlining::No;
+        let (_, compiler) = config.prepare_compiler(&mut tunables, features | WasmFeatures::STACK_SWITCHING)?;
+        Ok(compiler)
     }
 
     /// Internal setting for whether adapter modules for components will have
@@ -3693,6 +3827,30 @@ pub enum Collector {
     /// Note that this collector is still under construction and is not yet
     /// functional.
     Copying,
+
+    /// Offscript: the mark-compact collector.
+    ///
+    /// A tracing collector that bump-allocates objects in one space, the whole
+    /// GC heap, and when it fills up marks the live objects in a side bitmap
+    /// and slides them down to the start of the heap, in allocation order. It
+    /// uses the copying collector's object layout and compiled code (and needs
+    /// the `gc-copying` feature), but no reserve semi-space: a heap holds
+    /// twice the live data of a copying heap of the same capacity. A
+    /// collection does more work per live byte (a trace, then a pass that
+    /// updates and moves the live objects).
+    MarkCompact,
+
+    /// Offscript: the generational collector.
+    ///
+    /// The mark-compact collector's heap with a nursery: objects are
+    /// bump-allocated in a region at the top of the heap (1 MiB, or a quarter
+    /// of a smaller heap), and a minor collection, when it fills, copies its
+    /// survivors to the end of the old space. Compiled code marks a card for
+    /// every reference it stores into an object, and a minor collection also
+    /// scans the old objects of marked cards. A major collection is the
+    /// mark-compact collection of the whole heap. Needs the `gc-copying`
+    /// feature.
+    Generational,
 }
 
 impl Default for Collector {
@@ -3744,6 +3902,14 @@ impl Collector {
             #[cfg(not(feature = "gc-copying"))]
             Some(Collector::Copying) => bail!(
                 "cannot create an engine using the copying collector because \
+                 the `gc-copying` feature was not enabled at compile time",
+            ),
+
+            #[cfg(feature = "gc-copying")]
+            Some(c @ (Collector::MarkCompact | Collector::Generational)) => Ok(c),
+            #[cfg(not(feature = "gc-copying"))]
+            Some(Collector::MarkCompact | Collector::Generational) => bail!(
+                "cannot create an engine using the mark-compact collector because \
                  the `gc-copying` feature was not enabled at compile time",
             ),
 
@@ -4966,7 +5132,7 @@ impl Engine {
     /// Returns the configured [`Config::cranelift_opt_level`] value.
     pub fn get_cranelift_opt_level(&self) -> Option<OptLevel> {
         #[cfg(any(feature = "cranelift", feature = "winch"))]
-        if let Some(compiler) = self.compiler() {
+        if let Some(compiler) = self.compiler_metadata() {
             let flags = compiler.flags();
             let (_, FlagValue::Enum(opt)) = flags.iter().find(|(f, _)| *f == "opt_level")? else {
                 return None;
@@ -4984,7 +5150,7 @@ impl Engine {
     /// Returns the configured [`Config::cranelift_regalloc_algorithm`] value.
     pub fn get_cranelift_regalloc_algorithm(&self) -> Option<RegallocAlgorithm> {
         #[cfg(any(feature = "cranelift", feature = "winch"))]
-        if let Some(compiler) = self.compiler() {
+        if let Some(compiler) = self.compiler_metadata() {
             let flags = compiler.flags();
             let (_, FlagValue::Enum(opt)) =
                 flags.iter().find(|(f, _)| *f == "regalloc_algorithm")?
@@ -5016,7 +5182,7 @@ impl Engine {
     /// Returns the configured [`Config::cranelift_debug_verifier`] value.
     pub fn get_cranelift_debug_verifier(&self) -> Option<bool> {
         #[cfg(any(feature = "cranelift", feature = "winch"))]
-        if let Some(compiler) = self.compiler() {
+        if let Some(compiler) = self.compiler_metadata() {
             let flags = compiler.flags();
             let (_, FlagValue::Bool(b)) = flags.iter().find(|(f, _)| *f == "enable_verifier")?
             else {
@@ -5035,7 +5201,7 @@ impl Engine {
     /// Returns the configured [`Config::native_unwind_info`] value.
     pub fn get_native_unwind_info(&self) -> Option<bool> {
         #[cfg(any(feature = "cranelift", feature = "winch"))]
-        if let Some(compiler) = self.compiler() {
+        if let Some(compiler) = self.compiler_metadata() {
             let flags = compiler.flags();
             let (_, FlagValue::Bool(b)) = flags.iter().find(|(f, _)| *f == "unwind_info")? else {
                 return None;
@@ -5116,7 +5282,7 @@ impl Engine {
     /// Returns the configured [`Config::cranelift_nan_canonicalization`] value.
     pub fn get_cranelift_nan_canonicalization(&self) -> Option<bool> {
         #[cfg(any(feature = "cranelift", feature = "winch"))]
-        if let Some(compiler) = self.compiler() {
+        if let Some(compiler) = self.compiler_metadata() {
             let flags = compiler.flags();
             let (_, FlagValue::Bool(b)) = flags
                 .iter()
@@ -5170,7 +5336,7 @@ impl Engine {
     /// Returns the configured [`Config::target`] value.
     pub fn get_target(&self) -> Option<String> {
         #[cfg(any(feature = "cranelift", feature = "winch"))]
-        if let Some(compiler) = self.compiler() {
+        if let Some(compiler) = self.compiler_metadata() {
             return Some(compiler.triple().to_string());
         }
         None

@@ -152,6 +152,13 @@ pub trait LowerBackend {
     }
 }
 
+/// Offscript: `OFFSCRIPT_COLD_PRESERVE_ALL=0` gives calls in cold blocks
+/// their ordinary clobbers again, for measurement (`CallInfo::cold_saves`).
+pub(crate) fn offscript_cold_calls_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OFFSCRIPT_COLD_PRESERVE_ALL").as_deref() != Ok("0"))
+}
+
 /// Machine-independent lowering driver / machine-instruction container. Maintains a correspondence
 /// from original Inst to MachInsts.
 pub struct Lower<'func, I: VCodeInst> {
@@ -695,7 +702,7 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
         try_call_info: Option<TryCallInfo>,
         patchable: bool,
     ) -> CallInfo<T> {
-        self.vcode.abi().gen_call_info(
+        let mut info = self.vcode.abi().gen_call_info(
             self.vcode.sigs(),
             sig,
             dest,
@@ -703,7 +710,18 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
             defs,
             try_call_info,
             patchable,
-        )
+        );
+        // Offscript: a call in a cold block keeps the caller's registers
+        // (`CallInfo::cold_saves`), unless `OFFSCRIPT_COLD_PRESERVE_ALL=0`.
+        if offscript_cold_calls_enabled()
+            && let Some(inst) = self.cur_inst
+            && let Some(block) = self.f.layout.inst_block(inst)
+            && let Some(index) = self.vcode.block_order().lowered_index_for_block(block)
+            && self.vcode.block_order().is_cold(index)
+        {
+            self.vcode.abi().make_cold_call(&mut info);
+        }
+        info
     }
 
     /// Has this instruction been sunk to a use-site (i.e., away from its

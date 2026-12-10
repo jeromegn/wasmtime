@@ -48,6 +48,13 @@ pub struct CodeBuilder<'a> {
     dwarf_package_path: Option<Cow<'a, Path>>,
     unsafe_intrinsics_import: Option<String>,
 
+    /// Offscript: see [`CodeBuilder::offscript_quick`].
+    pub(super) quick: bool,
+    pub(super) author_gc: bool,
+    #[cfg(feature = "stack-switching")]
+    pub(super) owned_continuations: bool,
+    pub(super) code_limit: Option<(usize,usize)>,
+
     /// A map from import name to the Wasm bytes of the associated compile-time
     /// builtin and its file path, if any.
     //
@@ -79,9 +86,59 @@ impl<'a> CodeBuilder<'a> {
             dwarf_package: None,
             dwarf_package_path: None,
             unsafe_intrinsics_import: None,
+            quick: false,
+            author_gc: false,
+            #[cfg(feature = "stack-switching")]
+            owned_continuations: false,
+            code_limit:None,
             #[cfg(feature = "compile-time-builtins")]
             compile_time_builtins: HashMap::default(),
         }
+    }
+
+    /// Offscript: compile this module with the engine's quick compiler
+    /// ([`Config::offscript_quick_compiler`](crate::Config::offscript_quick_compiler)),
+    /// when it has one, and without inlining: for code compiled while a user
+    /// waits for it. Components ignore it. The default is `false`.
+    pub fn offscript_quick(&mut self, quick: bool) -> &mut Self {
+        self.quick = quick;
+        self
+    }
+
+    /// Compile a private owned-continuation adapter. The ordinary engine keeps
+    /// stack switching disabled and its inliner. Not an author-selected flag.
+    /// This cold mode bypasses caches and bounds native text to 1 MiB.
+    /// Adapters cannot be serialized: their compiler settings are private,
+    /// rather than the Engine-wide settings used for cache compatibility.
+    ///
+    /// # Safety
+    ///
+    /// If the resulting adapter is invoked, it must obey the owned protocol:
+    /// create/resume continuations only through `OwnedContinuation::call`,
+    /// keep continuation values private to their owning adapter instance, and
+    /// call `OwnedContinuation::check_current_suspend_boundary` immediately
+    /// before every suspend, returning from that host gate before suspension.
+    /// No intervening calls or state changes may invalidate that check. The
+    /// gate rejects host re-entry and all non-author frames. Capturing a Rust
+    /// frame would invalidate its live Store borrow/rooting scopes.
+    #[cfg(feature = "stack-switching")]
+    #[doc(hidden)]
+    pub unsafe fn offscript_owned_continuations(&mut self) -> &mut Self {
+        self.owned_continuations = true;
+        self.code_limit = Some((256 << 10, 1 << 20));
+        self
+    }
+
+    /// Select the isolated author GC type domain. Requires bounded compilation.
+    #[doc(hidden)]
+    pub fn offscript_author_gc(&mut self, enabled: bool) -> &mut Self {self.author_gc=enabled;self}
+
+    /// Bound native text produced by `compile_module`, including trampolines.
+    /// Bounded compilation bypasses disk caches and module-wide inlining.
+    /// Unsupported compiler backends fail closed. The per-function ceiling is
+    /// checked during emission; the total is checked before publishing code.
+    pub fn offscript_code_limit(&mut self, per_function:usize, total:usize)->&mut Self {
+        self.code_limit=Some((per_function,total));self
     }
 
     /// Configures the WebAssembly binary that is being compiled.
@@ -798,6 +855,8 @@ impl<'a> CodeBuilder<'a> {
     /// This can fail if the input wasm module was not valid or if another
     /// compilation-related error is encountered.
     pub fn compile_module_serialized(&self) -> Result<Vec<u8>> {
+        #[cfg(feature = "stack-switching")]
+        ensure!(!self.owned_continuations, "private continuation adapters are not serializable");
         ensure!(
             self.unsafe_intrinsics_import.is_none(),
             "`CodeBuilder::expose_unsafe_intrinsics` can only be used with components"
@@ -811,8 +870,17 @@ impl<'a> CodeBuilder<'a> {
 
         let wasm = self.get_wasm()?;
         let dwarf_package = self.get_dwarf_package();
-        let (v, _) =
-            super::build_module_artifacts(self.engine, &wasm, dwarf_package.as_deref(), &())?;
+        let (v, _) = super::build_module_artifacts(
+            self.engine,
+            &wasm,
+            dwarf_package.as_deref(),
+            &(),
+            self.quick,
+            self.code_limit,
+            self.author_gc,
+            #[cfg(feature = "stack-switching")]
+            self.owned_continuations,
+        )?;
         Ok(v)
     }
 
@@ -848,17 +916,22 @@ pub struct HashedEngineCompileEnv<'a>(pub &'a Engine);
 impl std::hash::Hash for HashedEngineCompileEnv<'_> {
     fn hash<H: std::hash::Hasher>(&self, hasher: &mut H) {
         // Hash the compiler's state based on its target and configuration.
-        if let Some(compiler) = self.0.compiler() {
+        if let Some(compiler) = self.0.compiler_metadata() {
             compiler.triple().hash(hasher);
             compiler.flags().hash(hasher);
             compiler.isa_flags().hash(hasher);
         }
+
+        // Offscript's VM context and function-effect ABI also invalidate
+        // native caches independently of the upstream package version.
+        crate::engine::COMPILATION_ARTIFACT_VERSION.hash(hasher);
 
         // Hash configuration state read for compilation
         let config = self.0.config();
         self.0.tunables().hash(hasher);
         self.0.features().hash(hasher);
         config.wmemcheck.hash(hasher);
+        config.host_entries_for_exports_only.hash(hasher);
 
         // Catch accidental bugs of reusing across crate versions.
         config.module_version.hash(hasher);

@@ -29,6 +29,13 @@ mod copying;
 #[cfg(feature = "gc-copying")]
 pub use copying::*;
 
+// Offscript: the mark-compact collector shares the copying collector's
+// object layout and compiled code, so it comes with the same feature.
+#[cfg(feature = "gc-copying")]
+mod mark_compact;
+#[cfg(feature = "gc-copying")]
+pub use mark_compact::*;
+
 /// A hasher that doesn't hash, for use in the trace-info hash map, where we are
 /// just using scalar keys and aren't overly concerned with collision-based DoS.
 #[derive(Default)]

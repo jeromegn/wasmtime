@@ -18,6 +18,7 @@ use wasmparser::WasmFeatures;
 use wasmtime_environ::{FlagValue, ObjectKind, TripleExt, Tunables};
 
 mod serialization;
+pub(crate) const COMPILATION_ARTIFACT_VERSION: u8 = serialization::VERSION;
 
 /// An `Engine` which is a global context for compilation and management of wasm
 /// modules.
@@ -69,7 +70,12 @@ struct EngineInner {
     features: WasmFeatures,
     tunables: Tunables,
     #[cfg(any(feature = "cranelift", feature = "winch"))]
-    compiler: Option<Box<dyn wasmtime_environ::Compiler>>,
+    compiler: Option<LazyCompiler>,
+    /// Offscript: see `Config::offscript_quick_compiler`.
+    #[cfg(any(feature = "cranelift", feature = "winch"))]
+    quick_compiler: Option<LazyCompiler>,
+    #[cfg(all(feature = "stack-switching", any(feature = "cranelift", feature = "winch")))]
+    owned_continuation_compiler: crate::sync::OnceLock<Box<OwnedCompiler>>,
     #[cfg(feature = "runtime")]
     allocator: Box<dyn crate::runtime::vm::InstanceAllocator + Send + Sync>,
     #[cfg(feature = "runtime")]
@@ -90,6 +96,35 @@ struct EngineInner {
     /// heap.
     #[cfg(feature = "runtime")]
     empty_module_runtime_info: ModuleRuntimeInfo,
+}
+
+// Private provenance is cold Engine-owned metadata, never an extra field in
+// ordinary modules. Weak code identities cannot keep modules or realms alive.
+#[cfg(all(feature = "stack-switching", any(feature = "cranelift", feature = "winch")))]
+struct OwnedCompiler {
+    backend: LazyCompiler,
+    adapters: crate::sync::Mutex<Vec<alloc::sync::Weak<crate::runtime::code::EngineCode>>>,
+}
+
+/// Configuration is eager so invalid settings still fail Engine::new. Backend
+/// contexts and their retained pools exist only after the first compilation.
+#[cfg(any(feature = "cranelift", feature = "winch"))]
+struct LazyCompiler {
+    builder: Box<dyn wasmtime_environ::CompilerBuilder>,
+    metadata: wasmtime_environ::CompilerMetadata,
+    compiler: crate::sync::OnceLock<Box<dyn wasmtime_environ::Compiler>>,
+}
+
+#[cfg(any(feature = "cranelift", feature = "winch"))]
+impl LazyCompiler {
+    fn new(builder: Box<dyn wasmtime_environ::CompilerBuilder>) -> Result<Self> {
+        let metadata = builder.metadata()?;
+        Ok(Self { builder, metadata, compiler: Default::default() })
+    }
+
+    fn get(&self) -> Result<&dyn wasmtime_environ::Compiler> {
+        self.compiler.get_or_try_init(|| self.builder.build()).map(|c| &**c)
+    }
 }
 
 impl core::fmt::Debug for Engine {
@@ -142,10 +177,16 @@ impl Engine {
 
         #[cfg(any(feature = "cranelift", feature = "winch"))]
         let (config, compiler) = if config.has_compiler() {
-            let (config, compiler) = config.build_compiler(&mut tunables, features)?;
-            (config, Some(compiler))
+            let (config, compiler) = config.prepare_compiler(&mut tunables, features)?;
+            (config, Some(LazyCompiler::new(compiler)?))
         } else {
             (config.clone(), None)
+        };
+        #[cfg(any(feature = "cranelift", feature = "winch"))]
+        let quick_compiler = if compiler.is_some() {
+            config.prepare_quick_compiler(&tunables, features)?.map(LazyCompiler::new).transpose()?
+        } else {
+            None
         };
         #[cfg(not(any(feature = "cranelift", feature = "winch")))]
         let _ = &mut tunables;
@@ -159,6 +200,10 @@ impl Engine {
             inner: try_new::<Arc<_>>(EngineInner {
                 #[cfg(any(feature = "cranelift", feature = "winch"))]
                 compiler,
+                #[cfg(any(feature = "cranelift", feature = "winch"))]
+                quick_compiler,
+                #[cfg(all(feature = "stack-switching", any(feature = "cranelift", feature = "winch")))]
+                owned_continuation_compiler: Default::default(),
                 #[cfg(feature = "runtime")]
                 allocator: {
                     let allocator = config.build_allocator(&tunables)?;
@@ -392,7 +437,7 @@ impl Engine {
 
         #[cfg(any(feature = "cranelift", feature = "winch"))]
         {
-            if let Some(compiler) = self.compiler() {
+            if let Some(compiler) = self.compiler_metadata() {
                 // Also double-check all compiler settings
                 for (key, value) in compiler.flags().iter() {
                     self.check_compatible_with_shared_flag(key, value)?;
@@ -692,13 +737,78 @@ information about this check\
 
 #[cfg(any(feature = "cranelift", feature = "winch"))]
 impl Engine {
-    pub(crate) fn compiler(&self) -> Option<&dyn wasmtime_environ::Compiler> {
-        self.inner.compiler.as_deref()
+    pub(crate) fn compiler_metadata(&self) -> Option<&wasmtime_environ::CompilerMetadata> {
+        self.inner.compiler.as_ref().map(|c| &c.metadata)
     }
 
     pub(crate) fn try_compiler(&self) -> Result<&dyn wasmtime_environ::Compiler> {
-        self.compiler()
-            .ok_or_else(|| format_err!("Engine was not configured with a compiler"))
+        self.inner.compiler.as_ref()
+            .ok_or_else(|| format_err!("Engine was not configured with a compiler"))?.get()
+    }
+
+    /// Whether native compilation has initialized any backend. Metadata,
+    /// compatibility hashing, deserialization and config getters do not do so.
+    pub fn offscript_compiler_initialized(&self) -> bool {
+        let ordinary = self.inner.compiler.iter().chain(self.inner.quick_compiler.iter())
+            .any(|c| c.compiler.get().is_some());
+        #[cfg(feature = "stack-switching")]
+        let owned = self.inner.owned_continuation_compiler.get().is_some_and(|c| c.backend.compiler.get().is_some());
+        #[cfg(not(feature = "stack-switching"))]
+        let owned = false;
+        ordinary || owned
+    }
+
+    /// Offscript: the compiler for a module, its quick one when `quick`
+    /// and the engine has one (`Config::offscript_quick_compiler`).
+    pub(crate) fn try_compiler_for(&self, quick: bool) -> Result<&dyn wasmtime_environ::Compiler> {
+        match &self.inner.quick_compiler {
+            Some(compiler) if quick => compiler.get(),
+            _ => self.try_compiler(),
+        }
+    }
+
+    /// The cold compiler for private guest-stack adapters.
+    #[cfg(all(feature = "stack-switching", any(feature = "cranelift", feature = "winch")))]
+    pub(crate) fn try_owned_continuation_compiler(&self) -> Result<&dyn wasmtime_environ::Compiler> {
+        self.inner.owned_continuation_compiler.get_or_try_init(|| {
+            // Keep unused Engines to a single empty pointer-sized cell, not
+            // an inline reservation for the entire compiler metadata object.
+            LazyCompiler::new(self.inner.config.prepare_owned_continuation_compiler(self.tunables(), self.features())?)
+                .map(|backend| Box::new(OwnedCompiler { backend, adapters: crate::sync::Mutex::new(Vec::new()) }))
+        })?.backend.get()
+    }
+
+    #[cfg(all(feature = "stack-switching", any(feature = "cranelift", feature = "winch")))]
+    pub(crate) fn register_owned_adapter(&self, code: &Arc<crate::runtime::code::EngineCode>) -> Result<()> {
+        let state = self.inner.owned_continuation_compiler.get().context("private compiler is not initialized")?;
+        let mut adapters = state.adapters.lock();
+        adapters.retain(|weak| weak.strong_count() != 0);
+        if adapters.iter().any(|weak| weak.as_ptr() == Arc::as_ptr(code)) { return Ok(()); }
+        ensure!(adapters.len() < 128, "private continuation adapter limit exceeded");
+        adapters.push(Arc::downgrade(code));
+        Ok(())
+    }
+
+    #[cfg(all(feature = "stack-switching", any(feature = "cranelift", feature = "winch")))]
+    pub(crate) fn is_owned_adapter(&self, code: &Arc<crate::runtime::code::EngineCode>) -> bool {
+        self.inner.owned_continuation_compiler.get().is_some_and(|state|
+            state.adapters.lock().iter().any(|weak| weak.as_ptr() == Arc::as_ptr(code)))
+    }
+
+    /// Offscript: whether modules compiled with
+    /// [`CodeBuilder::offscript_quick`](crate::CodeBuilder::offscript_quick)
+    /// get the quick compiler (`Config::offscript_quick_compiler`).
+    pub fn offscript_has_quick_compiler(&self) -> bool {
+        self.inner.quick_compiler.is_some()
+    }
+
+    /// Offscript: the resolved quick compiler settings, which deliberately
+    /// do not participate in `precompile_compatibility_hash`. An embedder
+    /// caching quick native modules must distinguish these settings itself.
+    pub fn offscript_quick_compiler_settings(
+        &self,
+    ) -> Option<(crate::OptLevel, crate::RegallocAlgorithm)> {
+        self.inner.config.quick_compiler
     }
 
     /// Ahead-of-time (AOT) compiles a WebAssembly module.
@@ -757,8 +867,8 @@ impl Engine {
             object::SectionKind::ReadOnlyData,
         );
         let contents = if self
-            .compiler()
-            .is_some_and(|c| c.is_branch_protection_enabled())
+            .compiler_metadata()
+            .is_some_and(|c| c.branch_protection)
         {
             1
         } else {

@@ -248,8 +248,15 @@ where
                         Some(val) => val,
                     };
 
-                    map.insert(key, val)
-                        .map_err(|oom| serde::de::Error::custom(oom))?;
+                    if let Some(slot) = map.get_mut(key) {
+                        // The sequence hint already initialized this slot.
+                        // Avoid the grow/replace/result protocol per entry.
+                        *slot = val;
+                    } else {
+                        // Deserializers may omit or underestimate the hint.
+                        map.insert(key, val)
+                            .map_err(|oom| serde::de::Error::custom(oom))?;
+                    }
 
                     idx += 1;
                 }

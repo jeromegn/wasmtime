@@ -304,9 +304,7 @@ impl WasmCoreDump {
                     .collect::<Vec<_>>()
                     .into_iter()
                     .map(|(_i, global)| {
-                        global_to_idx
-                            .get(&global.hash_key(&store.0))
-                            .copied()
+                        global.and_then(|global| global_to_idx.get(&global.hash_key(&store.0)).copied())
                             .unwrap_or(u32::MAX)
                     })
                     .collect::<Vec<_>>();

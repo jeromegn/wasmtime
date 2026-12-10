@@ -63,6 +63,15 @@ impl FuncRefTable {
         })
     }
 
+    /// Offscript: the addresses of every `VMFuncRef` this table has
+    /// interned. Entries are never removed, so this is every function
+    /// reference the GC heap has ever held.
+    pub fn interned_addresses(&self) -> impl Iterator<Item = usize> + '_ {
+        self.interned
+            .keys()
+            .filter_map(|f| f.map(|f| f.as_ptr() as usize))
+    }
+
     /// Get the `VMFuncRef` associated with the given ID.
     ///
     /// Checks that the `VMFuncRef` is a subtype of the expected type.

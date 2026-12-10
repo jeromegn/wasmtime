@@ -549,6 +549,156 @@ impl<T> Linker<T> {
         self.func_insert(module, name, func.into_func(&self.engine)?)
     }
 
+    /// Offscript scalar import. A callerless fast path returns Some on
+    /// success or delegates to the fully rooted Caller path by returning None.
+    #[cfg(feature = "std")]
+    pub fn offscript_scalar_i64_i32(
+        &mut self,
+        module: &str,
+        name: &str,
+        fast: impl Fn(i64) -> Option<i32> + Send + Sync + 'static,
+        slow: impl Fn(Caller<'_, T>, i64) -> Result<i32> + Send + Sync + 'static,
+    ) -> Result<&mut Self>
+    where
+        T: 'static,
+    {
+        let ty = crate::FuncType::try_new(&self.engine, [crate::ValType::I64], [crate::ValType::I32])?;
+        // SAFETY: both adapters read the declared i64 and publish one i32.
+        unsafe {
+            self.offscript_scalar_import(module, name, ty, move |p| {
+                if let Some(value) = fast((*p).get_i64()) {
+                    p.write(crate::ValRaw::i32(value));
+                    return true;
+                }
+                false
+            }, move |c, p| {
+                p.write(crate::ValRaw::i32(slow(c, (*p).get_i64())?));
+                Ok(())
+            })
+        }
+    }
+
+    /// Register monomorphized numeric slot adapters. Returning false leaves
+    /// the inputs intact for the rooted fallback.
+    ///
+    /// # Safety
+    /// The type must belong to this engine and contain only numeric values.
+    /// The callbacks may read only initialized input slots using their exact
+    /// declared types. On success they must initialize all result slots.
+    /// Neither callback may retain or share the pointer after it returns.
+    #[cfg(feature = "std")]
+    pub unsafe fn offscript_scalar_import(
+        &mut self, module: &str, name: &str, ty: crate::FuncType,
+        fast: impl Fn(*mut crate::ValRaw) -> bool + Send + Sync + 'static,
+        slow: impl Fn(Caller<'_, T>, *mut crate::ValRaw) -> Result<()> + Send + Sync + 'static,
+    ) -> Result<&mut Self>
+    where T: 'static,
+    {
+        let func = unsafe { HostFunc::scalar_import(&self.engine, ty, move |_, args| fast(args), slow)? };
+        self.func_insert(module, name, func)
+    }
+
+    /// Link a synchronous text leaf. The view borrows only the currently
+    /// executing Store. It can create packed arrays within the existing heap
+    /// without collection, growth or re-entry.
+    /// A false return enters the normal rooted Caller fallback. Registered
+    /// hooks run before either callback.
+    ///
+    /// # Safety
+    /// The signature must belong to this engine. Read only initialized
+    /// parameters with their declared types, and initialize every result on
+    /// success. Leave inputs intact on fallback. Root raw GC references
+    /// before any possible collection in the Caller callback. Never retain
+    /// the slots or guest addresses. Non-null fast results must come from
+    /// this view’s packed result allocator.
+    #[cfg(all(feature = "std", feature = "gc"))]
+    pub unsafe fn offscript_text_import(
+        &mut self,
+        module: &str,
+        name: &str,
+        ty: crate::FuncType,
+        arrays: [&crate::ArrayType; 2],
+        fast: impl Fn(&mut OffscriptTextMemory<'_>, *mut crate::ValRaw) -> bool
+        + Send
+        + Sync
+        + 'static,
+        slow: impl Fn(Caller<'_, T>, *mut crate::ValRaw) -> Result<()> + Send + Sync + 'static,
+    ) -> Result<&mut Self>
+    where
+        T: 'static,
+    {
+        use wasmtime_environ::GcLayout;
+        for (i, a) in arrays.iter().enumerate() {
+            let field = a.field_type();
+            crate::ensure!(
+                a.comes_from_same_engine(&self.engine)
+                    && field.mutability().is_var()
+                    && matches!(
+                        (i, field.element_type()),
+                        (0, crate::StorageType::I8) | (1, crate::StorageType::I16)
+                    ),
+                "expected this engine's mutable packed arrays"
+            );
+        }
+        let layout = |a: &crate::ArrayType| match a.registered_type().layout() {
+            Some(GcLayout::Array(layout)) => Ok(layout.clone()),
+            _ => Err(crate::format_err!("missing packed array layout")),
+        };
+        // The import accepts abstract array references. Keep its two concrete
+        // type registrations alive independently of any particular Module.
+        let plan = alloc::sync::Arc::new(OffscriptPackedTypes {
+            layouts: [layout(arrays[0])?, layout(arrays[1])?],
+            arrays: arrays.map(Clone::clone),
+            length_at: self
+                .engine
+                .gc_runtime()
+                .ok_or_else(|| crate::format_err!("GC disabled"))?
+                .layouts()
+                .array_length_field_offset(),
+        });
+        let fast = alloc::sync::Arc::new(fast);
+        let normal = fast.clone();
+        let normal_plan = plan.clone();
+        let func = unsafe {
+            HostFunc::leaf_import(
+                &self.engine,
+                ty,
+                move |caller, p| {
+                    caller.is_some_and(|ctx| {
+                        crate::vm::Instance::borrow_leaf_store(ctx, |store, id| {
+                            normal(
+                                &mut OffscriptTextMemory {
+                                    store,
+                                    id,
+                                    plan: &normal_plan,
+                                },
+                                p,
+                            )
+                        })
+                    })
+                },
+                move |mut c: Caller<'_, T>, p, hooked| {
+                    // StoreHookState cannot collect or re-enter. Hooks have run under
+                    // Wasmtime's transition protocol before either closure sees input.
+                    if hooked {
+                        let id = c.offscript_instance().id.instance();
+                        if fast(
+                            &mut OffscriptTextMemory {
+                                store: c.as_context_mut().0,
+                                id,
+                                plan: &plan,
+                            },
+                            p,
+                        ) {
+                            return Ok(());
+                        }
+                    }
+                    slow(c, p)
+                },
+            )?
+        };
+        self.func_insert(module, name, func)
+    }
     /// Asynchronous analog of [`Linker::func_wrap`].
     #[cfg(feature = "async")]
     pub fn func_wrap_async<F, Params: crate::WasmTyList, Args: crate::WasmRet>(
@@ -1596,3 +1746,110 @@ impl fmt::Display for UnknownImportError {
 }
 
 impl core::error::Error for UnknownImportError {}
+
+/// A short-lived view of the active instance. Its constructor is private.
+/// No method can collect, re-enter Wasm, grow memory or yield Store access.
+#[cfg(all(feature = "std", feature = "gc"))]
+pub struct OffscriptTextMemory<'a> {
+    store: &'a mut crate::store::StoreOpaque,
+    id: crate::store::InstanceId,
+    plan: &'a OffscriptPackedTypes,
+}
+
+#[cfg(all(feature = "std", feature = "gc"))]
+struct OffscriptPackedTypes {
+    arrays: [crate::ArrayType; 2],
+    layouts: [wasmtime_environ::GcArrayLayout; 2],
+    length_at: u32,
+}
+
+#[cfg(all(feature = "std", feature = "gc"))]
+impl OffscriptTextMemory<'_> {
+    /// Borrow part of the caller's private defined memory zero. An imported
+    /// or shared memory must be handled with a Caller.
+    #[inline(always)]
+    pub fn linear(&self, offset: u32, bytes: usize) -> Option<&[u8]> {
+        let instance = self.store.instance(self.id);
+        let module = instance.env_module();
+        let idx = wasmtime_environ::MemoryIndex::from_u32(0);
+        if module.memories.get(idx)?.shared {
+            return None;
+        }
+        let memory = instance.memory(module.defined_memory_index(idx)?);
+        let end = (offset as usize).checked_add(bytes)?;
+        if end > memory.current_length() {
+            return None;
+        }
+        Some(unsafe {
+            core::slice::from_raw_parts(memory.base.as_ptr().add(offset as usize), bytes)
+        })
+    }
+
+    /// Borrow an abstract array parameter after checking its concrete packed
+    /// type. Offset and count are in elements. This view cannot mutate input.
+    ///
+    /// # Safety
+    /// The raw reference must be a live array argument of the current call.
+    #[inline(always)]
+    pub unsafe fn packed_input(
+        &mut self,
+        raw: u32,
+        wide: bool,
+        offset: u32,
+        count: u32,
+    ) -> Option<&[u8]> {
+        // The unsafe caller supplies a live abstract array. Its header and
+        // length are initialized. Check the concrete type before interpreting
+        // the payload. The exclusive Store borrow rules out moving GC.
+        let memory = unsafe { &*self.store.vm_store_context().gc_heap.get() };
+        let i = usize::from(wide);
+        let bound = memory.current_length().checked_sub(raw as usize)?;
+        if bound < self.plan.length_at as usize + 4 {
+            return None;
+        }
+        let base = unsafe { memory.base.as_ptr().add(raw as usize) };
+        let header = unsafe { base.cast::<crate::vm::VMGcHeader>().read_unaligned() };
+        if header.ty() != Some(self.plan.arrays[i].type_index()) {
+            return None;
+        }
+        let len = unsafe {
+            base.add(self.plan.length_at as usize)
+                .cast::<u32>()
+                .read_unaligned()
+        };
+        if offset.checked_add(count)? > len {
+            return None;
+        }
+        let layout = &self.plan.layouts[i];
+        let start = layout.elem_offset(offset)? as usize;
+        let size = count.checked_mul(layout.elem_size)? as usize;
+        if start.checked_add(size)? > bound {
+            return None;
+        }
+        Some(unsafe { core::slice::from_raw_parts(base.add(start), size) })
+    }
+
+    /// Attempt one allocation inside the current heap. This never collects or
+    /// grows the heap. None requests the rooted allocator with its ordinary
+    /// collection, growth, limiter and exception behavior. A successful
+    /// result has already passed the collector's Wasm exposure barrier.
+    #[inline]
+    pub fn try_packed_result(&mut self, wide: bool, bytes: &[u8]) -> Option<u32> {
+        let i = usize::from(wide);
+        let layout = &self.plan.layouts[i];
+        let count = u32::try_from(bytes.len()).ok()?;
+        if wide && count % 2 != 0 {
+            return None;
+        }
+        let gc = self.store.require_gc_store_mut().ok()?;
+        // The collector supplies its own allocation and publication barrier.
+        unsafe {
+            gc.gc_heap.try_leaf_packed_array(
+                self.plan.arrays[i].type_index(),
+                count >> i,
+                layout,
+                bytes,
+            )
+        }
+    }
+}

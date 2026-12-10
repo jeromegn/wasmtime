@@ -726,6 +726,209 @@ impl<I: VCodeInst> VCode<I> {
         (clobbered_regs, function_calls)
     }
 
+    /// Offscript: what each call in a cold block saves and restores
+    /// (`CallInfo::cold_saves`), or `None` when the function has none.
+    ///
+    /// Such a call told the register allocator that it clobbers only its
+    /// argument registers (`Callee::make_cold_call`), so other values stay
+    /// in caller-saved registers across it instead of being moved to
+    /// callee-saved ones or spilled on the hot paths around it. To
+    /// make that true, emission stores every register that holds a live
+    /// value after the call and that the callee may clobber just before
+    /// the call, and reloads it just after. Liveness is computed here over
+    /// physical registers, from the allocator's output: each operand's
+    /// allocation, the clobbers of the other instructions, and the moves the
+    /// allocator inserted, backwards to a fixed point over the CFG. This is
+    /// exact for the allocated code: a register not live after the call
+    /// holds nothing anything reads before it is written again.
+    ///
+    /// GC references are unaffected: a reference live across a safepoint is
+    /// kept in a stack-map slot by the frontend (`cranelift-frontend`'s
+    /// safepoint spilling) and reloaded after it, never in a register. The
+    /// save area is spill slots after the allocator's, so the stack pointer
+    /// does not move and stack-map offsets are unchanged. Unwinding past
+    /// the call (a trap, or an exception caught by an outer frame) discards
+    /// this frame, so nothing needs to be restored on that path; try-calls
+    /// never take this path (`Callee::make_cold_call`).
+    fn offscript_cold_call_saves(&self, regalloc: &regalloc2::Output) -> Option<ColdCallSaves> {
+        let num_blocks = self.num_blocks();
+        // Only calls in cold blocks have saves (`Lower::gen_call_info`).
+        let mut cold_blocks = Vec::new();
+        for block in 0..num_blocks {
+            if self.block_order.is_cold(BlockIndex::new(block))
+                && self
+                    .block_ranges
+                    .get(block)
+                    .any(|i| self.insts[i].cold_call_saves() != PRegSet::empty())
+            {
+                cold_blocks.push(block);
+            }
+        }
+        if cold_blocks.is_empty() {
+            return None;
+        }
+        // The instructions with clobbers, in order, to walk alongside the
+        // instructions instead of looking each one up.
+        let mut clobbers: Vec<(InsnIndex, PRegSet)> =
+            self.clobbers.iter().map(|(&iix, &set)| (iix, set)).collect();
+        clobbers.sort_unstable_by_key(|&(iix, _)| iix);
+        // The allocator's edits are sorted by program point and the blocks'
+        // instructions are contiguous, in block order.
+        let mut edit_ranges = Vec::with_capacity(num_blocks);
+        let mut edit = 0;
+        for block in 0..num_blocks {
+            let end_inst = InsnIndex::new(self.block_ranges.get(block).end);
+            let start = edit;
+            while edit < regalloc.edits.len() && regalloc.edits[edit].0.inst() < end_inst {
+                edit += 1;
+            }
+            edit_ranges.push(start..edit);
+        }
+
+        // Walk `block` backwards from `live` (its live-out set), returning
+        // its live-in set and every register written in it. From an empty
+        // set, that is the block's transfer function: live-in = the result
+        // | (live-out & !written). With `record`, note the set live just
+        // after each cold call.
+        let walk = |block: usize,
+                    mut live: PRegSet,
+                    mut record: Option<&mut FxHashMap<InsnIndex, PRegSet>>|
+         -> (PRegSet, PRegSet) {
+            let mut written = PRegSet::empty();
+            let edits = &regalloc.edits[edit_ranges[block].clone()];
+            let mut next_edit = edits.len();
+            let range = self.block_ranges.get(block);
+            let mut next_clobber =
+                clobbers.partition_point(|&(iix, _)| iix.index() < range.end);
+            // Apply, backwards, the edits after `after` (all of them for
+            // `None`) not yet applied.
+            let mut apply_edits = |live: &mut PRegSet,
+                                   written: &mut PRegSet,
+                                   after: Option<ProgPoint>| {
+                while next_edit > 0 && after.is_none_or(|after| edits[next_edit - 1].0 > after) {
+                    let Edit::Move { from, to } = edits[next_edit - 1].1;
+                    if let Some(to) = to.as_reg() {
+                        live.remove(to);
+                        written.add(to);
+                    }
+                    if let Some(from) = from.as_reg() {
+                        live.add(from);
+                    }
+                    next_edit -= 1;
+                }
+            };
+            for i in range.clone().rev() {
+                let iix = InsnIndex::new(i);
+                // The edits emitted between this instruction and the next.
+                apply_edits(&mut live, &mut written, Some(ProgPoint::before(iix)));
+                if let Some(record) = record.as_deref_mut()
+                    && self.insts[i].cold_call_saves() != PRegSet::empty()
+                {
+                    record.insert(iix, live);
+                }
+                let operands = self.inst_operands(iix);
+                let allocs = regalloc.inst_allocs(iix);
+                let mut uses = PRegSet::empty();
+                for (operand, alloc) in operands.iter().zip(allocs.iter()) {
+                    if let Some(preg) = alloc.as_reg() {
+                        match operand.kind() {
+                            OperandKind::Def => {
+                                live.remove(preg);
+                                written.add(preg);
+                            }
+                            OperandKind::Use => uses.add(preg),
+                        }
+                    }
+                }
+                if next_clobber > 0 && clobbers[next_clobber - 1].0 == iix {
+                    next_clobber -= 1;
+                    let set = clobbers[next_clobber].1;
+                    live = live & set.invert();
+                    written.union_from(set);
+                }
+                live.union_from(uses);
+            }
+            // The edits before the block's first instruction.
+            apply_edits(&mut live, &mut written, None);
+            (live, written)
+        };
+
+        // Each block's transfer function once, then a fixed point over the
+        // CFG on the summaries alone.
+        let summaries: Vec<(PRegSet, PRegSet)> = (0..num_blocks)
+            .map(|block| {
+                let (used, written) = walk(block, PRegSet::empty(), None);
+                (used, written.invert())
+            })
+            .collect();
+        let live_out = |live_in: &[PRegSet], block: usize| {
+            let mut live = PRegSet::empty();
+            for succ in self.block_succs(BlockIndex::new(block)) {
+                live.union_from(live_in[succ.index()]);
+            }
+            live
+        };
+        let mut live_in = vec![PRegSet::empty(); num_blocks];
+        loop {
+            let mut changed = false;
+            for block in (0..num_blocks).rev() {
+                let (used, kept) = summaries[block];
+                let live = used | (live_out(&live_in, block) & kept);
+                if live != live_in[block] {
+                    live_in[block] = live;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let mut live_after = FxHashMap::default();
+        for &block in &cold_blocks {
+            walk(block, live_out(&live_in, block), Some(&mut live_after));
+        }
+
+        // Slots: floats (two 8-byte slots, 16 bytes) first from an even
+        // index, then integers; every call reuses the same area.
+        let base = regalloc.num_spillslots.next_multiple_of(2);
+        let mut size = 0;
+        let mut saves: FxHashMap<InsnIndex, SmallVec<[(regalloc2::PReg, u32); 8]>> =
+            FxHashMap::default();
+        for (iix, live) in live_after {
+            let mut regs = self.insts[iix.index()].cold_call_saves();
+            regs.intersect_from(live);
+            // Results are written by the call.
+            let operands = self.inst_operands(iix);
+            for (operand, alloc) in operands.iter().zip(regalloc.inst_allocs(iix)) {
+                if operand.kind() == OperandKind::Def
+                    && let Some(preg) = alloc.as_reg()
+                {
+                    regs.remove(preg);
+                }
+            }
+            if regs.len() == 0 {
+                continue;
+            }
+            let mut slot = base as u32;
+            let mut list = SmallVec::new();
+            for ints in [false, true] {
+                for preg in regs.into_iter().filter(|preg| (preg.class() == RegClass::Int) == ints) {
+                    list.push((preg, slot));
+                    slot += self.abi.get_spillslot_size(preg.class());
+                }
+            }
+            size = size.max(slot as usize - base);
+            saves.insert(iix, list);
+        }
+        if saves.is_empty() {
+            return None;
+        }
+        Some(ColdCallSaves {
+            saves,
+            extra_slots: base - regalloc.num_spillslots + size,
+        })
+    }
+
     /// Emit the instructions to a `MachBuffer`, containing fixed-up
     /// code and external reloc/trap/etc. records ready for use. Takes
     /// the regalloc results as well.
@@ -734,7 +937,7 @@ impl<I: VCodeInst> VCode<I> {
     /// and/or a disassembly, as an `EmitResult`. The `VCode` itself
     /// is consumed by the emission process.
     pub fn emit(
-        mut self,
+        self,
         regalloc: &regalloc2::Output,
         want_disasm: bool,
         flags: &settings::Flags,
@@ -742,6 +945,24 @@ impl<I: VCodeInst> VCode<I> {
     ) -> CodegenResult<EmitResult>
     where
         I: VCodeInst,
+    {
+        let limit=crate::offscript_code_limit();
+        if limit==u32::MAX {
+            self.emit_with_limit::<false>(regalloc,want_disasm,flags,ctrl_plane,limit)
+        } else {
+            self.emit_with_limit::<true>(regalloc,want_disasm,flags,ctrl_plane,limit)
+        }
+    }
+
+    fn emit_with_limit<const BOUNDED:bool>(
+        mut self,
+        regalloc: &regalloc2::Output,
+        want_disasm: bool,
+        flags: &settings::Flags,
+        ctrl_plane: &mut ControlPlane,
+        code_limit:u32,
+    ) -> CodegenResult<EmitResult>
+    where I:VCodeInst,
     {
         let _tt = timing::vcode_emit();
         let mut buffer = MachBuffer::new();
@@ -778,9 +999,12 @@ impl<I: VCodeInst> VCode<I> {
         // setting clobbers is fairly minimal so this should be
         // relatively cheap.
         let (clobbers, function_calls) = self.compute_clobbers_and_function_calls(regalloc);
+        // Offscript: the saves around calls in cold blocks take spill slots
+        // after the register allocator's.
+        let cold_saves = self.offscript_cold_call_saves(regalloc);
         self.abi.compute_frame_layout(
             &self.sigs,
-            regalloc.num_spillslots,
+            regalloc.num_spillslots + cold_saves.as_ref().map_or(0, |saves| saves.extra_slots),
             clobbers,
             function_calls,
         )?;
@@ -838,12 +1062,13 @@ impl<I: VCodeInst> VCode<I> {
             let do_emit = |inst: &I,
                            disasm: &mut String,
                            buffer: &mut MachBuffer<I>,
-                           state: &mut I::State| {
+                           state: &mut I::State| -> CodegenResult<()> {
                 if want_disasm && !inst.is_args() {
                     let mut s = state.clone();
                     writeln!(disasm, "  {}", inst.pretty_print_inst(&mut s)).unwrap();
                 }
                 inst.emit(buffer, &self.emit_info, state);
+                if BOUNDED && buffer.cur_offset()>code_limit {return Err(CodegenError::CodeTooLarge);}
                 // The buffer maintains its deadline invariant per-`MachInst`:
                 // after each instruction, ensure that the worst-case end of
                 // any island the buffer might emit lies before the soonest
@@ -855,6 +1080,7 @@ impl<I: VCodeInst> VCode<I> {
                     buffer.emit_island(0, state.ctrl_plane_mut());
                     buffer.bind_label(jump_around, state.ctrl_plane_mut());
                 }
+                Ok(())
             };
 
             // Is this the first block? Emit the prologue directly if so.
@@ -862,7 +1088,7 @@ impl<I: VCodeInst> VCode<I> {
                 trace!(" -> entry block");
                 buffer.start_srcloc(Default::default());
                 for inst in &self.abi.gen_prologue() {
-                    do_emit(&inst, &mut disasm, &mut buffer, &mut state);
+                    do_emit(&inst, &mut disasm, &mut buffer, &mut state)?;
                 }
                 buffer.end_srcloc();
             }
@@ -895,7 +1121,7 @@ impl<I: VCodeInst> VCode<I> {
                 self.block_order.is_indirect_branch_target(block),
                 is_forward_edge_cfi_enabled,
             ) {
-                do_emit(&block_start, &mut disasm, &mut buffer, &mut state);
+                do_emit(&block_start, &mut disasm, &mut buffer, &mut state)?;
             }
 
             for inst_or_edit in regalloc.block_insts_and_edits(&self, block) {
@@ -927,6 +1153,23 @@ impl<I: VCodeInst> VCode<I> {
                             }
                             buffer.start_srcloc(srcloc);
                             cur_srcloc = Some(srcloc);
+                        }
+
+                        // Offscript: a call in a cold block saves the
+                        // live registers its callee may clobber, after its
+                        // argument moves (the edits before it) and before
+                        // its stack map is taken, so that nothing but the
+                        // call itself sits between the two.
+                        let cold_call_saves = cold_saves
+                            .as_ref()
+                            .and_then(|saves| saves.saves.get(&iix));
+                        if let Some(regs) = cold_call_saves {
+                            for &(preg, slot) in regs.iter() {
+                                let spill = self
+                                    .abi
+                                    .gen_spill(SpillSlot::new(slot as usize), RealReg::from(preg));
+                                do_emit(&spill, &mut disasm, &mut buffer, &mut state)?;
+                            }
                         }
 
                         // If this is a safepoint, compute a stack map
@@ -1001,7 +1244,7 @@ impl<I: VCodeInst> VCode<I> {
                         if self.insts[iix.index()].is_term() == MachTerminator::Ret {
                             log::trace!("emitting epilogue");
                             for inst in self.abi.gen_epilogue() {
-                                do_emit(&inst, &mut disasm, &mut buffer, &mut state);
+                                do_emit(&inst, &mut disasm, &mut buffer, &mut state)?;
                             }
                         } else {
                             // Update the operands for this inst using the
@@ -1034,7 +1277,7 @@ impl<I: VCodeInst> VCode<I> {
                                 &mut disasm,
                                 &mut buffer,
                                 &mut state,
-                            );
+                            )?;
 
                             if debug_tag_pos == MachDebugTagPos::Post {
                                 place_debug_tags(&self, debug_tag_pos, &mut buffer);
@@ -1047,6 +1290,20 @@ impl<I: VCodeInst> VCode<I> {
                             if let Some(debug_tag_disasm) = debug_tag_disasm {
                                 disasm.push_str(&debug_tag_disasm);
                                 disasm.push('\n');
+                            }
+
+                            // Offscript: restore what the cold call's
+                            // saves above kept, after its return address
+                            // (where its stack map and debug tags are) and
+                            // before the edits that read its results.
+                            if let Some(regs) = cold_call_saves {
+                                for &(preg, slot) in regs.iter() {
+                                    let reload = self.abi.gen_reload(
+                                        Writable::from_reg(RealReg::from(preg)),
+                                        SpillSlot::new(slot as usize),
+                                    );
+                                    do_emit(&reload, &mut disasm, &mut buffer, &mut state)?;
+                                }
                             }
                         }
                     }
@@ -1062,21 +1319,21 @@ impl<I: VCodeInst> VCode<I> {
                                 debug_assert_eq!(from.class(), to.class());
                                 let ty = I::canonical_type_for_rc(from.class());
                                 let mv = I::gen_move(to_rreg, from_rreg, ty);
-                                do_emit(&mv, &mut disasm, &mut buffer, &mut state);
+                                do_emit(&mv, &mut disasm, &mut buffer, &mut state)?;
                             }
                             (Some(from), None) => {
                                 // Spill from register to spillslot.
                                 let to = to.as_stack().unwrap();
                                 let from_rreg = RealReg::from(from);
                                 let spill = self.abi.gen_spill(to, from_rreg);
-                                do_emit(&spill, &mut disasm, &mut buffer, &mut state);
+                                do_emit(&spill, &mut disasm, &mut buffer, &mut state)?;
                             }
                             (None, Some(to)) => {
                                 // Load from spillslot to register.
                                 let from = from.as_stack().unwrap();
                                 let to_rreg = Writable::from_reg(RealReg::from(to));
                                 let reload = self.abi.gen_reload(to_rreg, from);
-                                do_emit(&reload, &mut disasm, &mut buffer, &mut state);
+                                do_emit(&reload, &mut disasm, &mut buffer, &mut state)?;
                             }
                             (None, None) => {
                                 panic!("regalloc2 should have eliminated stack-to-stack moves!");
@@ -1164,8 +1421,10 @@ impl<I: VCodeInst> VCode<I> {
         // Store metadata about frame layout in the MachBuffer.
         buffer.set_frame_layout(self.abi.frame_slot_metadata());
 
+        let buffer=buffer.finish(&self.constants, ctrl_plane);
+        if BOUNDED && buffer.data().len()>code_limit as usize {return Err(CodegenError::CodeTooLarge);}
         Ok(EmitResult {
-            buffer: buffer.finish(&self.constants, ctrl_plane),
+            buffer,
             bb_offsets,
             bb_edges,
             disasm: if want_disasm { Some(disasm) } else { None },
@@ -1523,6 +1782,16 @@ impl<I: VCodeInst> core::ops::Index<InsnIndex> for VCode<I> {
     fn index(&self, idx: InsnIndex) -> &Self::Output {
         &self.insts[idx.index()]
     }
+}
+
+/// Offscript: the saves and restores around the calls in cold blocks of
+/// one function (`VCode::offscript_cold_call_saves`).
+struct ColdCallSaves {
+    /// For each such call with live registers to keep: each register and the
+    /// spill slot it is kept in.
+    saves: FxHashMap<InsnIndex, SmallVec<[(regalloc2::PReg, u32); 8]>>,
+    /// The spill slots the saves add after the register allocator's.
+    extra_slots: usize,
 }
 
 impl<I: VCodeInst> RegallocFunction for VCode<I> {

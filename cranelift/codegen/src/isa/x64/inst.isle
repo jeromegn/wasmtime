@@ -1640,7 +1640,25 @@
 (rule (value32_zeros_upper32 (ishl _ _ _)) true)
 (rule (value32_zeros_upper32 (ushr _ _ _)) true)
 (rule (value32_zeros_upper32 (uload32 _ _ _ _)) true)
+;; Offscript: an i32 `load` lowers to `movl` (`load_sub64_x64_movzx`), and a
+;; `uload8`/`uload16` to `movzbq`/`movzwq`, all of which write the whole
+;; 64-bit register with zeros above the loaded bits. The rules hold only for
+;; little-endian (native) loads, the ones those lowerings cover; a big-endian
+;; load, a sign-extending load or a load reached through a block parameter
+;; does not match. A load that is also sunk into another instruction cannot be
+;; this value's input: sinking requires a single use, and here the value is
+;; put in a register. Spills and moves of an integer register are always
+;; 64-bit, so the zeros survive regalloc. `OFFSCRIPT_LOAD_ZEROS_UPPER=0`
+;; turns these three rules off.
+(rule 1 (value32_zeros_upper32 (load $I32 (little_or_native_endian _) _ _))
+      (offscript_load_zeros_upper))
+(rule 1 (value32_zeros_upper32 (uload8 $I32 (little_or_native_endian _) _ _))
+      (offscript_load_zeros_upper))
+(rule 1 (value32_zeros_upper32 (uload16 $I32 (little_or_native_endian _) _ _))
+      (offscript_load_zeros_upper))
 (rule -1 (value32_zeros_upper32 _) false)
+(decl pure offscript_load_zeros_upper () bool)
+(extern constructor offscript_load_zeros_upper offscript_load_zeros_upper)
 
 ;;;; Helpers for Working SSE tidbits ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 

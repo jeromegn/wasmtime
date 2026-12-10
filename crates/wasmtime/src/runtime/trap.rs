@@ -280,6 +280,37 @@ impl WasmBacktrace {
         }
     }
 
+    /// Offscript: visit the program counters of at most `limit` Wasm frames
+    /// on the store's current stack, innermost first, without allocating or
+    /// symbolizing them. `visit` returns `Break` to stop early.
+    ///
+    /// [`WasmBacktrace::capture`] walks the whole stack and truncates the
+    /// result afterwards, so its cost grows with the depth of the stack even
+    /// when only a few frames are kept. This walk stops after `limit` frames.
+    /// A program counter identifies a call site; [`WasmBacktrace::frame_for_pc`]
+    /// resolves one to its function.
+    pub fn visit_pcs(
+        store: impl AsContext,
+        limit: usize,
+        visit: impl FnMut(usize) -> core::ops::ControlFlow<()>,
+    ) {
+        let store = store.as_context();
+        crate::runtime::vm::Backtrace::visit_pcs(store.0, limit, visit);
+    }
+
+    /// Offscript: the frame a program counter from
+    /// [`WasmBacktrace::visit_pcs`] belongs to, looked up as a backtrace
+    /// frame's would be (at the call instruction before the return address).
+    /// `None` for a pc outside the store's modules.
+    pub fn frame_for_pc(store: impl AsContext, pc: usize) -> Option<FrameInfo> {
+        let store = store.as_context();
+        store
+            .0
+            .modules()
+            .lookup_frame_info(pc.wrapping_sub(1))
+            .map(|(info, _)| info)
+    }
+
     /// Unconditionally captures a trace of the WebAssembly frames on the stack
     /// for the provided store.
     ///
@@ -630,6 +661,46 @@ impl FrameInfo {
     pub fn func_offset(&self) -> Option<usize> {
         let instr_offset = self.instr?.file_offset()?;
         Some((instr_offset - self.func_start.file_offset()?) as usize)
+    }
+
+    /// Offscript: the defined function of this frame's module whose code
+    /// this frame's instruction comes from, when it is not the frame's own
+    /// function: Cranelift inlined it. Its index in the module's function
+    /// index space, its name, and the instruction's offset from the start of
+    /// that function (as `func_offset` is from this frame's function's).
+    /// `None` without address-map information.
+    pub fn inlined_function(&self) -> Option<(u32, Option<&str>, u32)> {
+        use wasmtime_environ::EntityRef as _;
+        let offset = self.instr?.file_offset()?;
+        let own = self.func_start.file_offset()?;
+        let compiled = self.module.compiled_module();
+        let env = compiled.module();
+        let start = |index: usize| {
+            compiled
+                .func_start_srcloc(FuncKey::DefinedWasmFunction(
+                    env.module_index,
+                    wasmtime_environ::DefinedFuncIndex::new(index),
+                ))
+                .file_offset()
+        };
+        // Function bodies follow each other in the code section: the last
+        // one starting at or before the offset holds it.
+        let (mut low, mut high) = (0, env.num_defined_funcs());
+        while low < high {
+            let middle = (low + high) / 2;
+            if start(middle).is_some_and(|at| at <= offset) {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        let found = low.checked_sub(1)?;
+        let found_start = start(found)?;
+        if found_start == own {
+            return None;
+        }
+        let index = env.func_index(wasmtime_environ::DefinedFuncIndex::new(found));
+        Some((index.as_u32(), compiled.func_name(index), offset - found_start))
     }
 
     /// Returns the debug symbols found, if any, for this function frame.

@@ -57,6 +57,10 @@ pub(crate) mod resources;
 pub(crate) mod store;
 pub(crate) mod trampoline;
 pub(crate) mod trap;
+#[cfg(all(feature = "stack-switching", feature = "gc"))]
+mod owned_continuation;
+#[cfg(all(feature = "stack-switching", feature = "gc"))]
+pub use owned_continuation::{OwnedContinuation, OwnedContinuationLimit, OwnedContinuationUsage};
 #[cfg(feature = "component-model-async")]
 pub(crate) mod try_mutex;
 pub(crate) mod type_registry;
@@ -86,6 +90,8 @@ cfg_select! {
     }
 }
 
+#[cfg(feature = "gc")]
+pub mod offscript;
 pub use bug::WasmtimeBug;
 pub(crate) use bug::{bail_bug, bug};
 pub use code_memory::CodeMemory;
@@ -95,7 +101,7 @@ pub use exception::*;
 pub use externals::*;
 pub use func::*;
 pub use gc::*;
-pub use instance::{Instance, InstancePre};
+pub use instance::{ExportKey, Instance, InstancePre};
 pub use instantiate::CompiledModule;
 pub use limits::*;
 pub use linker::*;
@@ -203,3 +209,7 @@ fn _assertions_runtime() {
         _assert_send(Instance::new_async(s, m, &[]))
     }
 }
+
+mod offscript_quota;
+#[doc(hidden)]
+pub use offscript_quota::{OffscriptResourceQuota,OffscriptQuotaScope};

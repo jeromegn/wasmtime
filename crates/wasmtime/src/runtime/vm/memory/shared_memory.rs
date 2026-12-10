@@ -6,8 +6,8 @@ use crate::runtime::vm::{self, Memory, VMMemoryDefinition, WaitResult};
 use std::cell::RefCell;
 use std::ops::Range;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock, OnceLock, Mutex, Weak};
 use std::time::{Duration, Instant};
 use wasmtime_environ::Trap;
 
@@ -24,7 +24,11 @@ pub struct SharedMemory(Arc<SharedMemoryInner>);
 
 struct SharedMemoryInner {
     memory: RwLock<LocalMemory>,
+    growing: AtomicBool,
+    generation: AtomicU64,
+    attachments: Mutex<Vec<Weak<crate::OffscriptSharedCharge>>>,
     spot: ParkingSpot,
+    queue: OnceLock<Arc<dyn crate::OffscriptSharedWait>>,
     ty: wasmtime_environ::Memory,
     def: LongTermVMMemoryDefinition,
 }
@@ -46,7 +50,7 @@ impl SharedMemory {
         Self::wrap(
             engine,
             ty,
-            LocalMemory::new(ty, &memory_tunables, boxed, None)?,
+            LocalMemory::new(ty, &memory_tunables, boxed, None, None)?,
         )
     }
 
@@ -67,9 +71,56 @@ impl SharedMemory {
         Ok(Self(try_new::<Arc<_>>(SharedMemoryInner {
             ty: *ty,
             spot: ParkingSpot::default(),
+            queue: OnceLock::new(),
             def: LongTermVMMemoryDefinition(memory.vmmemory()),
             memory: RwLock::new(memory),
+            growing: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
+            attachments: Mutex::new(Vec::new()),
         })?))
+    }
+
+    pub fn offscript_growth_generation(&self)->u64 {self.0.generation.load(Ordering::Acquire)}
+    pub fn offscript_buffer_snapshot(&self)->(usize,u64) {
+        let memory=self.0.memory.read().unwrap();
+        (memory.byte_size(),self.0.generation.load(Ordering::Acquire))
+    }
+
+    pub fn offscript_attach_quota(&self,quota:Arc<crate::OffscriptResourceQuota>)->Result<Option<Arc<crate::OffscriptSharedCharge>>> {
+        use crate::runtime::offscript_quota::ResourceCharge;
+        // Same lock order as grow: allocation, then attachment list/charges.
+        let memory=self.0.memory.read().unwrap();
+        if memory.offscript_quota.as_ref().is_some_and(|c|c.is_for(&quota)) {return Ok(None);}
+        let mut attachments=self.0.attachments.lock().unwrap();
+        attachments.retain(|w|w.strong_count()!=0);
+        for charge in attachments.iter().filter_map(Weak::upgrade) {
+            if charge.0.lock().unwrap().is_for(&quota) {return Ok(Some(charge));}
+        }
+        ensure!(attachments.len()<256,"shared store attachment quota exceeded");
+        let charge=Arc::new(crate::OffscriptSharedCharge(Mutex::new(ResourceCharge::allocate_for(quota,0,memory.byte_size())?)));
+        attachments.push(Arc::downgrade(&charge));
+        Ok(Some(charge))
+    }
+
+    pub fn offscript_set_wait_queue(&self, queue: Arc<dyn crate::OffscriptSharedWait>) -> Result<()> {
+        self.0.queue.set(queue).map_err(|_| crate::format_err!("shared wait queue already installed"))
+    }
+
+    pub fn offscript_wait_queue(&self)->Option<Arc<dyn crate::OffscriptSharedWait>> {self.0.queue.get().cloned()}
+
+    pub fn offscript_has_wait_queue(&self) -> bool { self.0.queue.get().is_some() }
+
+    pub fn offscript_wait(&self, address: u64, expected: u64, wide: bool,
+        timeout: Option<Duration>, poll: &mut dyn FnMut() -> Result<()>) -> Result<u32> {
+        let width = if wide { 8 } else { 4 };
+        let ptr = validate_atomic_addr(&self.0.def.0, address, width, width)?;
+        let queue = self.0.queue.get().expect("installed shared wait queue");
+        // Validation supplies alignment and bounds. Growth never moves the base.
+        let mut load = || unsafe {
+            if wide { u64::from_le(AtomicU64::from_ptr(ptr.cast()).load(Ordering::SeqCst)) }
+            else { u32::from_le(AtomicU32::from_ptr(ptr.cast()).load(Ordering::SeqCst)) as u64 }
+        };
+        queue.wait(address, expected, wide, timeout, &mut load, poll)
     }
 
     /// Return the memory type for this [`SharedMemory`].
@@ -89,11 +140,57 @@ impl SharedMemory {
 
     /// Same as `RuntimeLinearMemory::grow`, except with `&self`.
     pub fn grow(&self, delta_pages: u64) -> Result<Option<(usize, usize)>, Error> {
+        vm::assert_ready(self.offscript_grow(delta_pages, None))
+    }
+
+    /// A callback may re-enter the Store: never hold the memory lock while
+    /// consulting its limiter. A concurrent/re-entrant grow may fail, as for
+    /// any unavailable allocation. The permit is released on every exit.
+    pub async fn offscript_grow(&self,delta:u64,limiter:Option<&mut crate::store::StoreResourceLimiter<'_>>)->Result<Option<(usize,usize)>> {
+        self.offscript_grow_inner(delta,limiter,None).await
+    }
+    pub async fn offscript_grow_to(&self,target:usize,limiter:Option<&mut crate::store::StoreResourceLimiter<'_>>)->Result<Option<(usize,usize)>> {
+        self.offscript_grow_inner(0,limiter,Some(target)).await
+    }
+    async fn offscript_grow_inner(&self, mut delta_pages:u64,
+        mut limiter:Option<&mut crate::store::StoreResourceLimiter<'_>>,target:Option<usize>) -> Result<Option<(usize,usize)>> {
+        if delta_pages==0 && target.is_none() {
+            let size=self.0.def.0.current_length.load(Ordering::SeqCst);
+            self.0.generation.fetch_add(1,Ordering::AcqRel);
+            return Ok(Some((size,size)));
+        }
+        if self.0.growing.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_err() {return Ok(None);}
+        struct Permit<'a>(&'a AtomicBool);
+        impl Drop for Permit<'_> {fn drop(&mut self){self.0.store(false,Ordering::Release);}}
+        let _permit=Permit(&self.0.growing);
+        let old=self.0.def.0.current_length.load(Ordering::SeqCst);
+        if let Some(target)=target {
+            let page=self.0.ty.page_size() as usize;
+            if target<old || target%page!=0 {return Ok(None);}
+            delta_pages=((target-old)/page) as u64;
+        }
+        if delta_pages!=0 {
+            let desired=usize::try_from(delta_pages).ok().and_then(|n|n.checked_mul(self.0.ty.page_size() as usize)).and_then(|n|n.checked_add(old));
+            let Some(desired)=desired else{return Ok(None)};
+            let maximum=self.0.ty.maximum_byte_size().ok().and_then(|n|usize::try_from(n).ok());
+            if let Some(limiter)=limiter.as_mut() {
+                if !limiter.memory_growing(old,desired,maximum).await? {return Ok(None);}
+            }
+        }
         let mut memory = self.0.memory.write().unwrap();
-        // Without a limiter being passed in this shouldn't have an await point,
-        // so it should be safe to assert that it's ready.
+        let mut reservations=Vec::new();
+        if delta_pages!=0 {
+            let desired=old.checked_add((delta_pages as usize).checked_mul(self.0.ty.page_size() as usize).ok_or_else(||crate::format_err!("shared growth overflow"))?).ok_or_else(||crate::format_err!("shared growth overflow"))?;
+            let mut attachments=self.0.attachments.lock().unwrap();
+            attachments.retain(|w|w.strong_count()!=0);
+            for charge in attachments.iter().filter_map(Weak::upgrade) {
+                let growth=match charge.0.lock().unwrap().grow(desired) {Ok(g)=>g,Err(_)=>return Ok(None)};
+                reservations.push((charge,growth));
+            }
+        }
         let result = vm::assert_ready(memory.grow(delta_pages, None))?;
         if let Some((_old_size_in_bytes, new_size_in_bytes)) = result {
+            for (charge,growth) in reservations {charge.0.lock().unwrap().commit(growth);}
             // Store the new size to the `VMMemoryDefinition` for JIT-generated
             // code (and runtime functions) to access. No other code can be
             // growing this memory due to the write lock, but code in other
@@ -118,6 +215,17 @@ impl SharedMemory {
                 .0
                 .current_length
                 .store(new_size_in_bytes, Ordering::SeqCst);
+            // A wrapper that observes this generation must also observe the
+            // new length, or it could cache an old fixed-length buffer forever.
+            self.0.generation.fetch_add(1,Ordering::AcqRel);
+        } else {
+            drop(reservations);
+        }
+        drop(memory);
+        if result.is_none() {
+            if let Some(limiter)=limiter {
+                limiter.memory_grow_failed(crate::format_err!("shared memory growth failed"))?;
+            }
         }
         Ok(result)
     }
@@ -125,6 +233,7 @@ impl SharedMemory {
     /// Implementation of `memory.atomic.notify` for this shared memory.
     pub fn atomic_notify(&self, addr_index: u64, count: u32) -> Result<u32, Trap> {
         let ptr = validate_atomic_addr(&self.0.def.0, addr_index, 4, 4)?;
+        if let Some(queue) = self.0.queue.get() { return Ok(queue.notify(addr_index,count)); }
         log::trace!("memory.atomic.notify(addr={addr_index:#x}, count={count})");
         let ptr = unsafe { &*ptr };
         Ok(self.0.spot.notify(ptr, count))
@@ -137,6 +246,11 @@ impl SharedMemory {
         expected: u32,
         timeout: Option<Duration>,
     ) -> Result<WaitResult, Trap> {
+        if self.offscript_has_wait_queue() {
+            let value=self.offscript_wait(addr_index,expected as u64,false,timeout,&mut ||Ok(()))
+                .map_err(|e|e.downcast_ref::<Trap>().copied().unwrap_or(Trap::Interrupt))?;
+            return Ok(match value {0=>WaitResult::Ok,1=>WaitResult::Mismatch,_=>WaitResult::TimedOut});
+        }
         let addr = validate_atomic_addr(&self.0.def.0, addr_index, 4, 4)?;
         log::trace!(
             "memory.atomic.wait32(addr={addr_index:#x}, expected={expected}, timeout={timeout:?})"
@@ -169,6 +283,11 @@ impl SharedMemory {
         expected: u64,
         timeout: Option<Duration>,
     ) -> Result<WaitResult, Trap> {
+        if self.offscript_has_wait_queue() {
+            let value=self.offscript_wait(addr_index,expected as u64,true,timeout,&mut ||Ok(()))
+                .map_err(|e|e.downcast_ref::<Trap>().copied().unwrap_or(Trap::Interrupt))?;
+            return Ok(match value {0=>WaitResult::Ok,1=>WaitResult::Mismatch,_=>WaitResult::TimedOut});
+        }
         let addr = validate_atomic_addr(&self.0.def.0, addr_index, 8, 8)?;
         log::trace!(
             "memory.atomic.wait64(addr={addr_index:#x}, expected={expected}, timeout={timeout:?})"

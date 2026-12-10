@@ -185,6 +185,9 @@ pub enum VMGlobalKind {
     /// Flags for a component instance, stored in `VMComponentContext`.
     #[cfg(feature = "component-model")]
     ComponentFlags(wasmtime_environ::component::RuntimeComponentInstanceIndex),
+    /// An immutable i32 private to the importing instance.
+    #[cfg(feature = "gc")]
+    PrivateI32,
 }
 
 // SAFETY: the above enum is repr(C) and stores nothing else
@@ -822,6 +825,7 @@ impl Default for VMStoreContext {
     fn default() -> VMStoreContext {
         VMStoreContext {
             fuel_consumed: UnsafeCell::new(0),
+            non_collecting_depth: UnsafeCell::new(0),
             epoch_deadline: UnsafeCell::new(0),
             execution_version: 0,
             stack_limit: UnsafeCell::new(usize::MAX),

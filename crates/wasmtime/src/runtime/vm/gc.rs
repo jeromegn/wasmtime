@@ -16,6 +16,12 @@ mod gc_ref;
 mod gc_runtime;
 mod host_data;
 mod i31;
+#[cfg(feature = "gc")]
+mod weak_refs;
+#[cfg(feature = "gc-copying")]
+pub(crate) mod ephemerons;
+#[cfg(feature = "gc")]
+pub(crate) use weak_refs::{WeakRefs, WeakTarget};
 
 #[cfg(feature = "stack-switching")]
 pub use cont_ref::*;
@@ -50,18 +56,22 @@ pub struct GcStore {
     /// pooling allocator).
     pub allocation_index: GcHeapAllocationIndex,
 
+    pub(crate) traces_host_roots_without_barriers: bool,
+
     /// The actual GC heap.
     pub gc_heap: Box<dyn GcHeap>,
 
     /// The `externref` host data table for this GC heap.
     pub host_data_table: ExternRefHostDataTable,
 
+    /// Allocated only when the first WeakRef is created.
+    #[cfg(feature = "gc")]
+    pub(crate) weak_refs: Option<Box<WeakRefs>>,
+    #[cfg(feature = "gc-copying")]
+    pub(crate) ephemerons: Option<Box<ephemerons::Tables>>,
+
     /// The function-references table for this GC heap.
     pub func_ref_table: FuncRefTable,
-
-    /// The continuation references table for this GC heap.
-    #[cfg(feature = "stack-switching")]
-    pub cont_ref_table: ContRefTable,
 
     /// The total allocated bytes recorded after the last GC collection.
     /// `None` if no collection has been performed yet. Used by the
@@ -90,6 +100,10 @@ pub struct GcStoreTraceState<'a> {
     /// The backing data of `externref`s, deleted from when a GC reference is
     /// reclaimed, for example.
     pub host_data_table: &'a mut ExternRefHostDataTable,
+    #[cfg(feature = "gc")]
+    pub(crate) weak_refs: Option<&'a mut WeakRefs>,
+    #[cfg(feature = "gc-copying")]
+    pub(crate) ephemerons: Option<&'a mut ephemerons::Tables>,
     /// All known modules in this store.
     pub modules: &'a ModuleRegistry,
     /// All known host-registered types in this store.
@@ -105,18 +119,19 @@ impl GcStore {
     ) -> Self {
         let host_data_table = ExternRefHostDataTable::default();
         let func_ref_table = FuncRefTable::default();
-        #[cfg(feature = "stack-switching")]
-        let cont_ref_table = ContRefTable::default();
 
         let _ = &gc_zeal_alloc_counter;
 
         Self {
             allocation_index,
+            traces_host_roots_without_barriers: gc_heap.traces_host_roots_without_barriers(),
             gc_heap,
             host_data_table,
+            #[cfg(feature = "gc")]
+            weak_refs: None,
+            #[cfg(feature = "gc-copying")]
+            ephemerons: None,
             func_ref_table,
-            #[cfg(feature = "stack-switching")]
-            cont_ref_table,
             last_post_gc_allocated_bytes: None,
             #[cfg(gc_zeal)]
             gc_zeal_alloc_counter,
@@ -135,6 +150,18 @@ impl GcStore {
         self.gc_heap.heap_slice().len()
     }
 
+    /// Capacity needed by the last live set, including collector reserves.
+    pub fn last_post_gc_capacity_required(&self) -> usize {
+        self.gc_heap
+            .capacity_required_for_live_bytes(self.last_post_gc_allocated_bytes.unwrap_or(0))
+    }
+
+    /// Offscript: the heap capacity that `bytes` of new objects require,
+    /// with the collector's reserve (both semi-spaces for a copying heap).
+    pub fn capacity_required_for_bytes(&self, bytes: usize) -> usize {
+        self.gc_heap.capacity_required_for_live_bytes(bytes)
+    }
+
     /// Asynchronously perform garbage collection within this heap.
     pub async fn gc(
         &mut self,
@@ -144,15 +171,30 @@ impl GcStore {
         gc_host_alloc_types: &StoreGcHostAllocTypes,
         yield_fn: impl AsyncFn(),
     ) -> Result<()> {
+        // A metadata allocation failure must happen before any heap objects or
+        // roots have moved. Once initialized, these module-owned tables are
+        // immutable and shared by every Store using the module.
+        for (_, module) in modules.all_modules() {
+            module.signatures().prepare_trace_metadata()?;
+        }
         let mut trace_state = GcStoreTraceState {
             host_data_table: &mut self.host_data_table,
+            #[cfg(feature = "gc")]
+            weak_refs: self.weak_refs.as_deref_mut(),
+            #[cfg(feature = "gc-copying")]
+            ephemerons: self.ephemerons.as_deref_mut(),
             modules,
             gc_host_alloc_types,
         };
         let collection = self.gc_heap.gc(roots, &mut trace_state);
         collect_async(collection, asyncness, yield_fn).await?;
+        #[cfg(feature = "gc-copying")]
+        if let Some(tables) = self.ephemerons.as_mut() {
+            tables.after_collection(&mut *self.gc_heap)?;
+            if tables.is_empty() { self.ephemerons = None; }
+        }
         self.last_post_gc_allocated_bytes = Some({
-            let size = self.gc_heap.allocated_bytes();
+            let size = self.gc_heap.post_gc_live_bytes();
             log::trace!("After collection, GC heap's allocated bytes = {size:#x} bytes");
             size
         });
@@ -444,6 +486,10 @@ pub enum TraceInfo {
             allow(dead_code, reason = "easier not to cfg on/off")
         )]
         gc_ref_elems: bool,
+        /// Start of array elements, accounting for private author fields.
+        base_size: u32,
+        /// Trace the private author wrapper at offset 16.
+        offscript_wrapper: bool,
     },
 
     /// How to trace a struct.
@@ -459,6 +505,8 @@ impl TraceInfo {
         match gc_layout {
             GcLayout::Array(l) => TraceInfo::Array {
                 gc_ref_elems: l.elems_are_gc_refs,
+                base_size:l.base_size,
+                offscript_wrapper:l.offscript_wrapper,
             },
             GcLayout::Struct(l) => TraceInfo::Struct {
                 gc_ref_offsets: l

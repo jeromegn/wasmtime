@@ -515,6 +515,32 @@ impl Table {
         }
     }
 
+    #[cfg(feature = "gc")]
+    pub(crate) fn offscript_gc_root_slots(&self, store: &mut StoreOpaque) -> Vec<(u32, String)> {
+        if !self.ty_(store).element().is_vmgcref_type_and_points_to_object() {return Vec::new()}
+        let (table,_) = self.wasmtime_table(store, iter::empty());
+        table.gc_refs_mut().iter().enumerate().filter_map(|(slot,value)|value.as_ref().map(|value|
+            (value.as_raw_u32(),format!("table {self:?}.slot[{slot}]")))).collect()
+    }
+
+    /// Offscript: this function-reference table's elements, or `None` for
+    /// a table of another element type. Elements that a lazily initialized
+    /// table has not initialized yet are not materialized.
+    pub(crate) fn offscript_func_table<'a>(
+        &self,
+        store: &'a mut StoreOpaque,
+    ) -> Option<&'a mut vm::Table> {
+        if self.ty_(store).element().heap_type().top() != crate::HeapTopType::Func {
+            return None;
+        }
+        Some(self.wasmtime_table(store, iter::empty()).0)
+    }
+
+    /// Offscript: whether `other` is this table.
+    pub(crate) fn offscript_same(&self, other: &Table) -> bool {
+        self.instance == other.instance && self.index == other.index
+    }
+
     pub(crate) fn from_raw(instance: StoreInstanceId, index: DefinedTableIndex) -> Table {
         Table { instance, index }
     }
@@ -536,6 +562,17 @@ impl Table {
 
     pub(crate) fn comes_from_same_store(&self, store: &StoreOpaque) -> bool {
         store.id() == self.instance.store_id()
+    }
+
+    /// Private identity key for Offscript's per-store WebAssembly wrapper cache.
+    /// The key identifies the definition, including re-exported imports, and
+    /// remains stable when a linear memory grows. Never expose it to JavaScript.
+    #[doc(hidden)]
+    pub fn offscript_identity(&self, store: impl AsContext) -> usize {
+        let context = store.as_context();
+        let store = context.0;
+        assert!(self.comes_from_same_store(store));
+        store[self.instance].table_ptr(self.index).as_ptr().addr()
     }
 
     /// Returns a stable identifier for this table within its store.

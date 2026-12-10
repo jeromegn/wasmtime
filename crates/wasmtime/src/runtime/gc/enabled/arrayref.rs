@@ -266,6 +266,41 @@ impl ExactSizeIterator for RepeatN<'_> {
 }
 
 impl ArrayRef {
+    /// Copy packed i16 elements directly within the GC heap. No allocation or
+    /// collection occurs while the two object ranges are borrowed.
+    #[doc(hidden)]
+    pub fn offscript_copy_i16(&self,mut context:impl AsContextMut,target:&Rooted<ArrayRef>,source_start:u32,target_start:u32,count:u32)->Result<()> {
+        let mut store=AutoAssertNoGc::new(context.as_context_mut().0);
+        ensure!(self.field_ty(&store)?.element_type().is_i16(),"expected packed i16 source");
+        let field=target.field_ty(&store)?;ensure!(field.element_type().is_i16()&&field.mutability().is_var(),"expected mutable packed i16 target");
+        let source=self.arrayref(&store)?.unchecked_copy();let destination=target.arrayref(&store)?.unchecked_copy();
+        ensure!(u64::from(source_start)+u64::from(count)<=u64::from(source.len(&store)?)&&u64::from(target_start)+u64::from(count)<=u64::from(destination.len(&store)?),"array range out of bounds");
+        let source_offset=u64::from(source.as_gc_ref().heap_index()?.get())+u64::from(self.layout(&store)?.base_size)+u64::from(source_start)*2;
+        let target_offset=u64::from(destination.as_gc_ref().heap_index()?.get())+u64::from(target.layout(&store)?.base_size)+u64::from(target_start)*2;
+        let length=u64::from(count)*2;let heap=store.require_gc_store_mut()?.gc_heap.heap_slice_mut();
+        let start=usize::try_from(source_offset)?;let end=usize::try_from(source_offset+length)?;let destination=usize::try_from(target_offset)?;
+        ensure!(end<=heap.len()&&target_offset+length<=heap.len() as u64,"array range outside GC heap");
+        heap.copy_within(start..end,destination);Ok(())
+    }
+    /// Bulk little-endian bytes for a bounded range of a packed i16 array.
+    #[doc(hidden)]
+    pub fn offscript_i16_bytes(&self,mut context:impl AsContextMut,start:u32,count:u32)->Result<Vec<u8>> {
+        let end=start.checked_add(count).context("array range overflow")?;
+        self.with_i16_le_range(&mut context,start..end,|bytes|bytes.to_vec())
+    }
+    /// Bulk write to a mutable packed i16 array, without element boxing.
+    #[doc(hidden)]
+    pub fn offscript_write_i16_bytes(&self,mut context:impl AsContextMut,start:u32,bytes:&[u8])->Result<()> {
+        let mut store=AutoAssertNoGc::new(context.as_context_mut().0);
+        let field=self.field_ty(&store)?;ensure!(field.element_type().is_i16()&&field.mutability()==crate::Mutability::Var,"expected mutable packed i16 elements");
+        ensure!(bytes.len()%2==0,"invalid i16 byte count");
+        let layout=self.layout(&store)?;let reference=self.arrayref(&store)?.unchecked_copy();let len=reference.len(&store)?;
+        ensure!(u64::from(start)+(bytes.len()/2) as u64<=u64::from(len),"array range out of bounds");
+        let offset=layout.base_size.checked_add(start.checked_mul(2).context("array range overflow")?).context("array offset overflow")?;
+        let data=store.require_gc_store_mut()?.gc_object_data(reference.as_gc_ref())?;
+        data.slice_mut(offset,u32::try_from(bytes.len())?)?.copy_from_slice(bytes);Ok(())
+    }
+
     /// Allocate a new `array` of the given length, with every element
     /// initialized to `elem`.
     ///
@@ -595,6 +630,49 @@ impl ArrayRef {
         ))
     }
 
+    /// Synchronously allocate an `i8` array from concatenated byte slices.
+    ///
+    /// Each slice is copied directly into its final position, without an
+    /// intermediate contiguous host buffer or zero-filling the element body.
+    /// Empty slices are allowed. The combined length must fit in a `u32`.
+    /// Collection, allocation errors, resource limiter requirements and store
+    /// ownership follow [`ArrayRef::new_from_i8_slice`].
+    pub fn new_from_i8_slices(
+        mut store: impl AsContextMut,
+        allocator: &ArrayRefPre,
+        parts: &[&[u8]],
+    ) -> Result<Rooted<ArrayRef>> {
+        let len = parts.iter().try_fold(0u32, |len, bytes| {
+            let count = u32::try_from(bytes.len())?;
+            len.checked_add(count).context("i8 array length overflow")
+        })?;
+        let (mut limiter, store) = store
+            .as_context_mut()
+            .0
+            .validate_sync_resource_limiter_and_store_opaque()?;
+        vm::assert_ready(store.retry_after_gc_async(
+            limiter.as_mut(),
+            (),
+            Asyncness::No,
+            |store, ()| Self::new_from_packed_slices_inner::<false>(store, allocator, parts, len),
+        ))
+    }
+
+    /// Allocate a packed i16 array directly from its little-endian bytes.
+    /// Initialization and GC retry follow `new_from_i8_slice`.
+    pub fn new_from_i16_le_slice(
+        mut store: impl AsContextMut,
+        allocator: &ArrayRefPre,
+        bytes: &[u8],
+    ) -> Result<Rooted<ArrayRef>> {
+        let byte_len = u32::try_from(bytes.len())?;
+        ensure!(byte_len % 2 == 0, "incomplete packed i16 element");
+        let (mut limiter, store) = store.as_context_mut().0.validate_sync_resource_limiter_and_store_opaque()?;
+        vm::assert_ready(store.retry_after_gc_async(limiter.as_mut(), (), Asyncness::No, |store, ()| {
+            Self::new_from_packed_slices_inner::<true>(store, allocator, &[bytes], byte_len / 2)
+        }))
+    }
+
     /// Asynchronously allocate a new `i8` array initialized from the given
     /// bytes.
     ///
@@ -658,6 +736,17 @@ impl ArrayRef {
         allocator: &ArrayRefPre,
         elems: &[u8],
     ) -> Result<Rooted<ArrayRef>> {
+        Self::new_from_packed_slices_inner::<false>(store, allocator, &[elems], u32::try_from(elems.len())?)
+    }
+
+    /// `len` is the checked element count of the concatenated slices. Initialization cannot
+    /// collect: the new array stays unrooted only inside this no-GC guard.
+    fn new_from_packed_slices_inner<const WIDE: bool>(
+        store: &mut StoreOpaque,
+        allocator: &ArrayRefPre,
+        parts: &[&[u8]],
+        len: u32,
+    ) -> Result<Rooted<ArrayRef>> {
         assert_eq!(
             store.id(),
             allocator.store_id,
@@ -665,12 +754,11 @@ impl ArrayRef {
         );
 
         let elem_ty = allocator.ty.element_type();
-        ensure!(
-            elem_ty.is_i8(),
-            "element type mismatch: cannot initialize an array of `{elem_ty}` elements from a slice of `i8`s"
-        );
+        ensure!(if WIDE { elem_ty.is_i16() } else { elem_ty.is_i8() },
+            "element type mismatch for packed byte initialization: {elem_ty}");
+        // Both callers check the combined byte length fits u32.
+        let byte_len = if WIDE { len * 2 } else { len };
 
-        let len = u32::try_from(elems.len())?;
         let layout = allocator.layout();
 
         let arrayref = store
@@ -683,7 +771,16 @@ impl ArrayRef {
         let data = store
             .require_gc_store_mut()?
             .gc_object_data(arrayref.as_gc_ref())?;
-        let copied = data.copy_from_slice(layout.base_size, elems);
+        let copied: Result<()> = (|| {
+            let mut destination = data.slice_mut(layout.base_size, byte_len)?;
+            for part in parts {
+                let (chunk, rest) = destination.split_at_mut(part.len());
+                chunk.copy_from_slice(part);
+                destination = rest;
+            }
+            debug_assert!(destination.is_empty());
+            Ok(())
+        })();
 
         // If the copy failed then the array is not fully initialized, so we
         // must eagerly deallocate it before the next GC.
@@ -746,6 +843,96 @@ impl ArrayRef {
         let bytes = data.slice(layout.base_size, len)?;
         dst.copy_from_slice(bytes);
         Ok(())
+    }
+
+    /// Copy this `i8` array into a newly allocated host vector, without first
+    /// zero-filling a destination that will immediately be overwritten.
+    ///
+    /// As with [`ArrayRef::copy_to_i8_slice`], this checks the element type and
+    /// rooting, and panics for a different store. The GC cannot move the array
+    /// while its bytes are borrowed. The returned vector owns independent data.
+    pub fn to_i8_vec(&self, mut store: impl AsContextMut) -> Result<Vec<u8>> {
+        let len = self.len(&store)?;
+        self.to_i8_vec_range(store.as_context_mut(), 0..len)
+    }
+
+    /// Copy a checked range of an `i8` array into independent owned bytes.
+    ///
+    /// Empty ranges at the end of the array are allowed. Reversed or out-of-bounds
+    /// ranges, non-`i8` arrays, and unrooted references return errors. Panics if
+    /// this reference belongs to another store. No GC borrow escapes this call.
+    pub fn to_i8_vec_range(
+        &self,
+        mut store: impl AsContextMut,
+        range: core::ops::Range<u32>,
+    ) -> Result<Vec<u8>> {
+        let mut dst = Vec::new();
+        self.append_i8_range(&mut store, range, &mut dst)?;
+        Ok(dst)
+    }
+
+    /// Append a checked range of packed bytes directly to an owned host buffer.
+    /// Bounds, element type and rooting checks match [`Self::to_i8_vec_range`].
+    pub fn append_i8_range(
+        &self,
+        mut store: impl AsContextMut,
+        range: core::ops::Range<u32>,
+        dst: &mut Vec<u8>,
+    ) -> Result<()> {
+        self.with_i8_range(&mut store, range, |bytes| dst.extend_from_slice(bytes))
+    }
+
+    /// Borrow a checked range of packed bytes for the duration of a synchronous
+    /// read. The callback cannot run the store or retain the GC heap reference.
+    pub fn with_i8_range<R>(&self, store: impl AsContextMut, range: core::ops::Range<u32>,
+        read: impl FnOnce(&[u8]) -> R) -> Result<R> {
+        self.with_packed_range(store, range, 1, read)
+    }
+
+    /// Borrow the little-endian representation of a range of packed i16 elements.
+    pub fn with_i16_le_range<R>(&self, store: impl AsContextMut, range: core::ops::Range<u32>,
+        read: impl FnOnce(&[u8]) -> R) -> Result<R> {
+        self.with_packed_range(store, range, 2, read)
+    }
+
+    /// Borrow a byte range of an integer array's little-endian payload, including
+    /// unaligned byte views of packed words. Reference fields are inaccessible.
+    pub fn with_integer_bytes<R>(&self, store: impl AsContextMut, bytes: core::ops::Range<u32>,
+        read: impl FnOnce(&[u8]) -> R) -> Result<R> {
+        self.with_packed_range(store, bytes, 0, read)
+    }
+
+    fn with_packed_range<R>(&self, mut store: impl AsContextMut, range: core::ops::Range<u32>,
+        width: u32, read: impl FnOnce(&[u8]) -> R) -> Result<R> {
+        let mut store = AutoAssertNoGc::new(store.as_context_mut().0);
+        assert!(self.comes_from_same_store(&store), "attempted to use an array with the wrong store");
+        let layout = self.layout(&store)?;
+        let element = if width != 0 {
+            // Packed i8/i16 are the only Wasm storage types smaller than i32.
+            // The validated physical layout suffices without constructing and
+            // rooting a public ArrayType for every borrowed string.
+            ensure!(!layout.elems_are_gc_refs && layout.elem_size == width, "unexpected packed array element type");
+            width
+        } else {
+            let field = self.field_ty(&store)?;
+            match field.element_type() {
+                crate::StorageType::I8 => 1,
+                crate::StorageType::I16 => 2,
+                crate::StorageType::ValType(ValType::I32) => 4,
+                crate::StorageType::ValType(ValType::I64) => 8,
+                _ => bail!("expected integer array elements"),
+            }
+        };
+        let units = width.max(1);
+        let array = self.arrayref(&store)?.unchecked_copy();
+        let size = u64::from(array.len(&store)?) * u64::from(element);
+        ensure!(range.start <= range.end && u64::from(range.end)*u64::from(units) <= size, "packed range out of bounds");
+        let base = layout.base_size;
+        let offset = range.start.checked_mul(units).and_then(|n| base.checked_add(n))
+            .context("packed array offset overflow")?;
+        let count = (range.end - range.start).checked_mul(units).context("packed byte length overflow")?;
+        let data = store.require_gc_store_mut()?.gc_object_data(array.as_gc_ref())?;
+        Ok(read(data.slice(offset, count)?))
     }
 
     #[inline]
@@ -1022,6 +1209,51 @@ impl ArrayRef {
         );
 
         arrayref.write_elem(&mut store, &layout, field_ty.element_type(), index, value)
+    }
+
+    // Opaque host-only snapshot of possibly heterogeneous GC references.
+    // The collector scans traced slots independently of the reference heap
+    // type. No Wasm instruction can observe this private array's elements.
+    #[cfg(feature = "stack-switching")]
+    pub(crate) fn write_continuation_roots(
+        &self,
+        store: &mut AutoAssertNoGc<'_>,
+        slots: &[crate::vm::SendSyncPtr<u32>],
+    ) -> Result<()> {
+        let layout = self.layout(store)?;
+        let array = self.arrayref(store)?.unchecked_copy();
+        ensure!(self.field_ty(store)?.element_type().unpack().is_anyref()
+            && array.len(store)? as usize == slots.len(), "invalid continuation root array");
+        let reference = array.as_gc_ref();
+        let gc = store.require_gc_store_mut()?;
+        for (index, slot) in slots.iter().enumerate() {
+            let off = layout.elem_offset(index as u32).unwrap();
+            let raw = unsafe { slot.as_ptr().read() };
+            let root = VMGcRef::from_raw_u32(raw).context("missing live continuation GC root")?;
+            let mut destination = None;
+            gc.write_gc_ref(&mut destination, Some(&root))?;
+            gc.gc_object_data(reference)?.write_u32(off, destination.unwrap().as_raw_u32())?;
+            gc.gc_heap.reference_stored(reference, off);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "stack-switching")]
+    pub(crate) fn read_continuation_roots(
+        &self,
+        store: &mut AutoAssertNoGc<'_>,
+        slots: &[crate::vm::SendSyncPtr<u32>],
+    ) -> Result<()> {
+        let layout = self.layout(store)?;
+        let array = self.arrayref(store)?.unchecked_copy();
+        ensure!(array.len(store)? as usize == slots.len(), "wrong continuation root array");
+        let data = store.require_gc_store_mut()?.gc_object_data(array.as_gc_ref())?;
+        for (index, slot) in slots.iter().enumerate() {
+            let off = layout.elem_offset(index as u32).unwrap();
+            let raw = data.read_u32(off)?;
+            unsafe { slot.as_ptr().write(raw); }
+        }
+        Ok(())
     }
 
     pub(crate) fn type_index(&self, store: &StoreOpaque) -> Result<VMSharedTypeIndex> {

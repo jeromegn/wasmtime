@@ -968,9 +968,9 @@ impl Func {
         let mut store = store.as_context_mut();
         store.0.validate_sync_call()?;
 
-        self.call_impl_check_args(&mut store, params, results)?;
+        let ty = self.call_impl_check_args(&mut store, params, results)?;
 
-        unsafe { self.call_impl_do_call(&mut store, params, results) }
+        unsafe { self.call_impl_do_call(&mut store, &ty, params, results) }
     }
 
     /// Invokes this function in an "unchecked" fashion, reading parameters and
@@ -1120,10 +1120,10 @@ impl Func {
     ) -> Result<()> {
         let mut store = store.as_context_mut();
 
-        self.call_impl_check_args(&mut store, params, results)?;
+        let ty = self.call_impl_check_args(&mut store, params, results)?;
 
         let result = store
-            .on_fiber(|store| unsafe { self.call_impl_do_call(store, params, results) })
+            .on_fiber(|store| unsafe { self.call_impl_do_call(store, &ty, params, results) })
             .await??;
         Ok(result)
     }
@@ -1141,7 +1141,7 @@ impl Func {
         store: &mut StoreContextMut<'_, T>,
         params: &[Val],
         results: &mut [Val],
-    ) -> Result<()> {
+    ) -> Result<FuncType> {
         let ty = self.load_ty(store.0);
         if ty.params().len() != params.len() {
             bail!(
@@ -1166,7 +1166,7 @@ impl Func {
             }
         }
 
-        Ok(())
+        Ok(ty)
     }
 
     /// Do the actual call into Wasm.
@@ -1179,11 +1179,11 @@ impl Func {
     unsafe fn call_impl_do_call<T>(
         &self,
         store: &mut StoreContextMut<'_, T>,
+        ty: &FuncType,
         params: &[Val],
         results: &mut [Val],
     ) -> Result<()> {
         // Store the argument values into `values_vec`.
-        let ty = self.load_ty(store.0);
         let values_vec_size = params.len().max(ty.results().len());
         let mut values_vec = store.0.take_wasm_val_raw_storage();
         debug_assert!(values_vec.is_empty());
@@ -1212,6 +1212,23 @@ impl Func {
     pub(crate) fn vm_func_ref(&self, store: &StoreOpaque) -> NonNull<VMFuncRef> {
         self.store.assert_belongs_to(store.id());
         self.unsafe_func_ref.as_non_null()
+    }
+
+    /// Offscript: find the defining core instance for a store-owned function.
+    /// Host/component contexts have no core exports and return None. This cold
+    /// lookup does not execute code, enter a second store or retain a new root.
+    pub fn offscript_defining_instance(&self, mut store: impl AsContextMut) -> Option<Instance> {
+        let store=store.as_context_mut().0;
+        // vm_func_ref verifies store ownership before any pointer is read.
+        let reference=unsafe {self.vm_func_ref(store).as_ref()};
+        let context=reference.vmctx.as_non_null();
+        // SAFETY: a live VMFuncRef owns its opaque context. Only a checked core
+        // VMCONTEXT_MAGIC permits the Instance back-pointer conversion.
+        let id=unsafe {
+            if context.as_ref().magic!=wasmtime_environ::VMCONTEXT_MAGIC {return None;}
+            vm::Instance::from_vmctx(context.cast()).as_ref().id()
+        };
+        Some(Instance::from_wasmtime(id,store))
     }
 
     pub(crate) fn vmimport(&self, store: &StoreOpaque) -> VMFunctionImport {
@@ -1431,7 +1448,7 @@ impl Func {
 
         // and then we can construct the typed version of this function
         // (unsafely), which should be safe since we just did the type check above.
-        unsafe { Ok(TypedFunc::_new_unchecked(store, *self)) }
+        Ok(TypedFunc::from_checked_type(*self, ty))
     }
 
     /// Get a stable hash key for this function.
@@ -1456,6 +1473,7 @@ impl Func {
 ///
 /// The `closure` provided receives a default "caller" `VMContext` parameter it
 /// can pass to the called wasm function, if desired.
+#[inline]
 pub(crate) fn invoke_wasm_and_catch_traps<T>(
     store: &mut StoreContextMut<'_, T>,
     closure: impl FnMut(NonNull<VMContext>, Option<InterpreterRef<'_>>) -> bool,
@@ -1479,7 +1497,16 @@ pub(crate) fn invoke_wasm_and_catch_traps<T>(
     if result.is_err() {
         store.0.set_trapped();
     }
+    #[cfg(feature = "gc")]
+    let outermost = matches!(previous_runtime_state.stack_chain, VMStackChain::Absent);
     core::mem::drop(previous_runtime_state);
+    #[cfg(feature = "gc")]
+    if outermost
+        && let Some(refs) = store.0.optional_gc_store_mut().and_then(|gc| gc.weak_refs.as_mut())
+        && !refs.checkpoint
+    {
+        refs.clear_kept();
+    }
     store.0.call_hook(CallHook::ReturningFromWasm)?;
     result
 }
@@ -1516,6 +1543,7 @@ impl EntryStoreContext {
     ///   pointer that called into wasm.
     ///
     /// It also saves the different last_wasm_* values in the `VMStoreContext`.
+#[inline]
     pub fn enter_wasm<T>(
         store: &mut StoreContextMut<'_, T>,
         initial_stack_information: *mut VMCommonStackInformation,
@@ -2015,6 +2043,16 @@ pub struct Caller<'a, T: 'static> {
 }
 
 impl<T> Caller<'_, T> {
+    /// Offscript: the instance that directly called this host function.
+    /// The returned handle belongs to this caller's store.
+    pub fn offscript_instance(&self) -> Instance { self.caller }
+
+    /// Read a compiled Browser instance's private realm key, if it exports one.
+    #[cfg(feature = "std")]
+    pub fn offscript_page_realm_id(&self) -> Option<u64> {
+        self.caller.id.get(self.store.0).page_realm_id()
+    }
+
     fn sub_caller(&mut self) -> Caller<'_, T> {
         Caller {
             store: self.store.as_context_mut(),
@@ -2052,6 +2090,12 @@ impl<T> Caller<'_, T> {
         // then it probably means it was a host-created object like `Func::new`
         // which doesn't have any exports we want to return anyway.
         self.caller.get_export(&mut self.store, name)
+    }
+
+    /// Resolve a fixed host import's export once on the calling instance.
+    #[inline]
+    pub fn get_cached_export(&mut self, key: crate::instance::ExportKey) -> Option<Extern> {
+        self.caller.get_cached_export(&mut self.store, key)
     }
 
     /// Looks up an exported [`Extern`] value by a [`ModuleExport`] value.
@@ -2260,7 +2304,130 @@ impl core::fmt::Debug for HostFunc {
     }
 }
 
+#[cfg(feature = "std")]
+enum ScalarFallback {
+    Hooked,
+    NeedsCaller,
+    Panic(Box<dyn core::any::Any + Send>),
+}
+
 impl HostFunc {
+    #[cfg(feature = "std")]
+    pub(crate) unsafe fn scalar_import<T, F, S>(
+        engine: &Engine,
+        ty: FuncType,
+        fast: F,
+        slow: S,
+    ) -> Result<Self, OutOfMemory>
+    where
+        T: 'static,
+        F: Fn(Option<NonNull<VMContext>>, *mut ValRaw) -> bool + Send + Sync + 'static,
+        S: Fn(Caller<'_, T>, *mut ValRaw) -> Result<()> + Send + Sync + 'static,
+    {
+        unsafe { Self::leaf_import::<T, _, _>(engine, ty, fast, move |c,p,_| slow(c,p)) }
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) unsafe fn leaf_import<T, F, S>(
+        engine: &Engine,
+        ty: FuncType,
+        fast: F,
+        slow: S,
+    ) -> Result<Self, OutOfMemory>
+    where
+        T: 'static,
+        F: Fn(Option<NonNull<VMContext>>, *mut ValRaw) -> bool + Send + Sync + 'static,
+        S: Fn(Caller<'_, T>, *mut ValRaw, bool) -> Result<()> + Send + Sync + 'static,
+    {
+        let index = ty.type_index();
+        let state = try_new::<Box<_>>(HostFuncState {
+            func: (fast, slow),
+            _ty: ty.into_registered_type(),
+        })?;
+        // SAFETY: the registered type, closure pair and array entry agree.
+        let ctx = unsafe {
+            VMArrayCallHostFuncContext::new(Self::scalar_array_call::<T, F, S>, index, state)?
+        };
+        Ok(Self::new_raw(engine, ctx, Asyncness::No))
+    }
+
+    #[cfg(feature = "std")]
+    unsafe extern "C" fn scalar_array_call<T, F, S>(
+        callee: NonNull<VMOpaqueContext>,
+        caller: NonNull<VMContext>,
+        args: NonNull<ValRaw>,
+        _len: usize,
+    ) -> bool
+    where
+        T: 'static,
+        F: Fn(Option<NonNull<VMContext>>, *mut ValRaw) -> bool + Send + Sync + 'static,
+        S: Fn(Caller<'_, T>, *mut ValRaw, bool) -> Result<()> + Send + Sync + 'static,
+    {
+        // SAFETY: scalar_import pairs this entry with the exact (F,S) state.
+        // The adapters obey the slot layout of its registered FuncType.
+        let ctx = unsafe { VMArrayCallHostFuncContext::from_opaque(callee).as_ref() };
+        let state = unsafe { &*(ctx.host_state() as *const _ as *const HostFuncState<(F, S)>) };
+        #[cfg(feature = "call-hook")]
+        let hooked = unsafe { vm::Instance::scalar_call_has_hooks::<T>(caller) };
+        #[cfg(not(feature = "call-hook"))]
+        let hooked = false;
+
+        // A hook may interrupt before the host operation or enable protection
+        // keys. Enter the stock hook/panic protocol first in that case.
+        let fallback = if hooked {
+            ScalarFallback::Hooked
+        } else {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (state.func.0)(Some(caller), args.as_ptr()))) {
+                Ok(true) => return true,
+                Ok(false) => ScalarFallback::NeedsCaller,
+                Err(panic) => ScalarFallback::Panic(panic),
+            }
+        };
+        // SAFETY: the import and Caller were paired with T at registration.
+        unsafe { Self::scalar_fallback(caller, args, state, fallback) }
+    }
+
+    #[cold]
+    #[cfg(feature = "std")]
+    unsafe fn scalar_fallback<T, F, S>(
+        caller: NonNull<VMContext>,
+        args: NonNull<ValRaw>,
+        state: &HostFuncState<(F, S)>,
+        fallback: ScalarFallback,
+    ) -> bool
+    where
+        T: 'static,
+        F: Fn(Option<NonNull<VMContext>>, *mut ValRaw) -> bool,
+        S: Fn(Caller<'_, T>, *mut ValRaw, bool) -> Result<()>,
+    {
+        // SAFETY: same Store, calling instance and value slot as the array
+        // entry. No guest reference escaped the callerless path.
+        unsafe {
+            vm::Instance::enter_host_from_wasm(caller, |store, id| -> Result<()> {
+                match fallback {
+                    ScalarFallback::Hooked => {
+                        if (state.func.0)(None, args.as_ptr()) {
+                            return Ok(());
+                        }
+                    }
+                    ScalarFallback::Panic(panic) => std::panic::resume_unwind(panic),
+                    ScalarFallback::NeedsCaller => {}
+                }
+                let store = store.unchecked_context_mut::<T>();
+                let instance = Instance::from_wasmtime(id, store.0);
+                #[cfg(feature = "gc")]
+                let mut scope = crate::RootScope::new(store);
+                #[cfg(not(feature = "gc"))]
+                let mut scope = store;
+                let caller = Caller {
+                    caller: instance,
+                    store: scope.as_context_mut(),
+                };
+                (state.func.1)(caller, args.as_ptr(), matches!(fallback, ScalarFallback::Hooked))
+            })
+        }
+    }
+
     /// Requires that the signature in `ctx` is already registered
     /// within `Engine`, which is done by [`Self::vmctx_sync`] and
     /// [`Self::vmctx_async`].
@@ -2755,7 +2922,7 @@ impl HostFunc {
     }
 
     /// Same as [`HostFunc::to_func`], different ownership.
-    unsafe fn into_func(self, store: &mut StoreOpaque) -> Result<Func, OutOfMemory> {
+    pub(crate) unsafe fn into_func(self, store: &mut StoreOpaque) -> Result<Func, OutOfMemory> {
         self.validate_store(store);
 
         // This function could be called by a guest at any time, and it requires

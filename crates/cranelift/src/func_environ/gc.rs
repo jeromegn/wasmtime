@@ -44,6 +44,22 @@ pub trait GcCompiler {
         len: ir::Value,
     ) -> WasmResult<ir::Value>;
 
+    /// Offscript: `alloc_uninit_array`, plus the new array's native address
+    /// when this collector has it at hand (its inline allocation does). The
+    /// array is then known to be non-null, exactly `len` elements long and
+    /// inside the GC heap, so its initialization needs no null, bounds or
+    /// heap-range checks; the address stays valid until the next safepoint.
+    fn alloc_uninit_array_raw(
+        &mut self,
+        func_env: &mut FuncEnvironment<'_>,
+        builder: &mut FunctionBuilder<'_>,
+        array_type_index: TypeIndex,
+        len: ir::Value,
+    ) -> WasmResult<(ir::Value, Option<ir::Value>)> {
+        let array = self.alloc_uninit_array(func_env, builder, array_type_index, len)?;
+        Ok((array, None))
+    }
+
     /// Emit code to allocate a new struct.
     ///
     /// The struct should be of the given type and its fields initialized to the
@@ -200,7 +216,14 @@ pub fn gc_compiler(func_env: &mut FuncEnvironment<'_>) -> WasmResult<Box<dyn GcC
 
         Some(Collector::Null) => Ok(Box::new(null::NullCompiler::default())),
 
-        Some(Collector::Copying) => Ok(Box::new(copying::CopyingCompiler::default())),
+        // Offscript: the mark-compact collector allocates and lays out
+        // objects as the copying collector does, without barriers.
+        // Offscript: the mark-compact and generational collectors allocate
+        // and lay out objects as the copying collector does; the generational
+        // one adds a card mark to heap reference stores (`write_field_at_addr`).
+        Some(Collector::Copying | Collector::MarkCompact | Collector::Generational) => {
+            Ok(Box::new(copying::CopyingCompiler::default()))
+        }
 
         None => Err(wasm_unsupported!(
             "support for GC types disabled at configuration time"
@@ -537,6 +560,297 @@ fn write_func_ref_at_addr(
     Ok(())
 }
 
+/// Offscript: the generational collector's biased card table
+/// (`VMCopyingHeapData::card_table_biased`).
+fn load_biased_card_table(
+    func_env: &mut FuncEnvironment<'_>,
+    builder: &mut FunctionBuilder<'_>,
+) -> ir::Value {
+    let vmctx = func_env.vmctx_val(&mut builder.cursor());
+    let heap_data = func_env
+        .alias_regions
+        .vmctx()
+        .gc_heap_data()
+        .load(&mut builder.cursor(), vmctx);
+    func_env
+        .alias_regions
+        .vm_copying_heap_data()
+        .card_table_biased()
+        .load(&mut builder.cursor(), heap_data)
+}
+
+/// Offscript: the generational collector's write barrier. Mark the card of
+/// the GC heap slot at the native address `field_addr`, into which a reference
+/// was just stored: `card_table_biased[field_addr >> CARD_SHIFT] = 1`, which
+/// is the card table's entry for the slot's heap index. The store came first,
+/// so the slot is inside the heap, whose indices are 32-bit, and the card
+/// table covers that whole index space. No branch.
+fn emit_card_mark(
+    func_env: &mut FuncEnvironment<'_>,
+    builder: &mut FunctionBuilder<'_>,
+    field_addr: ir::Value,
+) -> WasmResult<ir::Inst> {
+    let card = builder
+        .ins()
+        .ushr_imm_u(field_addr, i64::from(wasmtime_environ::copying::CARD_SHIFT));
+    let table = load_biased_card_table(func_env, builder);
+    let address = builder.ins().iadd(table, card);
+    let dirty = builder.ins().iconst(ir::types::I8, 1);
+    let region = func_env.alias_regions.gc_card_table_region(builder.func);
+    let store = builder.ins().store(
+        ir::MemFlagsData::trusted().with_alias_region(Some(region)),
+        dirty,
+        address,
+        0,
+    );
+    Ok(store)
+}
+
+/// Offscript: the generational collector's barrier for a bulk copy of
+/// references (`array.copy` as `memmove`): mark the cards of the `len` bytes
+/// from the native address `addr` in the GC heap, one store per card.
+pub(crate) fn emit_card_range_mark(
+    func_env: &mut FuncEnvironment<'_>,
+    builder: &mut FunctionBuilder<'_>,
+    addr: ir::Value,
+    len: ir::Value,
+) -> WasmResult<()> {
+    use wasmtime_environ::copying::{CARD_SHIFT, CARD_SIZE};
+    let pointer_type = func_env.pointer_type();
+    let end = builder.ins().iadd(addr, len);
+    let first = builder.ins().ushr_imm_u(addr, i64::from(CARD_SHIFT));
+    let end = builder.ins().iadd_imm(end, i64::from(CARD_SIZE - 1));
+    let end_card = builder.ins().ushr_imm_u(end, i64::from(CARD_SHIFT));
+    let table = load_biased_card_table(func_env, builder);
+    let region = func_env.alias_regions.gc_card_table_region(builder.func);
+
+    let head = builder.create_block();
+    let body = builder.create_block();
+    let done = builder.create_block();
+    let card = builder.append_block_param(head, pointer_type);
+    builder.ins().jump(head, &[first.into()]);
+    builder.switch_to_block(head);
+    let more = builder
+        .ins()
+        .icmp(ir::condcodes::IntCC::UnsignedLessThan, card, end_card);
+    builder.ins().brif(more, body, &[], done, &[]);
+    builder.switch_to_block(body);
+    builder.seal_block(body);
+    let address = builder.ins().iadd(table, card);
+    let dirty = builder.ins().iconst(ir::types::I8, 1);
+    builder.ins().store(
+        ir::MemFlagsData::trusted().with_alias_region(Some(region)),
+        dirty,
+        address,
+        0,
+    );
+    let next = builder.ins().iadd_imm(card, 1);
+    builder.ins().jump(head, &[next.into()]);
+    builder.seal_block(head);
+    builder.switch_to_block(done);
+    builder.seal_block(done);
+    Ok(())
+}
+
+/// Offscript: whether a reference that compiled code stores into a GC object
+/// is statically never a GC heap reference, so that the generational
+/// collector's card mark can be left out: a minor collection only follows
+/// heap references (`is_young` rejects null and every value with a
+/// `VMGcRef::NOT_IN_HEAP_BITS` bit) from the old space's marked cards, and a
+/// card left clean by such a store is one that no reference of interest was
+/// stored into.
+///
+/// That holds for the bottom types (always null) and `i31ref`, for a constant
+/// that is null or has a not-in-heap bit (a heap index is never a
+/// compile-time constant, but this does not rely on it), and for an `or` with
+/// such a constant (`ref.i31`, a small-integer immediate).
+fn offscript_never_heap_reference(
+    builder: &FunctionBuilder<'_>,
+    ty: WasmRefType,
+    value: ir::Value,
+) -> bool {
+    const NOT_IN_HEAP_BITS: u32 = I31_DISCRIMINANT | wasmtime_environ::SMALL_INTEGER_TAG;
+    if matches!(
+        ty.heap_type,
+        WasmHeapType::I31 | WasmHeapType::None | WasmHeapType::NoExtern | WasmHeapType::NoExn
+    ) {
+        return true;
+    }
+    let func = &builder.func;
+    let constant = |value: ir::Value| crate::bounds_checks::constant_u32(func, value);
+    let value = func.dfg.resolve_aliases(value);
+    if let Some(bits) = constant(value) {
+        return bits == 0 || bits & NOT_IN_HEAP_BITS != 0;
+    }
+    match func.dfg.value_def(value).inst().map(|inst| func.dfg.insts[inst]) {
+        Some(ir::InstructionData::Binary {
+            opcode: ir::Opcode::Bor,
+            args,
+        }) => args
+            .iter()
+            .any(|&arg| constant(arg).is_some_and(|bits| bits & NOT_IN_HEAP_BITS != 0)),
+        _ => false,
+    }
+}
+
+/// Offscript: whether a fresh array's initialization (`array.new`,
+/// `array.new_default`, `array.new_fixed`) stores through the address that
+/// its inline allocation computed, without the null, bounds and heap-range
+/// checks of a general access (`OFFSCRIPT_FRESH_ARRAY_INIT=0` restores
+/// them, for measurement).
+fn offscript_fresh_array_init() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OFFSCRIPT_FRESH_ARRAY_INIT").as_deref() != Ok("0"))
+}
+
+/// Offscript: fill the `len` elements of an array that was just allocated
+/// at native address `object` with `elem`. This is `translate_entity_fill`'s
+/// work (through `emit_raw_array_or_table_fill`) without its checks: the
+/// array is not null, exactly `len` elements long, and its allocation placed
+/// it inside the GC heap (the inline path checked the bump region's end, the
+/// libcall returned a valid object), so neither the bounds check (with its
+/// null check and length load) nor the defensive heap-range check can fail.
+/// The fill itself is the same: `memset` (inline zero words for at most 128
+/// bytes) when the value is a repeated byte, otherwise a loop of
+/// initializing stores; funcref arrays keep `emit_raw_array_or_table_fill`
+/// (their value is interned once, by a libcall).
+fn fill_fresh_array(
+    func_env: &mut FuncEnvironment<'_>,
+    builder: &mut FunctionBuilder<'_>,
+    array: ir::Value,
+    ty: ModuleInternedTypeIndex,
+    object: ir::Value,
+    elem: ir::Value,
+    len: ir::Value,
+) -> WasmResult<()> {
+    let (base_size, elem_size) = {
+        let layout = func_env.array_layout(ty)?;
+        (layout.base_size, layout.elem_size)
+    };
+    let pointer_type = func_env.pointer_type();
+    let elems = builder.ins().iadd_imm_s(object, i64::from(base_size));
+    let len = uextend_i32_to_pointer_type(builder, pointer_type, len);
+    let entity = CheckedEntity::Array {
+        array,
+        ty,
+        initialized: false,
+    };
+    let elem_ty = func_env.types.unwrap_array(ty)?.0.element_type;
+    if let WasmStorageType::Val(WasmValType::Ref(r)) = elem_ty
+        && r.heap_type.top() == WasmHeapTopType::Func
+    {
+        return func_env.emit_raw_array_or_table_fill(builder, entity, elems, elem, len);
+    }
+    let byte_len = builder.ins().imul_imm_s(len, i64::from(elem_size));
+    let access = GcAccess::ArrayElements { ty };
+
+    if entity.allows_memset(func_env)
+        && let Some(byte) = func_env.fill_value_as_memset(builder, elem_ty, elem)
+    {
+        let zero = matches!(crate::bounds_checks::constant_u32(&builder.func, byte), Some(0));
+        if !(zero && super::offscript_inline_zero_fill() && base_size % 8 == 0) {
+            return func_env.raw_bulk_memory_operation(
+                builder,
+                super::BulkOp::MemoryFill {
+                    dst: elems,
+                    val: byte,
+                    len: byte_len,
+                },
+            );
+        }
+        // As `emit_raw_array_or_table_fill`: up to 128 bytes of zeros as
+        // 8-byte words (the object's size is a multiple of 8 and its
+        // elements start on one, so the last word stays inside it), more
+        // through the libcall.
+        const INLINE_ZERO_MAX_BYTES: i64 = 128;
+        let region = func_env
+            .alias_regions
+            .gc_access_region(builder.func, func_env.types, access);
+        let flags = ir::MemFlagsData::trusted()
+            .with_endianness(ir::Endianness::Little)
+            .with_alias_region(Some(region));
+        let current_block = builder.current_block().unwrap();
+        let small_block = builder.create_block();
+        let loop_block = builder.create_block();
+        let libcall_block = builder.create_block();
+        let continue_block = builder.create_block();
+        builder.ensure_inserted_block();
+        builder.insert_block_after(small_block, current_block);
+        builder.insert_block_after(loop_block, small_block);
+        builder.insert_block_after(libcall_block, loop_block);
+        builder.insert_block_after(continue_block, libcall_block);
+        builder.set_cold_block(libcall_block);
+        let small = builder.ins().icmp_imm_u(
+            IntCC::UnsignedLessThanOrEqual,
+            byte_len,
+            INLINE_ZERO_MAX_BYTES,
+        );
+        builder.ins().brif(small, small_block, &[], libcall_block, &[]);
+
+        builder.switch_to_block(small_block);
+        builder.seal_block(small_block);
+        let end = builder.ins().iadd(elems, byte_len);
+        let empty = builder.ins().icmp_imm_s(IntCC::Equal, byte_len, 0);
+        builder
+            .ins()
+            .brif(empty, continue_block, &[], loop_block, &[elems.into()]);
+
+        builder.switch_to_block(loop_block);
+        let word = builder.append_block_param(loop_block, pointer_type);
+        let zero = builder.ins().iconst(ir::types::I64, 0);
+        builder.ins().store(flags, zero, word, 0);
+        let next = builder.ins().iadd_imm_s(word, 8);
+        let more = builder.ins().icmp(IntCC::UnsignedLessThan, next, end);
+        builder
+            .ins()
+            .brif(more, loop_block, &[next.into()], continue_block, &[]);
+
+        builder.switch_to_block(libcall_block);
+        builder.seal_block(libcall_block);
+        func_env.raw_bulk_memory_operation(
+            builder,
+            super::BulkOp::MemoryFill {
+                dst: elems,
+                val: byte,
+                len: byte_len,
+            },
+        )?;
+        builder.ins().jump(continue_block, &[]);
+
+        builder.switch_to_block(continue_block);
+        builder.seal_block(loop_block);
+        builder.seal_block(continue_block);
+        return Ok(());
+    }
+
+    // One initializing store per element (no barrier: the array is new).
+    let current_block = builder.current_block().unwrap();
+    let loop_block = builder.create_block();
+    let continue_block = builder.create_block();
+    builder.ensure_inserted_block();
+    builder.insert_block_after(loop_block, current_block);
+    builder.insert_block_after(continue_block, loop_block);
+    let end = builder.ins().iadd(elems, byte_len);
+    let empty = builder.ins().icmp_imm_s(IntCC::Equal, len, 0);
+    builder
+        .ins()
+        .brif(empty, continue_block, &[], loop_block, &[elems.into()]);
+
+    builder.switch_to_block(loop_block);
+    let elem_addr = builder.append_block_param(loop_block, pointer_type);
+    init_field_at_addr(func_env, builder, elem_ty, elem_addr, access, elem)?;
+    let next = builder.ins().iadd_imm_s(elem_addr, i64::from(elem_size));
+    let done = builder.ins().icmp(IntCC::Equal, next, end);
+    builder
+        .ins()
+        .brif(done, continue_block, &[], loop_block, &[next.into()]);
+
+    builder.switch_to_block(continue_block);
+    builder.seal_block(loop_block);
+    builder.seal_block(continue_block);
+    Ok(())
+}
+
 pub fn init_field_at_addr(
     func_env: &mut FuncEnvironment<'_>,
     builder: &mut FunctionBuilder<'_>,
@@ -551,6 +865,20 @@ pub fn init_field_at_addr(
 pub fn write_field_at_addr(
     func_env: &mut FuncEnvironment<'_>,
     builder: &mut FunctionBuilder<'_>,
+    field_ty: WasmStorageType,
+    field_addr: ir::Value,
+    access: GcAccess,
+    new_val: ir::Value,
+) -> WasmResult<()> {
+    write_field_of(func_env, builder, None, field_ty, field_addr, access, new_val)
+}
+
+/// `write_field_at_addr` into a field of `object`, when the caller knows the
+/// object (Offscript: for `elide_fresh_card_marks`).
+fn write_field_of(
+    func_env: &mut FuncEnvironment<'_>,
+    builder: &mut FunctionBuilder<'_>,
+    object: Option<ir::Value>,
     field_ty: WasmStorageType,
     field_addr: ir::Value,
     access: GcAccess,
@@ -576,6 +904,14 @@ pub fn write_field_at_addr(
                 gc_compiler(func_env)?.translate_write_gc_reference(
                     func_env, builder, r, field_addr, new_val, flags,
                 )?;
+                if func_env.tunables.collector == Some(Collector::Generational)
+                    && !offscript_never_heap_reference(builder, r, new_val)
+                {
+                    let store = emit_card_mark(func_env, builder, field_addr)?;
+                    if let Some(object) = object {
+                        func_env.stacks.array_lengths.card_marks.push((store, object));
+                    }
+                }
             }
             WasmHeapTopType::Cont => {
                 write_cont_ref_at_addr(func_env, builder, r, flags, field_addr, new_val)
@@ -598,6 +934,82 @@ pub fn translate_struct_new(
     struct_type_index: TypeIndex,
     fields: &[ir::Value],
 ) -> WasmResult<ir::Value> {
+    // Offscript: a Number that is a small integer is created as an
+    // immediate (`wasmtime_environ::offscript_small_integers`), so that
+    // equal small integers are always the same reference. The value must
+    // convert to an `i32` and back to the same bits, which excludes
+    // fractions, NaN and -0, and lie in the immediate range.
+    let interned = func_env.module.types[struct_type_index].unwrap_module_type_index();
+    if wasmtime_environ::offscript_small_integers()
+        && wasmtime_environ::offscript_is_number_type(&func_env.types[interned])
+    {
+        let bias = i64::from(wasmtime_environ::SMALL_INTEGER_BIAS);
+        let value = fields[0];
+        // A value just converted from an `i32` is that integer: only the
+        // range is in question.
+        let source = match builder.func.dfg.value_def(value) {
+            ir::ValueDef::Result(inst, 0) => match builder.func.dfg.insts[inst] {
+                ir::InstructionData::Unary { opcode, arg }
+                    if builder.func.dfg.value_type(arg) == ir::types::I32
+                        && matches!(opcode, ir::Opcode::FcvtFromSint | ir::Opcode::FcvtFromUint) =>
+                {
+                    Some((arg, opcode == ir::Opcode::FcvtFromSint))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let (integer, immediate) = match source {
+            Some((integer, true)) => {
+                let biased = builder.ins().iadd_imm_s(integer, bias);
+                let in_range = builder
+                    .ins()
+                    .icmp_imm_u(ir::condcodes::IntCC::UnsignedLessThan, biased, 2 * bias);
+                (integer, in_range)
+            }
+            Some((integer, false)) => {
+                let in_range = builder
+                    .ins()
+                    .icmp_imm_u(ir::condcodes::IntCC::UnsignedLessThan, integer, bias);
+                (integer, in_range)
+            }
+            None => {
+                let integer = builder.ins().fcvt_to_sint_sat(ir::types::I32, value);
+                let back = builder.ins().fcvt_from_sint(ir::types::F64, integer);
+                let back_bits = builder.ins().bitcast(ir::types::I64, ir::MemFlagsData::new(), back);
+                let bits = builder.ins().bitcast(ir::types::I64, ir::MemFlagsData::new(), value);
+                let exact = builder.ins().icmp(ir::condcodes::IntCC::Equal, back_bits, bits);
+                let biased = builder.ins().iadd_imm_s(integer, bias);
+                let in_range = builder
+                    .ins()
+                    .icmp_imm_u(ir::condcodes::IntCC::UnsignedLessThan, biased, 2 * bias);
+                (integer, builder.ins().band(exact, in_range))
+            }
+        };
+        let immediate_block = builder.create_block();
+        let boxed_block = builder.create_block();
+        let continue_block = builder.create_block();
+        builder.ins().brif(immediate, immediate_block, &[], boxed_block, &[]);
+
+        builder.switch_to_block(immediate_block);
+        builder.seal_block(immediate_block);
+        let shifted = builder.ins().ishl_imm_u(integer, 2);
+        let tagged = builder
+            .ins()
+            .bor_imm_u(shifted, i64::from(wasmtime_environ::SMALL_INTEGER_TAG));
+        builder.ins().jump(continue_block, &[tagged.into()]);
+
+        builder.switch_to_block(boxed_block);
+        builder.seal_block(boxed_block);
+        let boxed = gc_compiler(func_env)?.alloc_struct(func_env, builder, struct_type_index, &fields)?;
+        builder.ins().jump(continue_block, &[boxed.into()]);
+
+        builder.switch_to_block(continue_block);
+        builder.seal_block(continue_block);
+        let result = builder.append_block_param(continue_block, ir::types::I32);
+        builder.declare_value_needs_stack_map(result);
+        return Ok(result);
+    }
     gc_compiler(func_env)?.alloc_struct(func_env, builder, struct_type_index, &fields)
 }
 
@@ -661,15 +1073,69 @@ pub fn translate_struct_get(
         "translate_struct_get({struct_type_index:?}, {field_index:?}, {struct_ref:?}, {extension:?})"
     );
 
-    // TODO: If we know we have a `(ref $my_struct)` here, instead of maybe a
-    // `(ref null $my_struct)`, we could omit the `trapz`. But plumbing that
-    // type info from `wasmparser` and through to here is a bit funky.
-    func_env.trapz(builder, struct_ref, crate::TRAP_NULL_REFERENCE);
-
-    emit_gc_kind_assert(func_env, builder, struct_ref, VMGcKind::StructRef);
+    // Offscript: no `trapz` when the reference is known not to be null
+    // (`offscript_gc_access`).
+    trap_null_access(func_env, builder, struct_ref);
 
     let field_index = usize::try_from(field_index).unwrap();
     let interned_type_index = func_env.module.types[struct_type_index].unwrap_module_type_index();
+
+    // Offscript: an immediate Number's value is its payload, not a field
+    // in the heap (`wasmtime_environ::offscript_small_integers`).
+    if wasmtime_environ::offscript_small_integers()
+        && wasmtime_environ::offscript_is_number_type(&func_env.types[interned_type_index])
+    {
+        let immediate_block = builder.create_block();
+        let boxed_block = builder.create_block();
+        let continue_block = builder.create_block();
+        // The reference is of the Number type: bit 1 alone tells the forms
+        // apart.
+        let is_immediate = builder
+            .ins()
+            .band_imm_u(struct_ref, i64::from(wasmtime_environ::SMALL_INTEGER_TAG));
+        builder.ins().brif(is_immediate, immediate_block, &[], boxed_block, &[]);
+
+        builder.switch_to_block(immediate_block);
+        builder.seal_block(immediate_block);
+        let integer = builder.ins().sshr_imm_u(struct_ref, 2);
+        let value = builder.ins().fcvt_from_sint(ir::types::F64, integer);
+        builder.ins().jump(continue_block, &[value.into()]);
+
+        builder.switch_to_block(boxed_block);
+        builder.seal_block(boxed_block);
+        let struct_layout = func_env.struct_or_exn_layout(interned_type_index);
+        let struct_size = struct_layout.size;
+        let field_offset = struct_layout.fields[field_index].offset;
+        let field_ty = func_env.types.unwrap_struct(interned_type_index)?.fields[field_index];
+        let field_size = wasmtime_environ::byte_size_of_wasm_ty_in_gc_heap(&field_ty.element_type);
+        let field_addr = func_env.prepare_gc_ref_access(
+            builder,
+            struct_ref,
+            BoundsCheck::StaticObjectField {
+                offset: field_offset,
+                access_size: u8::try_from(field_size).unwrap(),
+                object_size: struct_size,
+            },
+        );
+        let value = read_field_at_addr(
+            func_env,
+            builder,
+            field_ty.element_type,
+            field_addr,
+            GcAccess::StructField {
+                ty: interned_type_index,
+                field: u32::try_from(field_index).unwrap(),
+            },
+            extension,
+        )?;
+        builder.ins().jump(continue_block, &[value.into()]);
+
+        builder.switch_to_block(continue_block);
+        builder.seal_block(continue_block);
+        return Ok(builder.append_block_param(continue_block, ir::types::F64));
+    }
+
+    emit_gc_kind_assert(func_env, builder, struct_ref, VMGcKind::StructRef);
 
     let struct_layout = func_env.struct_or_exn_layout(interned_type_index);
     let struct_size = struct_layout.size;
@@ -716,8 +1182,8 @@ pub fn translate_struct_set(
         "translate_struct_set({struct_type_index:?}, {field_index:?}, struct_ref: {struct_ref:?}, new_val: {new_val:?})"
     );
 
-    // TODO: See comment in `translate_struct_get` about the `trapz`.
-    func_env.trapz(builder, struct_ref, crate::TRAP_NULL_REFERENCE);
+    // Offscript: see `translate_struct_get` about the `trapz`.
+    trap_null_access(func_env, builder, struct_ref);
 
     emit_gc_kind_assert(func_env, builder, struct_ref, VMGcKind::StructRef);
 
@@ -742,9 +1208,10 @@ pub fn translate_struct_set(
         },
     );
 
-    write_field_at_addr(
+    write_field_of(
         func_env,
         builder,
+        Some(struct_ref),
         field_ty.element_type,
         field_addr,
         GcAccess::StructField {
@@ -933,21 +1400,28 @@ pub fn translate_array_new(
         .array_new_per_element;
     let fuel = func_env.pre_translate_bulk_op(builder, len, cost);
 
-    let result =
-        gc_compiler(func_env)?.alloc_uninit_array(func_env, builder, array_type_index, len)?;
-    let zero = builder.ins().iconst(ir::types::I32, 0);
+    let (result, object) =
+        gc_compiler(func_env)?.alloc_uninit_array_raw(func_env, builder, array_type_index, len)?;
     let ty = func_env.module.types[array_type_index].unwrap_module_type_index();
-    func_env.translate_entity_fill(
-        builder,
-        CheckedEntity::Array {
-            array: result,
-            ty,
-            initialized: false,
-        },
-        zero,
-        elem,
-        len,
-    )?;
+    match object {
+        Some(object) if offscript_fresh_array_init() => {
+            fill_fresh_array(func_env, builder, result, ty, object, elem, len)?;
+        }
+        _ => {
+            let zero = builder.ins().iconst(ir::types::I32, 0);
+            func_env.translate_entity_fill(
+                builder,
+                CheckedEntity::Array {
+                    array: result,
+                    ty,
+                    initialized: false,
+                },
+                zero,
+                elem,
+                len,
+            )?;
+        }
+    }
     func_env.post_translate_bulk_op(builder, fuel)?;
     log::trace!("translate_array_new(..) -> {result:?}");
     Ok(result)
@@ -969,22 +1443,29 @@ pub fn translate_array_new_default(
 
     let interned_ty = func_env.module.types[array_type_index].unwrap_module_type_index();
     let array_ty = func_env.types.unwrap_array(interned_ty)?;
-    let result =
-        gc_compiler(func_env)?.alloc_uninit_array(func_env, builder, array_type_index, len)?;
+    let (result, object) =
+        gc_compiler(func_env)?.alloc_uninit_array_raw(func_env, builder, array_type_index, len)?;
     log::trace!("translate_array_new_default(..) -> {result:?}");
     let elem = default_value(&mut builder.cursor(), func_env, &array_ty.0.element_type);
-    let zero = builder.ins().iconst(ir::types::I32, 0);
-    func_env.translate_entity_fill(
-        builder,
-        CheckedEntity::Array {
-            array: result,
-            ty: interned_ty,
-            initialized: false,
-        },
-        zero,
-        elem,
-        len,
-    )?;
+    match object {
+        Some(object) if offscript_fresh_array_init() => {
+            fill_fresh_array(func_env, builder, result, interned_ty, object, elem, len)?;
+        }
+        _ => {
+            let zero = builder.ins().iconst(ir::types::I32, 0);
+            func_env.translate_entity_fill(
+                builder,
+                CheckedEntity::Array {
+                    array: result,
+                    ty: interned_ty,
+                    initialized: false,
+                },
+                zero,
+                elem,
+                len,
+            )?;
+        }
+    }
     func_env.post_translate_bulk_op(builder, fuel)?;
     Ok(result)
 }
@@ -999,17 +1480,39 @@ pub fn translate_array_new_fixed(
     let len = builder
         .ins()
         .iconst(ir::types::I32, i64::try_from(elems.len()).unwrap());
-    let result =
-        gc_compiler(func_env)?.alloc_uninit_array(func_env, builder, array_type_index, len)?;
+    let (result, object) =
+        gc_compiler(func_env)?.alloc_uninit_array_raw(func_env, builder, array_type_index, len)?;
     log::trace!("translate_array_new_fixed(..) -> {result:?}");
     let ty = func_env.module.types[array_type_index].unwrap_module_type_index();
     let array_ty = func_env.types.unwrap_array(ty)?;
+    // Offscript: the elements of the fresh array are at constant offsets
+    // from the address its allocation computed, all in bounds. A funcref
+    // element's interning is a libcall, so those keep the checked path.
+    let is_funcref = matches!(
+        array_ty.0.element_type,
+        WasmStorageType::Val(WasmValType::Ref(r)) if r.heap_type.top() == WasmHeapTopType::Func
+    );
+    let object = object.filter(|_| offscript_fresh_array_init() && !is_funcref);
+    let (elem_size, base_size) = {
+        let layout = func_env.array_layout(ty)?;
+        (layout.elem_size, layout.base_size)
+    };
 
     for (i, elem) in elems.iter().enumerate() {
-        let index = builder
-            .ins()
-            .iconst(ir::types::I32, i64::try_from(i).unwrap());
-        let addr = array_elem_addr(func_env, builder, ty, result, index)?;
+        let addr = match object {
+            Some(object) => {
+                let offset = u64::from(base_size) + u64::try_from(i).unwrap() * u64::from(elem_size);
+                builder
+                    .ins()
+                    .iadd_imm_s(object, i64::try_from(offset).unwrap())
+            }
+            None => {
+                let index = builder
+                    .ins()
+                    .iconst(ir::types::I32, i64::try_from(i).unwrap());
+                array_elem_addr(func_env, builder, ty, result, index)?
+            }
+        };
         gc_compiler(func_env)?.init_field(
             func_env,
             builder,
@@ -1029,7 +1532,8 @@ pub fn translate_array_len(
 ) -> WasmResult<ir::Value> {
     log::trace!("translate_array_len({array_ref:?})");
 
-    func_env.trapz(builder, array_ref, crate::TRAP_NULL_REFERENCE);
+    // Offscript: see `translate_struct_get` about the `trapz`.
+    trap_null_access(func_env, builder, array_ref);
 
     let len_offset = gc_compiler(func_env)?.layouts().array_length_field_offset();
     let len_field = func_env.prepare_gc_ref_access(
@@ -1046,8 +1550,394 @@ pub fn translate_array_len(
         .gc_memflags(&mut builder.func, GcAccess::ArrayLength)
         .with_readonly();
     let result = builder.ins().load(ir::types::I32, flags, len_field, 0);
+    if let Some(header) = func_env.stacks.array_lengths.param_header(array_ref) {
+        let load = builder.func.dfg.value_def(result).unwrap_inst();
+        func_env.stacks.array_lengths.loads.push((header, array_ref, load));
+    }
     log::trace!("translate_array_len(..) -> {result:?}");
     Ok(result)
+}
+
+/// Offscript: what `hoist_loop_array_lengths` needs, gathered while a
+/// function is translated. Empty unless the function has loops that read an
+/// array-typed local.
+#[derive(Default)]
+pub(crate) struct LoopArrayLengths {
+    /// Each reachable Wasm loop's header and its preheader, the block whose
+    /// `jump` enters the loop (no other block outside the loop branches to
+    /// its header), with the number of blocks created while the loop was
+    /// translated (its body, nested loops and exits; `u32::MAX` until its
+    /// `end`).
+    preheaders: std::collections::HashMap<ir::Block, (ir::Block, u32)>,
+    /// Loop-header parameters that `local.get` returned for a local whose
+    /// type is a subtype of `(ref null array)`, with their header.
+    params: std::collections::HashMap<ir::Value, ir::Block>,
+    /// The array length loads of such parameters: header, reference, load.
+    loads: Vec<(ir::Block, ir::Value, ir::Inst)>,
+    /// Offscript: the generational collector's card marks of `struct.set`
+    /// and `array.set` (the card's store and the object stored into), for
+    /// `elide_fresh_card_marks`.
+    card_marks: Vec<(ir::Inst, ir::Value)>,
+    /// Offscript: objects allocated inline under the generational
+    /// collector, with the block that defines each (its allocation's merge
+    /// block, of which the reference is a parameter).
+    fresh: std::collections::HashMap<ir::Value, ir::Block>,
+}
+
+impl LoopArrayLengths {
+    pub(crate) fn clear(&mut self) {
+        self.preheaders.clear();
+        self.params.clear();
+        self.loads.clear();
+        self.card_marks.clear();
+        self.fresh.clear();
+    }
+
+    /// Offscript: record an inline allocation's result (see `fresh`).
+    pub(crate) fn record_fresh(&mut self, gc_ref: ir::Value, block: ir::Block) {
+        if offscript_elide_fresh_card_marks() {
+            self.fresh.insert(gc_ref, block);
+        }
+    }
+
+    pub(crate) fn record_loop(&mut self, header: ir::Block, preheader: ir::Block, blocks: usize) {
+        if offscript_hoist_array_lengths() {
+            // Until the loop's `end`, `u32::MAX - blocks` (the count is
+            // `blocks_at_end - blocks_now`).
+            let start = u32::try_from(blocks).unwrap_or(u32::MAX);
+            self.preheaders.insert(header, (preheader, u32::MAX - start));
+        }
+    }
+
+    pub(crate) fn end_loop(&mut self, header: ir::Block, blocks: usize) {
+        if let Some((_, size)) = self.preheaders.get_mut(&header) {
+            let start = u32::MAX - *size;
+            *size = u32::try_from(blocks).unwrap_or(u32::MAX).saturating_sub(start);
+        }
+    }
+
+    pub(crate) fn is_loop_header(&self, block: ir::Block) -> bool {
+        !self.preheaders.is_empty() && self.preheaders.contains_key(&block)
+    }
+
+    pub(crate) fn record_param(&mut self, param: ir::Value, header: ir::Block) {
+        self.params.insert(param, header);
+    }
+
+    fn param_header(&self, value: ir::Value) -> Option<ir::Block> {
+        if self.params.is_empty() {
+            return None;
+        }
+        self.params.get(&value).copied()
+    }
+}
+
+/// Offscript: whether loop-invariant array lengths are loaded once before
+/// the loop (`hoist_loop_array_lengths`). Off unless
+/// `OFFSCRIPT_HOIST_ARRAY_LENGTHS=1`: it gains under 1% and loads through a
+/// possibly null reference (docs/gc-array-access.md).
+fn offscript_hoist_array_lengths() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OFFSCRIPT_HOIST_ARRAY_LENGTHS").as_deref() == Ok("1"))
+}
+
+/// Offscript: how many length loads of one array a loop needs before its
+/// length is hoisted (`OFFSCRIPT_HOIST_ARRAY_LENGTHS_MIN`, default 2).
+fn offscript_min_hoisted_loads() -> u32 {
+    static MIN: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("OFFSCRIPT_HOIST_ARRAY_LENGTHS_MIN")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(2)
+    })
+}
+
+/// Offscript: the largest loop, in blocks created while translating it,
+/// that an array length is hoisted out of; the egraph's LICM limit
+/// (`OFFSCRIPT_LICM_MAX_LOOP_BLOCKS`, default 1,024; 0: no limit).
+fn offscript_hoist_max_loop_blocks() -> u32 {
+    static MAX: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        match std::env::var("OFFSCRIPT_LICM_MAX_LOOP_BLOCKS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(1024)
+        {
+            0 => u32::MAX - 1,
+            limit => limit,
+        }
+    })
+}
+
+/// Offscript: load the length of an array that a loop reads through an
+/// unchanged local once, in the loop's preheader, instead of on every access.
+///
+/// Cranelift cannot hoist the length load itself: it may trap (a corrupt
+/// reference faults, with `TRAP_GC_HEAP_CORRUPT`), so it stays where Wasm put
+/// it, and a pure (`notrap`, `can_move`) load could be moved above the type
+/// test that makes its reference an array (casts answered by `cast_facts` keep
+/// the tested `anyref` value). The translator knows more. A loop header's
+/// parameter for a local whose declared type is an array type, once sealed as
+/// trivial (the local is not changed in the loop), is an alias of the value
+/// the local holds on entry, and by Wasm typing that value is null or an
+/// array. So at the end of the preheader:
+///
+/// - a non-null reference is an array, and its length field lies inside it;
+/// - null addresses the length offset (heap index 12), mapped once the GC heap exists
+///   (allocated at instantiation for any module whose functions use it, at
+///   least `gc_heap_initial_size` bytes, required here to be nonzero). The
+///   loaded value is then unused: every access in the loop still checks for
+///   null first;
+/// - with a guard-covered heap (`index_space_slack`) the address is inside
+///   the reservation whatever the reference is.
+///
+/// The hoisted load keeps the original's flags (readonly, the trap code, the
+/// array-length alias region), and every length load of that reference in the
+/// loop becomes an alias of it. An array's length never changes and a moving
+/// collector keeps it, so the value stays right across safepoints in the
+/// loop. Runs before `FunctionBuilder::finalize`, so the safepoint pass sees
+/// the new use of the reference.
+pub(crate) fn hoist_loop_array_lengths(
+    func_env: &mut FuncEnvironment<'_>,
+    builder: &mut FunctionBuilder<'_>,
+) {
+    elide_fresh_card_marks(func_env, builder);
+    if func_env.stacks.array_lengths.loads.is_empty() {
+        return;
+    }
+    let loads = core::mem::take(&mut func_env.stacks.array_lengths.loads);
+    let usable = func_env.pointer_type() == ir::types::I64 && func_env.tunables.gc_heap_initial_size > 0;
+    let gc_heap = func_env.get_gc_heap(&mut builder.func);
+    let gc_heap = func_env.heaps[gc_heap].clone();
+    let Ok(len_offset) = gc_compiler(func_env).map(|gc| gc.layouts().array_length_field_offset()) else {
+        return;
+    };
+    let covered = crate::bounds_checks::index_space_slack(func_env, &gc_heap)
+        .is_some_and(|slack| u64::from(len_offset) + 4 <= slack);
+    if !(usable && covered) {
+        func_env.stacks.array_lengths.loads = loads;
+        func_env.stacks.array_lengths.loads.clear();
+        return;
+    }
+    use cranelift_codegen::cursor::Cursor;
+    // A loop with one length load of the array gains no instruction from the
+    // hoist on x64, where the load folds into the bounds check's `cmp`, and
+    // pays one per entry (and a register across the loop): measured, that
+    // was a net loss on short runtime loops. Two or more loads of the same
+    // length per loop (`array.len` in the condition and an access, or
+    // accesses on different paths) save at least one load per iteration.
+    let preheaders = &func_env.stacks.array_lengths.preheaders;
+    // The value each candidate's local holds on entry to its loop, with the
+    // preheader's `jump`.
+    let entries: Vec<Option<(ir::Value, ir::Inst)>> = loads
+        .iter()
+        .map(|&(header, param, load)| {
+            let func = &builder.func;
+            func.layout.inst_block(load)?;
+            let (preheader, size) = *preheaders.get(&header)?;
+            // A huge loop (the interpreter's dispatch loop): a length held in
+            // a register across it costs more in spills than it saves, as the
+            // egraph's LICM limit (`OFFSCRIPT_LICM_MAX_LOOP_BLOCKS`) found.
+            if size > offscript_hoist_max_loop_blocks() {
+                return None;
+            }
+            let jump = func.layout.last_inst(preheader)?;
+            let ir::InstructionData::Jump { destination, .. } = func.dfg.insts[jump] else {
+                return None;
+            };
+            if destination.block(&func.dfg.value_lists) != header {
+                return None;
+            }
+            let value = func.dfg.resolve_aliases(param);
+            // Still a parameter: the local changes in the loop.
+            if value == param {
+                return None;
+            }
+            match func.dfg.value_def(value) {
+                // Equal throughout the loop to another of the header's
+                // parameters (a local that copies another): on entry, the
+                // argument the preheader passes for it.
+                ir::ValueDef::Param(block, index) if block == header => {
+                    match destination.args(&func.dfg.value_lists).nth(index) {
+                        Some(ir::BlockArg::Value(arg)) => Some((func.dfg.resolve_aliases(arg), jump)),
+                        _ => None,
+                    }
+                }
+                ir::ValueDef::Result(inst, _) if func.layout.inst_block(inst) == Some(header) => None,
+                // Otherwise the value reaches the header from the preheader,
+                // so it is defined before the loop.
+                _ => Some((value, jump)),
+            }
+        })
+        .collect();
+    let mut counts: std::collections::HashMap<(ir::Block, ir::Value), u32> =
+        std::collections::HashMap::new();
+    for (&(header, _, _), entry) in loads.iter().zip(&entries) {
+        if let Some((value, _)) = *entry {
+            *counts.entry((header, value)).or_default() += 1;
+        }
+    }
+    let mut hoisted: std::collections::HashMap<(ir::Block, ir::Value), ir::Inst> =
+        std::collections::HashMap::new();
+    for (&(header, _, load), entry) in loads.iter().zip(&entries) {
+        let Some((value, jump)) = *entry else {
+            continue;
+        };
+        if counts[&(header, value)] < offscript_min_hoisted_loads() {
+            continue;
+        }
+        let func = &mut builder.func;
+        let first = match hoisted.entry((header, value)) {
+            std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let srcloc = func.srcloc(load);
+                let copy = func.dfg.clone_inst(load);
+                let mut pos = FuncCursor::new(func).at_inst(jump);
+                pos.set_srcloc(srcloc);
+                let index = pos.ins().uextend(ir::types::I64, value);
+                let address = crate::bounds_checks::compute_addr(
+                    &mut pos,
+                    &gc_heap,
+                    ir::types::I64,
+                    index,
+                    len_offset,
+                );
+                pos.insert_inst(copy);
+                pos.func.dfg.inst_args_mut(copy)[0] = address;
+                *entry.insert(copy)
+            }
+        };
+        let func = &mut builder.func;
+        func.layout.remove_inst(load);
+        func.dfg.replace_with_aliases(load, first);
+    }
+    func_env.stacks.array_lengths.loads = loads;
+    func_env.stacks.array_lengths.loads.clear();
+}
+
+/// Offscript: whether `elide_fresh_card_marks` runs
+/// (`OFFSCRIPT_FRESH_CARD_MARKS=1` keeps every card mark, for
+/// measurement).
+fn offscript_elide_fresh_card_marks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OFFSCRIPT_FRESH_CARD_MARKS").as_deref() != Ok("1"))
+}
+
+/// Offscript: remove the generational collector's card marks of stores
+/// into objects that the same function allocated inline, when no safepoint
+/// can run between the allocation and the store.
+///
+/// A collector observes the heap only at safepoints, which are calls (an
+/// allocation's slow path, libcalls, Wasm calls, epoch and fuel checks), so
+/// a store that follows its object's allocation with no call on any path in
+/// between is, to every collector, part of the object's initialization, and
+/// compiled code initializes new objects without barriers: a young object is
+/// traced when a minor collection promotes it, an object allocated directly
+/// in the old space has all its cards marked by the host until the next
+/// collection, and incremental marking traces the objects allocated since
+/// its last slice at its next one. The store's other part, the reference
+/// written to the slot, is unchanged; only the `card_table[slot >> 9] = 1`
+/// byte store goes (its address arithmetic and table loads, unused, are not
+/// lowered).
+///
+/// Runs on the finished function (before `FunctionBuilder::finalize`), since
+/// a loop around the store can be closed after it is translated. A path that
+/// re-enters the allocation's merge block allocates a new object, so the
+/// paths that matter start there and do not pass through it again. The
+/// search is bounded; a store it does not settle keeps its mark.
+fn elide_fresh_card_marks(func_env: &mut FuncEnvironment<'_>, builder: &mut FunctionBuilder<'_>) {
+    let state = &mut func_env.stacks.array_lengths;
+    if state.card_marks.is_empty() || state.fresh.is_empty() {
+        state.card_marks.clear();
+        state.fresh.clear();
+        return;
+    }
+    let card_marks = core::mem::take(&mut state.card_marks);
+    let fresh = core::mem::take(&mut state.fresh);
+    let func = &mut builder.func;
+    let candidates: Vec<(ir::Inst, ir::Block)> = card_marks
+        .iter()
+        .filter_map(|&(store, object)| {
+            let object = func.dfg.resolve_aliases(object);
+            Some((store, *fresh.get(&object)?))
+        })
+        .filter(|&(store, _)| func.layout.inst_block(store).is_some())
+        .collect();
+    if !candidates.is_empty() {
+        let cfg = cranelift_codegen::flowgraph::ControlFlowGraph::with_function(func);
+        let removable: Vec<ir::Inst> = candidates
+            .into_iter()
+            .filter(|&(store, block)| no_safepoint_between(func, &cfg, block, store))
+            .map(|(store, _)| store)
+            .collect();
+        for store in removable {
+            func.layout.remove_inst(store);
+        }
+    }
+    // Keep the allocations for the next function.
+    let state = &mut func_env.stacks.array_lengths;
+    state.card_marks = card_marks;
+    state.card_marks.clear();
+    state.fresh = fresh;
+    state.fresh.clear();
+}
+
+/// Offscript: whether every path from the start of `start` (an
+/// allocation's merge block) to `store` that does not pass through `start`
+/// again is free of safepoints (`elide_fresh_card_marks`).
+fn no_safepoint_between(
+    func: &ir::Function,
+    cfg: &cranelift_codegen::flowgraph::ControlFlowGraph,
+    start: ir::Block,
+    store: ir::Inst,
+) -> bool {
+    // Blocks searched backwards from the store's block, at most.
+    const MAX_BLOCKS: usize = 64;
+    let Some(store_block) = func.layout.inst_block(store) else {
+        return false;
+    };
+    let is_safepoint = |inst: ir::Inst| {
+        let opcode = func.dfg.insts[inst].opcode();
+        opcode.is_call() || opcode == ir::Opcode::StackSwitch
+    };
+    let clean_before = |block: ir::Block, stop: Option<ir::Inst>| {
+        func.layout
+            .block_insts(block)
+            .take_while(|&inst| Some(inst) != stop)
+            .all(|inst| !is_safepoint(inst))
+    };
+    if store_block == start {
+        return clean_before(start, Some(store));
+    }
+    if !clean_before(start, None) {
+        return false;
+    }
+    // The blocks that reach the store's block without passing through
+    // `start`. Each is on a path from `start` (whose definition of the
+    // object dominates the store), so each must be free of safepoints. If
+    // the store's block reaches itself that way, its instructions after the
+    // store are on such a path too.
+    let mut seen = std::collections::HashSet::new();
+    let mut stack: Vec<ir::Block> = cfg.pred_iter(store_block).map(|p| p.block).collect();
+    let mut cyclic = false;
+    while let Some(block) = stack.pop() {
+        if block == start {
+            continue;
+        }
+        if block == store_block {
+            cyclic = true;
+            continue;
+        }
+        if !seen.insert(block) {
+            continue;
+        }
+        if seen.len() > MAX_BLOCKS || !clean_before(block, None) {
+            return false;
+        }
+        stack.extend(cfg.pred_iter(block).map(|p| p.block));
+    }
+    clean_before(store_block, if cyclic { None } else { Some(store) })
 }
 
 struct ArraySizeInfo {
@@ -1134,6 +2024,99 @@ fn array_elem_addr(
 
     let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, index, len);
     func_env.trapz(builder, in_bounds, TRAP_ARRAY_OUT_OF_BOUNDS);
+
+    // Offscript: when the GC heap's reservation and guard region cover the
+    // whole 32-bit index space (so that field accesses need no bounds check),
+    // the implementation-internal check below only has to keep the element
+    // inside that space. Computed in 64 bits, `array_ref + base_size + index *
+    // elem_size` cannot overflow, and an element that starts below 4 GiB ends
+    // in bounds or in the guard region. That is one comparison instead of the
+    // array size's overflow checks (a 64-bit multiplication and two checked
+    // additions) and the object-end computation; a corrupt length still traps
+    // with `TRAP_GC_HEAP_CORRUPT` before any access outside the GC heap.
+    //
+    // The address is not computed from the 64-bit `start`: if both the index
+    // check and this one are mispredicted, a speculative access must stay
+    // within the reservation and guard region, as the general path's 32-bit
+    // arithmetic keeps it. It is the GC heap base plus `start`'s low 32 bits,
+    // which equal `start` whenever the check passes, or, for a constant index
+    // whose offset fits in the guard region beyond 4 GiB, plus the reference
+    // and that constant offset (which the load folds in, as for a struct
+    // field).
+    let gc_heap = func_env.get_gc_heap(&mut builder.func);
+    let gc_heap = func_env.heaps[gc_heap].clone();
+    let array_layout = func_env.array_layout(array_type_index)?;
+    let (elem_size, base_size) = (array_layout.elem_size, array_layout.base_size);
+    let slack = crate::bounds_checks::index_space_slack(func_env, &gc_heap)
+        .filter(|slack| u64::from(elem_size) <= *slack);
+    if let (Some(slack), ir::types::I64) = (slack, func_env.pointer_type()) {
+        let constant_offset = crate::bounds_checks::constant_u32(&builder.func, index)
+            .map(|index| u64::from(index) * u64::from(elem_size) + u64::from(base_size))
+            .and_then(|offset| u32::try_from(offset).ok())
+            .filter(|offset| u64::from(*offset) + u64::from(elem_size) <= slack);
+        if offscript_elide_gc_address_check() {
+            // Offscript: no heap-range check. The address is formed so that
+            // it cannot leave the reservation and guard region whatever the
+            // array's length field says, so the check below only turns a
+            // corrupt length into `TRAP_GC_HEAP_CORRUPT` instead of an access
+            // elsewhere in the GC heap (or a fault in its unmapped tail),
+            // which a corrupt reference in any struct field, read with no
+            // check at all, already allows:
+            //
+            // - a constant index: the reference (32 bits) plus a constant
+            //   offset with `offset + elem_size <= slack`, as a struct field;
+            // - otherwise: the heap base plus `array_ref + base_size + index
+            //   * elem_size` in wrapping 32-bit arithmetic, which is below
+            //   4 GiB, so the access ends at most `elem_size <= slack` bytes
+            //   past 4 GiB.
+            //
+            // For a valid array the 32-bit sum is the exact element offset:
+            // `index < length` was checked above, and an allocated array lies
+            // wholly inside the GC heap, whose indices are 32-bit, so the sum
+            // is below the array's end and does not wrap. Under a mispredicted
+            // index check the address is still inside the reservation, as
+            // before. On x64 the sum is one 32-bit `lea`, which also
+            // zero-extends it. `OFFSCRIPT_GC_ADDRESS_CHECK=1` restores the
+            // check.
+            let (address_index, address_offset) = match constant_offset {
+                Some(offset) => (builder.ins().uextend(ir::types::I64, array_ref), offset),
+                None => {
+                    let offset = builder.ins().imul_imm_u(index, i64::from(elem_size));
+                    let offset = builder.ins().iadd_imm_u(offset, i64::from(base_size));
+                    let start = builder.ins().iadd(array_ref, offset);
+                    (builder.ins().uextend(ir::types::I64, start), 0)
+                }
+            };
+            return Ok(crate::bounds_checks::compute_addr(
+                &mut builder.cursor(),
+                &gc_heap,
+                ir::types::I64,
+                address_index,
+                address_offset,
+            ));
+        }
+        let index = builder.ins().uextend(ir::types::I64, index);
+        let offset = builder.ins().imul_imm_u(index, i64::from(elem_size));
+        let offset = builder.ins().iadd_imm_u(offset, i64::from(base_size));
+        let array_ref = builder.ins().uextend(ir::types::I64, array_ref);
+        let start = builder.ins().iadd(array_ref, offset);
+        let outside = builder.ins().ushr_imm_u(start, 32);
+        builder.ins().trapnz(outside, TRAP_GC_HEAP_CORRUPT);
+        let (address_index, address_offset) = match constant_offset {
+            Some(offset) => (array_ref, offset),
+            None => {
+                let start = builder.ins().ireduce(ir::types::I32, start);
+                (builder.ins().uextend(ir::types::I64, start), 0)
+            }
+        };
+        return Ok(crate::bounds_checks::compute_addr(
+            &mut builder.cursor(),
+            &gc_heap,
+            ir::types::I64,
+            address_index,
+            address_offset,
+        ));
+    }
 
     // Compute the size (in bytes) of the whole array object.
     let ArraySizeInfo {
@@ -1226,9 +2209,10 @@ pub fn translate_array_set(
     let array_ty = func_env.types.unwrap_array(array_type_index)?;
     let elem_ty = array_ty.0.element_type;
 
-    write_field_at_addr(
+    write_field_of(
         func_env,
         builder,
+        Some(array_ref),
         elem_ty,
         elem_addr,
         GcAccess::ArrayElements {
@@ -1309,6 +2293,22 @@ pub fn translate_ref_test(
     let non_null_non_i31_block = builder.create_block();
     let continue_block = builder.create_block();
 
+    // Offscript: a test for the Number type first asks whether the
+    // reference is an immediate Number, which most Numbers are: one mask and
+    // compare, and no load.
+    let number_test = wasmtime_environ::offscript_small_integers()
+        && is_any_hierarchy
+        && matches!(test_ty.heap_type, WasmHeapType::ConcreteStruct(ty)
+            if wasmtime_environ::offscript_is_number_type(&func_env.types[ty.unwrap_module_type_index()]));
+    if number_test {
+        let boxed_block = builder.create_block();
+        let immediate = offscript_is_immediate_number(builder, val);
+        let one = builder.ins().iconst(ir::types::I32, 1);
+        builder.ins().brif(immediate, continue_block, &[one.into()], boxed_block, &[]);
+        builder.switch_to_block(boxed_block);
+        builder.seal_block(boxed_block);
+    }
+
     // Current block: check if the reference is null and branch appropriately.
     let is_null = func_env.translate_ref_is_null(builder.cursor(), val, val_ty)?;
     let result_when_is_null = builder
@@ -1331,23 +2331,45 @@ pub fn translate_ref_test(
             ir::types::I32,
             i64::from(wasmtime_environ::I31_DISCRIMINANT),
         );
-        let is_i31 = builder.ins().band(val, i31_mask);
+        // Offscript: with small integers, neither an `i31` nor an
+        // immediate Number is in the heap.
+        let is_i31 = if wasmtime_environ::offscript_small_integers() {
+            builder.ins().band_imm_u(val, i64::from(wasmtime_environ::SMALL_INTEGER_MASK))
+        } else {
+            builder.ins().band(val, i31_mask)
+        };
         // If it is an `i31`, then create the result value based on whether we
         // want `i31`s to pass the test or not.
-        let result_when_is_i31 = builder.ins().iconst(
-            ir::types::I32,
-            matches!(
-                test_ty.heap_type,
-                WasmHeapType::Any | WasmHeapType::Eq | WasmHeapType::I31
-            ) as i64,
-        );
-        builder.ins().brif(
-            is_i31,
-            continue_block,
-            &[result_when_is_i31.into()],
-            non_null_non_i31_block,
-            &[],
-        );
+        // Offscript: an immediate Number is a struct, and of the Number
+        // type; an `i31` is neither. Both are `eq` and `any`.
+        let small = wasmtime_environ::offscript_small_integers();
+        let number_or_struct = small
+            && match test_ty.heap_type {
+                WasmHeapType::Struct => true,
+                WasmHeapType::ConcreteStruct(ty) => wasmtime_environ::offscript_is_number_type(
+                    &func_env.types[ty.unwrap_module_type_index()],
+                ),
+                _ => false,
+            };
+        let low_block = builder.create_block();
+        builder.ins().brif(is_i31, low_block, &[], non_null_non_i31_block, &[]);
+        builder.switch_to_block(low_block);
+        builder.seal_block(low_block);
+        let result_when_is_i31 = if number_or_struct && !number_test {
+            let immediate = offscript_is_immediate_number(builder, val);
+            builder.ins().uextend(ir::types::I32, immediate)
+        } else if small && test_ty.heap_type == WasmHeapType::I31 {
+            builder.ins().band(val, i31_mask)
+        } else {
+            builder.ins().iconst(
+                ir::types::I32,
+                matches!(
+                    test_ty.heap_type,
+                    WasmHeapType::Any | WasmHeapType::Eq | WasmHeapType::I31
+                ) as i64,
+            )
+        };
+        builder.ins().jump(continue_block, &[result_when_is_i31.into()]);
     } else {
         // If we aren't testing the `any` hierarchy, the reference cannot be an
         // `i31ref`. Jump directly to the non-null and non-i31 block; rely on
@@ -1421,7 +2443,12 @@ pub fn translate_ref_test(
             // `any.convert_extern`, and such an object's header holds the
             // reserved type index rather than a real one, so check the object's
             // kind before reading it.
-            if val_ty.heap_type == WasmHeapType::Any {
+            //
+            // Offscript: unless the expected type is final. Then the subtype
+            // check below is a comparison with the expected type's index,
+            // which is a registered one and never the reserved index.
+            let expected_is_final = func_env.types[ty.unwrap_module_type_index()].is_final;
+            if val_ty.heap_type == WasmHeapType::Any && !expected_is_final {
                 let expected_kind = match test_ty.heap_type {
                     WasmHeapType::ConcreteArray(_) => VMGcKind::ArrayRef,
                     WasmHeapType::ConcreteStruct(_) => VMGcKind::StructRef,
@@ -1508,6 +2535,38 @@ pub fn translate_ref_test(
     Ok(result)
 }
 
+/// Offscript: whether a GC array element address in a guard-covered GC heap
+/// is formed without the heap-range check (`array_elem_addr`).
+/// `OFFSCRIPT_GC_ADDRESS_CHECK=1` keeps the check, for measurement.
+fn offscript_elide_gc_address_check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OFFSCRIPT_GC_ADDRESS_CHECK").as_deref() != Ok("1"))
+}
+
+/// Offscript: whether `val` is an immediate Number (an `i8` condition).
+fn offscript_is_immediate_number(builder: &mut FunctionBuilder<'_>, val: ir::Value) -> ir::Value {
+    let bits = builder
+        .ins()
+        .band_imm_u(val, i64::from(wasmtime_environ::SMALL_INTEGER_MASK));
+    builder.ins().icmp_imm_u(
+        ir::condcodes::IntCC::Equal,
+        bits,
+        i64::from(wasmtime_environ::SMALL_INTEGER_TAG),
+    )
+}
+
+/// Offscript: trap if a struct or array access's reference is null, unless
+/// it is known not to be (`offscript_gc_access` in `code_translator.rs`).
+fn trap_null_access(
+    func_env: &mut FuncEnvironment<'_>,
+    builder: &mut FunctionBuilder<'_>,
+    gc_ref: ir::Value,
+) {
+    if func_env.stacks.cast_facts.non_null_access != Some(gc_ref) {
+        func_env.trapz(builder, gc_ref, crate::TRAP_NULL_REFERENCE);
+    }
+}
+
 fn uextend_i32_to_pointer_type(
     builder: &mut FunctionBuilder,
     pointer_type: ir::Type,
@@ -1579,7 +2638,9 @@ fn initialize_struct_fields(
     let struct_layout = func_env.struct_or_exn_layout(struct_ty);
     let struct_size = struct_layout.size;
     let field_offsets: SmallVec<[_; 8]> = struct_layout.fields.iter().map(|f| f.offset).collect();
-    assert_eq!(field_offsets.len(), field_values.len());
+    assert_eq!(field_offsets.len(), field_values.len() + usize::from(struct_layout.is_exception || struct_layout.offscript_wrapper));
+    let private_author=struct_layout.offscript_wrapper;
+    let identity_offset=(struct_layout.is_exception||private_author).then(|| *field_offsets.last().unwrap());
 
     assert!(!func_env.types[struct_ty].composite_type.shared);
     // Struct and exception payloads use different alias region keys.
@@ -1625,6 +2686,15 @@ fn initialize_struct_fields(
         )?;
     }
 
+    if let Some(offset)=identity_offset {
+        // Fresh objects have no JS wrapper. Use a plain null initialization;
+        // no prior edge exists and no GC can run during field initialization.
+        let zero=builder.ins().iconst(ir::types::I32,0);
+        // Reserved field indices distinguish private traced edges from every public payload.
+        let field=if private_author {u32::MAX}else{field_values.len() as u32};
+        let flags=func_env.gc_memflags(&mut builder.func,GcAccess::ExnPayload {exn_ty:struct_ty,field});
+        builder.ins().store(flags,zero,raw_ptr_to_struct,i32::try_from(offset).unwrap());
+    }
     Ok(())
 }
 
@@ -1648,12 +2718,13 @@ impl FuncEnvironment<'_> {
         // Lazily compute and cache the layout.
         if !self.ty_to_gc_layout.contains_key(&type_index) {
             let ty = &self.types[type_index].composite_type;
-            let layout = gc_compiler(self)
+            let mut layout = gc_compiler(self)
                 .unwrap()
                 .layouts()
                 .gc_layout(ty)
                 .expect("gc_layout should not OOM at compile time")
                 .expect("should only call `FuncEnvironment::gc_layout` for GC types");
+            if self.types.offscript_author_gc_enabled() {layout=layout.offscript_author_wrapper().expect("author wrapper layout");}
             self.ty_to_gc_layout.insert(type_index, layout);
         }
 

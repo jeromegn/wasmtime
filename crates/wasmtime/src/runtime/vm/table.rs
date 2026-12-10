@@ -3,6 +3,7 @@
 //! `Table` is to WebAssembly tables what `LinearMemory` is to WebAssembly linear memories.
 
 use crate::prelude::*;
+use crate::runtime::offscript_quota::ResourceCharge;
 use crate::runtime::store::StoreResourceLimiter;
 use crate::runtime::vm::stack_switching::VMContObj;
 use crate::runtime::vm::vmcontext::{VMFuncRef, VMTableDefinition};
@@ -133,6 +134,7 @@ impl From<StaticContTable> for StaticTable {
 }
 
 pub struct StaticFuncTable {
+    offscript_quota: Option<ResourceCharge>,
     /// Where data for this table is stored. The length of this list is the
     /// maximum size of the table.
     data: SendSyncPtr<[FuncTableElem]>,
@@ -143,6 +145,7 @@ pub struct StaticFuncTable {
 }
 
 pub struct StaticGcRefTable {
+    offscript_quota: Option<ResourceCharge>,
     /// Where data for this table is stored. The length of this list is the
     /// maximum size of the table.
     data: SendSyncPtr<[Option<VMGcRef>]>,
@@ -151,6 +154,7 @@ pub struct StaticGcRefTable {
 }
 
 pub struct StaticContTable {
+    offscript_quota: Option<ResourceCharge>,
     /// Where data for this table is stored. The length of this list is the
     /// maximum size of the table.
     data: SendSyncPtr<[ContTableElem]>,
@@ -183,6 +187,7 @@ impl From<DynamicContTable> for DynamicTable {
 }
 
 pub struct DynamicFuncTable {
+    offscript_quota: Option<ResourceCharge>,
     /// Dynamically managed storage space for this table. The length of this
     /// vector is the current size of the table.
     elements: TryVec<FuncTableElem>,
@@ -193,6 +198,7 @@ pub struct DynamicFuncTable {
 }
 
 pub struct DynamicGcRefTable {
+    offscript_quota: Option<ResourceCharge>,
     /// Dynamically managed storage space for this table. The length of this
     /// vector is the current size of the table.
     elements: TryVec<Option<VMGcRef>>,
@@ -201,6 +207,7 @@ pub struct DynamicGcRefTable {
 }
 
 pub struct DynamicContTable {
+    offscript_quota: Option<ResourceCharge>,
     /// Dynamically managed storage space for this table. The length of this
     /// vector is the current size of the table.
     elements: TryVec<ContTableElem>,
@@ -334,20 +341,23 @@ impl Table {
         limiter: Option<&mut StoreResourceLimiter<'_>>,
     ) -> Result<Self> {
         let (minimum, maximum) = Self::limit_new(ty, limiter).await?;
+        let quota = ResourceCharge::allocate(1,minimum)?;
         match wasm_to_table_type(ty.ref_type) {
             TableElementType::Func => Ok(Self::from(DynamicFuncTable {
+                offscript_quota: quota,
                 elements: unsafe { alloc_dynamic_table_elements(minimum)? },
                 maximum,
                 lazy_init: tunables.table_lazy_init,
             })),
             TableElementType::GcRef => Ok(Self::from(DynamicGcRefTable {
+                offscript_quota: quota,
                 elements: unsafe { alloc_dynamic_table_elements(minimum)? },
                 maximum,
             })),
             TableElementType::Cont => {
                 let mut elements = TryVec::new();
                 elements.resize_with(minimum, || None)?;
-                Ok(Self::from(DynamicContTable { elements, maximum }))
+                Ok(Self::from(DynamicContTable { offscript_quota: quota, elements, maximum }))
             }
         }
     }
@@ -360,6 +370,7 @@ impl Table {
         limiter: Option<&mut StoreResourceLimiter<'_>>,
     ) -> Result<Self> {
         let (minimum, maximum) = Self::limit_new(ty, limiter).await?;
+        let quota = ResourceCharge::allocate(1,minimum)?;
         let size = minimum;
         let max = maximum.unwrap_or(usize::MAX);
 
@@ -385,6 +396,7 @@ impl Table {
                     cmp::min(len, max),
                 ));
                 Ok(Self::from(StaticFuncTable {
+                offscript_quota: quota,
                     data,
                     size,
                     lazy_init: tunables.table_lazy_init,
@@ -410,7 +422,7 @@ impl Table {
                     data.as_non_null().cast::<Option<VMGcRef>>(),
                     cmp::min(len, max),
                 ));
-                Ok(Self::from(StaticGcRefTable { data, size }))
+                Ok(Self::from(StaticGcRefTable { offscript_quota: quota, data, size }))
             }
             TableElementType::Cont => {
                 let len = {
@@ -432,7 +444,7 @@ impl Table {
                     data.as_non_null().cast::<ContTableElem>(),
                     cmp::min(len, max),
                 ));
-                Ok(Self::from(StaticContTable { data, size }))
+                Ok(Self::from(StaticContTable { offscript_quota: quota, data, size }))
             }
         }
     }
@@ -598,6 +610,17 @@ impl Table {
         Ok(start..end)
     }
 
+    fn offscript_quota(&mut self)->Option<&mut ResourceCharge> {
+        match self {
+            Self::Static(StaticTable::Func(t))=>t.offscript_quota.as_mut(),
+            Self::Static(StaticTable::GcRef(t))=>t.offscript_quota.as_mut(),
+            Self::Static(StaticTable::Cont(t))=>t.offscript_quota.as_mut(),
+            Self::Dynamic(DynamicTable::Func(t))=>t.offscript_quota.as_mut(),
+            Self::Dynamic(DynamicTable::GcRef(t))=>t.offscript_quota.as_mut(),
+            Self::Dynamic(DynamicTable::Cont(t))=>t.offscript_quota.as_mut(),
+        }
+    }
+
     /// Grow table by the specified amount of elements.
     ///
     /// Returns the previous size of the table if growth is successful.
@@ -669,6 +692,10 @@ impl Table {
             }
         }
 
+        let growth = match self.offscript_quota() {
+            Some(quota)=>match quota.grow(new_size) {Ok(g)=>Some(g),Err(_)=>return Ok(None)},None=>None,
+        };
+
         // First resize the storage and then fill with the init value
         match self {
             Table::Static(StaticTable::Func(StaticFuncTable { data, size, .. })) => {
@@ -677,13 +704,13 @@ impl Table {
                 }
                 *size = new_size;
             }
-            Table::Static(StaticTable::GcRef(StaticGcRefTable { data, size })) => {
+            Table::Static(StaticTable::GcRef(StaticGcRefTable { data, size, .. })) => {
                 unsafe {
                     debug_assert!(data.as_ref()[*size..new_size].iter().all(|x| x.is_none()));
                 }
                 *size = new_size;
             }
-            Table::Static(StaticTable::Cont(StaticContTable { data, size })) => {
+            Table::Static(StaticTable::Cont(StaticContTable { data, size, .. })) => {
                 unsafe {
                     debug_assert!(data.as_ref()[*size..new_size].iter().all(|x| x.is_none()));
                 }
@@ -708,6 +735,7 @@ impl Table {
             }
         }
 
+        if let Some(growth)=growth {self.offscript_quota().unwrap().commit(growth);}
         Ok(Some(old_size))
     }
 
@@ -797,13 +825,13 @@ impl Table {
                     current_elements: *size,
                 }
             }
-            Table::Static(StaticTable::GcRef(StaticGcRefTable { data, size })) => {
+            Table::Static(StaticTable::GcRef(StaticGcRefTable { data, size, .. })) => {
                 VMTableDefinition {
                     base: data.cast().into(),
                     current_elements: *size,
                 }
             }
-            Table::Static(StaticTable::Cont(StaticContTable { data, size })) => VMTableDefinition {
+            Table::Static(StaticTable::Cont(StaticContTable { data, size, .. })) => VMTableDefinition {
                 base: data.cast().into(),
                 current_elements: *size,
             },
@@ -843,6 +871,7 @@ impl Table {
                 data,
                 size,
                 lazy_init,
+                ..
             })) => (
                 unsafe { slice::from_raw_parts(data.as_ptr().cast(), *size) },
                 *lazy_init,
@@ -866,6 +895,7 @@ impl Table {
                 data,
                 size,
                 lazy_init,
+                ..
             })) => (
                 unsafe { slice::from_raw_parts_mut(data.as_ptr().cast(), *size) },
                 *lazy_init,
@@ -878,7 +908,7 @@ impl Table {
         assert_eq!(self.element_type(), TableElementType::GcRef);
         match self {
             Self::Dynamic(DynamicTable::GcRef(DynamicGcRefTable { elements, .. })) => elements,
-            Self::Static(StaticTable::GcRef(StaticGcRefTable { data, size })) => unsafe {
+            Self::Static(StaticTable::GcRef(StaticGcRefTable { data, size, .. })) => unsafe {
                 &data.as_non_null().as_ref()[..*size]
             },
             _ => unreachable!(),
@@ -891,7 +921,7 @@ impl Table {
             Self::Dynamic(DynamicTable::Cont(DynamicContTable { elements, .. })) => unsafe {
                 slice::from_raw_parts(elements.as_ptr().cast(), elements.len())
             },
-            Self::Static(StaticTable::Cont(StaticContTable { data, size })) => unsafe {
+            Self::Static(StaticTable::Cont(StaticContTable { data, size, .. })) => unsafe {
                 slice::from_raw_parts(data.as_ptr().cast(), *size)
             },
             _ => unreachable!(),
@@ -904,7 +934,7 @@ impl Table {
             Self::Dynamic(DynamicTable::Cont(DynamicContTable { elements, .. })) => unsafe {
                 slice::from_raw_parts_mut(elements.as_mut_ptr().cast(), elements.len())
             },
-            Self::Static(StaticTable::Cont(StaticContTable { data, size })) => unsafe {
+            Self::Static(StaticTable::Cont(StaticContTable { data, size, .. })) => unsafe {
                 slice::from_raw_parts_mut(data.as_ptr().cast(), *size)
             },
             _ => unreachable!(),
@@ -918,7 +948,7 @@ impl Table {
         assert_eq!(self.element_type(), TableElementType::GcRef);
         match self {
             Self::Dynamic(DynamicTable::GcRef(DynamicGcRefTable { elements, .. })) => elements,
-            Self::Static(StaticTable::GcRef(StaticGcRefTable { data, size })) => unsafe {
+            Self::Static(StaticTable::GcRef(StaticGcRefTable { data, size, .. })) => unsafe {
                 &mut data.as_non_null().as_mut()[..*size]
             },
             _ => unreachable!(),
@@ -970,6 +1000,7 @@ impl Table {
 impl Default for Table {
     fn default() -> Self {
         Self::from(StaticFuncTable {
+                offscript_quota: None,
             data: SendSyncPtr::new(NonNull::from(&mut [])),
             size: 0,
             lazy_init: false,

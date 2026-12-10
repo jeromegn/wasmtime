@@ -184,6 +184,14 @@ impl Context {
 
         self.verify_if(isa)?;
 
+        // Offscript: fold branches whose outcome an earlier branch decided
+        // (`branch_facts`), before GVN so that the blocks it leaves dominate
+        // one another, and again after it, once equal conditions are one value.
+        let branch_facts = if opt_level != OptLevel::None { branch_facts_mode() } else { 0 };
+        if branch_facts != 0 && branch_facts != 4 {
+            crate::branch_facts::run(&mut self.func);
+        }
+
         self.compute_cfg();
         self.compute_domtree();
         self.eliminate_unreachable_code(isa)?;
@@ -193,6 +201,16 @@ impl Context {
 
         if opt_level != OptLevel::None {
             self.egraph_pass(isa, ctrl_plane)?;
+            if branch_facts != 0 && branch_facts != 3 && crate::branch_facts::run(&mut self.func) {
+                self.compute_cfg();
+                self.compute_domtree();
+                self.eliminate_unreachable_code(isa)?;
+                self.remove_constant_phis(isa)?;
+                self.func.dfg.resolve_all_aliases();
+                if branch_facts == 2 {
+                    self.egraph_pass(isa, ctrl_plane)?;
+                }
+            }
         }
 
         Ok(())
@@ -394,5 +412,25 @@ impl Context {
         self.verify_if(fisa)?;
 
         Ok(())
+    }
+}
+
+/// Offscript experiment switch: `OFFSCRIPT_BRANCH_FACTS=0` turns the
+/// branch-fact pass off, `2` also repeats the egraph pass after it.
+fn branch_facts_mode() -> u8 {
+    #[cfg(feature = "std")]
+    {
+        static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        *MODE.get_or_init(|| match std::env::var("OFFSCRIPT_BRANCH_FACTS").as_deref() {
+            Ok("0") => 0,
+            Ok("2") => 2,
+            Ok("3") => 3,
+            Ok("4") => 4,
+            _ => 1,
+        })
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        1
     }
 }

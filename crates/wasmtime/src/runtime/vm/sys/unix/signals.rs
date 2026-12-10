@@ -83,7 +83,9 @@ fn foreach_handler(mut f: impl FnMut(*mut libc::sigaction, i32)) {
 
     // Sometimes we need to handle SIGBUS too:
     // - On Darwin, guard page accesses are raised as SIGBUS.
-    if cfg!(target_vendor = "apple") || cfg!(target_os = "freebsd") {
+    // - Offscript: on Linux, a file range mapped into a linear memory
+    //   (`offscript_file_map`) raises it beyond the file's end.
+    if cfg!(target_vendor = "apple") || cfg!(target_os = "freebsd") || cfg!(target_os = "linux") {
         f(&raw mut PREV_SIGBUS, libc::SIGBUS);
     }
 
@@ -140,6 +142,15 @@ unsafe extern "C" fn trap_handler(
         libc::SIGILL => &raw const PREV_SIGILL,
         _ => panic!("unknown signal: {signum}"),
     };
+    // Offscript: a mapped file range that lost its file pages (the file was
+    // truncated) gets zero pages instead of crashing the process, in host
+    // code and Wasm alike.
+    #[cfg(all(has_virtual_memory, target_os = "linux", feature = "std"))]
+    if signum == libc::SIGBUS
+        && super::offscript_file_map::handle_sigbus(unsafe { (*siginfo).si_addr() as usize })
+    {
+        return;
+    }
     let handled = tls::with(|info| {
         // If no wasm code is executing, we don't handle this as a wasm
         // trap.

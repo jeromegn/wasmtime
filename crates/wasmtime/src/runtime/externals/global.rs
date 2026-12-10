@@ -1,7 +1,7 @@
 use crate::prelude::*;
 use crate::runtime::vm::{self, VMGlobalDefinition, VMGlobalKind, VMOpaqueContext};
 use crate::{
-    AnyRef, AsContext, AsContextMut, ExnRef, ExternRef, Func, GlobalType, HeapType, Mutability,
+    AnyRef, AsContext, AsContextMut, ExnRef, ExternRef, Func, GlobalType, Mutability,
     Ref, Val, ValType,
     store::{AutoAssertNoGc, InstanceId, StoreId, StoreInstanceId, StoreOpaque},
     trampoline::generate_global_export,
@@ -146,40 +146,47 @@ impl Global {
     ///
     /// Panics if `store` does not own this global.
     pub fn get(&self, mut store: impl AsContextMut) -> Val {
-        let mut store = AutoAssertNoGc::new(store.as_context_mut().0);
-        self._get(&mut store)
+        let store = store.as_context_mut().0;
+        let ty = self.wasmtime_ty(store).wasm_ty;
+        self.read_value(&mut AutoAssertNoGc::for_typed_lanes(store, ty.is_vmgcref_type()), ty)
     }
 
     pub(crate) fn _get(&self, store: &mut AutoAssertNoGc<'_>) -> Val {
+        let ty = self.wasmtime_ty(store).wasm_ty;
+        self.read_value(store, ty)
+    }
+
+    fn read_value(&self, store: &mut AutoAssertNoGc<'_>, ty: wasmtime_environ::WasmValType) -> Val {
+        use wasmtime_environ::{WasmHeapType as H, WasmValType as T};
         unsafe {
             let definition = self.definition(store).as_ref();
-            match self._ty(&store).content() {
-                ValType::I32 => Val::from(*definition.as_i32()),
-                ValType::I64 => Val::from(*definition.as_i64()),
-                ValType::F32 => Val::F32(*definition.as_u32()),
-                ValType::F64 => Val::F64(*definition.as_u64()),
-                ValType::V128 => Val::V128(definition.get_u128().into()),
-                ValType::Ref(ref_ty) => {
-                    let reference: Ref = match ref_ty.heap_type() {
-                        HeapType::Func | HeapType::ConcreteFunc(_) => {
+            match ty {
+                T::I32 => Val::from(*definition.as_i32()),
+                T::I64 => Val::from(*definition.as_i64()),
+                T::F32 => Val::F32(*definition.as_u32()),
+                T::F64 => Val::F64(*definition.as_u64()),
+                T::V128 => Val::V128(definition.get_u128().into()),
+                T::Ref(ref_ty) => {
+                    let reference: Ref = match ref_ty.heap_type {
+                        H::Func | H::ConcreteFunc(_) => {
                             Func::_from_raw(store, definition.as_func_ref().cast()).into()
                         }
 
-                        HeapType::NoFunc => Ref::Func(None),
+                        H::NoFunc => Ref::Func(None),
 
-                        HeapType::Extern => Ref::Extern(definition.as_gc_ref().map(|r| {
+                        H::Extern => Ref::Extern(definition.as_gc_ref().map(|r| {
                             let r = store.clone_gc_ref(r);
                             ExternRef::from_cloned_gc_ref(store, r)
                         })),
 
-                        HeapType::NoCont | HeapType::ConcreteCont(_) | HeapType::Cont => {
+                        H::NoCont | H::ConcreteCont(_) | H::Cont => {
                             // TODO(#10248) Required to support stack switching in the embedder API.
                             unimplemented!()
                         }
 
-                        HeapType::NoExtern => Ref::Extern(None),
+                        H::NoExtern => Ref::Extern(None),
 
-                        HeapType::Exn | HeapType::ConcreteExn(_) => definition
+                        H::Exn | H::ConcreteExn(_) => definition
                             .as_gc_ref()
                             .map(|r| {
                                 let r = store.clone_gc_ref(r);
@@ -187,13 +194,13 @@ impl Global {
                             })
                             .into(),
 
-                        HeapType::Any
-                        | HeapType::Eq
-                        | HeapType::I31
-                        | HeapType::Struct
-                        | HeapType::ConcreteStruct(_)
-                        | HeapType::Array
-                        | HeapType::ConcreteArray(_) => definition
+                        H::Any
+                        | H::Eq
+                        | H::I31
+                        | H::Struct
+                        | H::ConcreteStruct(_)
+                        | H::Array
+                        | H::ConcreteArray(_) => definition
                             .as_gc_ref()
                             .map(|r| {
                                 let r = store.clone_gc_ref(r);
@@ -201,12 +208,12 @@ impl Global {
                             })
                             .into(),
 
-                        HeapType::NoExn => Ref::Exn(None),
+                        H::NoExn => Ref::Exn(None),
 
-                        HeapType::None => Ref::Any(None),
+                        H::None => Ref::Any(None),
                     };
                     debug_assert!(
-                        ref_ty.is_nullable() || !reference.is_null(),
+                        ref_ty.nullable || !reference.is_null(),
                         "if the type is non-nullable, we better have a non-null reference"
                     );
                     reference.into()
@@ -306,18 +313,72 @@ impl Global {
         Ok(())
     }
 
+    /// # Safety
+    /// The caller must have exclusive access to the Store for the lifetime
+    /// of the roots. A moving collector may update the definition in place.
     #[cfg(feature = "gc")]
-    pub(crate) fn trace_root(&self, store: &mut StoreOpaque, gc_roots_list: &mut vm::GcRootsList) {
-        if let Some(ref_ty) = self._ty(store).content().as_ref() {
-            if !ref_ty.is_vmgcref_type_and_points_to_object() {
-                return;
+    pub(crate) unsafe fn trace_root(&self, store: &StoreOpaque, gc_roots_list: &mut vm::GcRootsList) {
+        // Offscript: decide from the module's Wasm type. Building the public
+        // `GlobalType` (`_ty`) registers and roots the global's type, which
+        // cost every collection that much per global. A global of a bottom
+        // type only ever holds null, which `as_gc_ref_mut` skips, so the roots
+        // are the same.
+        let wasmtime_environ::WasmValType::Ref(ref_ty) = self.wasmtime_ty(store).wasm_ty else {
+            return;
+        };
+        if !ref_ty.is_vmgcref_type_and_not_i31() {
+            return;
+        }
+        if let Some(gc_ref) = unsafe { self.definition(store).as_mut().as_gc_ref_mut() } {
+            unsafe {
+                gc_roots_list.add_vmgcref_root(gc_ref.into(), "Wasm global");
             }
+        }
+    }
 
-            if let Some(gc_ref) = unsafe { self.definition(store).as_mut().as_gc_ref_mut() } {
-                unsafe {
-                    gc_roots_list.add_vmgcref_root(gc_ref.into(), "Wasm global");
-                }
+    #[cfg(feature="gc")]
+    pub(crate) fn offscript_clear_cache_array(&self, store:&mut StoreOpaque,
+        layout:&wasmtime_environ::GcArrayLayout)->Result<()> {
+        // Registration proves nullable GC elements; reading the handle does not
+        // create a host root. No guest allocation or collection occurs here.
+        // SAFETY: registration validated that this definition holds a GC array.
+        let Some(raw)=(unsafe{self.definition(store).as_ref().as_gc_ref().map(|r|r.unchecked_copy())})else{return Ok(())};
+        let mut store=AutoAssertNoGc::new(store);
+        let array=raw.as_arrayref(&*store.unwrap_gc_store().gc_heap).ok_or_else(||crate::format_err!("cache global is not an array"))?;
+        let length=store.unwrap_gc_store().gc_heap.array_len(array)?;
+        for index in 0..length {
+            array.write_elem(&mut store,layout,&crate::StorageType::ValType(ValType::ANYREF),index,Val::AnyRef(None))?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature="gc")]
+    pub(crate) fn offscript_bump_cache_epoch(&self,store:&mut StoreOpaque) {
+        // SAFETY: cache-array registration validated a mutable i32 global.
+        unsafe {
+            let word=self.definition(store).as_mut().as_i32_mut();
+            *word=word.wrapping_add(1);
+            if *word==0 {*word=1;} // zero is the native readers' invalid stamp
+        }
+    }
+
+    /// Offscript: the address of the `VMFuncRef` a function-reference
+    /// global holds, or `None` for a null or non-function global.
+    pub(crate) fn offscript_func_ref_address(&self, store: &StoreOpaque) -> Option<usize> {
+        match self._ty(store).content() {
+            ValType::Ref(ref_ty) if ref_ty.heap_type().top() == crate::HeapTopType::Func => {
+                let address = unsafe { self.definition(store).as_ref().as_func_ref() } as usize;
+                (address != 0).then_some(address)
             }
+            _ => None,
+        }
+    }
+
+    /// Offscript: the instance that defines this global, if any.
+    pub(crate) fn offscript_instance(&self) -> Option<InstanceId> {
+        match self.kind {
+            VMGlobalKind::Instance(_) => Some(InstanceId::from_u32(self.instance)),
+            _ => None,
         }
     }
 
@@ -359,6 +420,8 @@ impl Global {
                 &module.globals[index]
             }
             VMGlobalKind::Host(index) => unsafe { &store.host_globals()[index].get().as_ref().ty },
+            #[cfg(feature = "gc")]
+            VMGlobalKind::PrivateI32 => unreachable!("private i32 imports have no Global handle"),
             #[cfg(feature = "component-model")]
             VMGlobalKind::ComponentFlags(_) => {
                 const TY: wasmtime_environ::Global = wasmtime_environ::Global {
@@ -377,6 +440,8 @@ impl Global {
                 Some(VMOpaqueContext::from_vmcontext(store.instance(instance).vmctx()).into())
             }
             VMGlobalKind::Host(_) => None,
+            #[cfg(feature = "gc")]
+            VMGlobalKind::PrivateI32 => unreachable!("private i32 imports have no Global handle"),
             #[cfg(feature = "component-model")]
             VMGlobalKind::ComponentFlags(_) => {
                 let instance = crate::component::ComponentInstanceId::from_u32(self.instance);
@@ -397,6 +462,49 @@ impl Global {
         store.id() == self.store
     }
 
+    /// Bind a private growth signal to author resources in this Store.
+    ///
+    /// # Safety
+    /// Every resource allocated under this quota must belong to this Store,
+    /// whose lifetime must cover every subsequent grow. The global is reserved
+    /// for this protocol and cannot be exposed to author modules.
+    #[doc(hidden)]
+    pub unsafe fn offscript_growth_signal(&self,store:impl AsContext,quota:&crate::OffscriptResourceQuota)->Result<()> {
+        let context=store.as_context();
+        ensure!(self.comes_from_same_store(context.0),"wrong store for growth signal");
+        let ty=self.ty(&context);
+        ensure!(matches!(ty.content(),ValType::I32)&&ty.mutability()==crate::Mutability::Var,"growth signal must be mutable i32");
+        unsafe {quota.bind_signal(self.definition(context.0).as_ptr());}
+        Ok(())
+    }
+
+    /// Bind this Store's shared-growth signal. A foreign grow never writes it.
+    ///
+    /// # Safety
+    /// The global is private to this protocol, mutable i32, and its definition
+    /// remains live until this Store is destroyed.
+    #[doc(hidden)]
+    pub unsafe fn offscript_shared_growth_signal(&self,mut store:impl AsContextMut)->Result<()> {
+        let context=store.as_context_mut();
+        ensure!(self.comes_from_same_store(context.0),"wrong store for shared growth signal");
+        let ty=self.ty(&context);
+        ensure!(matches!(ty.content(),ValType::I32)&&ty.mutability()==crate::Mutability::Var,"growth signal must be mutable i32");
+        let signal=self.definition(context.0).as_ptr();
+        context.0.offscript_set_shared_signal(signal);
+        Ok(())
+    }
+
+    /// Private identity key for Offscript's per-store WebAssembly wrapper cache.
+    /// The key identifies the definition, including re-exported imports, and
+    /// remains stable when a linear memory grows. Never expose it to JavaScript.
+    #[doc(hidden)]
+    pub fn offscript_identity(&self, store: impl AsContext) -> usize {
+        let context = store.as_context();
+        let store = context.0;
+        assert!(self.comes_from_same_store(store));
+        self.definition(store).as_ptr().addr()
+    }
+
     /// Returns a stable identifier for this global within its store.
     ///
     /// This allows distinguishing globals when introspecting them
@@ -406,6 +514,8 @@ impl Global {
         match self.kind {
             VMGlobalKind::Instance(idx) => u64::from(self.instance) << 32 | u64::from(idx.as_u32()),
             VMGlobalKind::Host(idx) => u64::from(u32::MAX) << 32 | u64::from(idx.as_u32()),
+            #[cfg(feature = "gc")]
+            VMGlobalKind::PrivateI32 => unreachable!("private i32 imports have no Global handle"),
             #[cfg(feature = "component-model")]
             VMGlobalKind::ComponentFlags(idx) => {
                 u64::from(self.instance) << 32 | u64::from(idx.as_u32())
@@ -432,7 +542,9 @@ impl Global {
             }
             VMGlobalKind::Host(index) => unsafe {
                 NonNull::from(&mut store.host_globals()[index].get().as_mut().global)
-            },
+            }
+            #[cfg(feature = "gc")]
+            VMGlobalKind::PrivateI32 => unreachable!("private i32 imports have no Global handle"),
             #[cfg(feature = "component-model")]
             VMGlobalKind::ComponentFlags(index) => {
                 let instance = crate::component::ComponentInstanceId::from_u32(self.instance);

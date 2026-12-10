@@ -32,6 +32,8 @@ pub struct FunctionBuilderContext {
     status: SecondaryMap<Block, BlockStatus>,
     variables: PrimaryMap<Variable, Type>,
     safepoints: safepoints::SafepointSpiller,
+    non_safepoints: EntitySet<Inst>,
+    non_safepoint_ref_limit: Option<u32>,
 }
 
 /// Temporary object used to build a single Cranelift IR [`Function`].
@@ -71,7 +73,15 @@ impl FunctionBuilderContext {
             status,
             variables,
             safepoints,
+            non_safepoints,
+            non_safepoint_ref_limit,
         } = self;
+        *non_safepoint_ref_limit = None;
+        // At most 16 KiB retained for this new per-function bitset. A giant
+        // one-off body must not set every worker's retained high-water mark.
+        if non_safepoints.keys().len() > 65_536 {
+            *non_safepoints = EntitySet::new();
+        } else { non_safepoints.clear(); }
         ssa.clear();
         status.clear();
         variables.clear();
@@ -80,7 +90,7 @@ impl FunctionBuilderContext {
     }
 
     fn is_empty(&self) -> bool {
-        self.ssa.is_empty() && self.status.is_empty() && self.variables.is_empty()
+        self.ssa.is_empty() && self.status.is_empty() && self.variables.is_empty() && self.non_safepoints.is_empty()
     }
 }
 
@@ -697,6 +707,18 @@ impl<'a> FunctionBuilder<'a> {
         self.func_ctx.safepoints.make_alias_region = Some(make_alias_region);
     }
 
+    /// Restrict GC spill elision to calls at or below this live-reference count.
+    pub fn set_non_collecting_reference_limit(&mut self, max: u32) {
+        self.func_ctx.non_safepoint_ref_limit = Some(max);
+    }
+
+    /// Exclude a call proven unable to collect from the GC spilling pass.
+    /// The embedder must ensure no collector or reentrant host code is reachable.
+    pub fn declare_call_non_collecting(&mut self, inst: Inst) {
+        debug_assert!(self.func.dfg.insts[inst].opcode().is_safepoint());
+        self.func_ctx.non_safepoints.insert(inst);
+    }
+
     /// Declare that translation of the current function is complete.
     ///
     /// This resets the state of the [`FunctionBuilderContext`] in preparation to
@@ -735,10 +757,12 @@ impl<'a> FunctionBuilder<'a> {
         // to run our pass to spill those values to the stack at safepoints and
         // generate stack maps.
         if !self.func_ctx.ssa.stack_map_values().is_empty() {
-            self.func_ctx.safepoints.run(
+            self.func_ctx.safepoints.run_with_non_safepoints(
                 &mut self.func,
                 self.func_ctx.ssa.stack_map_values(),
                 frontend_config.pointer_type(),
+                &self.func_ctx.non_safepoints,
+                self.func_ctx.non_safepoint_ref_limit.unwrap_or(u32::MAX),
             );
         }
 

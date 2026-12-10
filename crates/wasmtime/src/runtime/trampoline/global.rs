@@ -83,6 +83,7 @@ pub fn generate_global_export(
         }
     }
 
-    let index = store.host_globals_mut().push(ctx)?;
+    let is_reference = matches!(global.wasm_ty, wasmtime_environ::WasmValType::Ref(_));
+    let index = store.insert_host_global(ctx, is_reference)?;
     Ok(crate::Global::from_host(store.id(), index))
 }

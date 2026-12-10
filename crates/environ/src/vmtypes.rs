@@ -155,6 +155,10 @@ macro_rules! for_each_vm_type {
                 #[readonly]
                 pub type_index: VMSharedTypeIndex,
 
+                /// Checked bounded non-collecting effect (zero for host functions).
+                #[readonly]
+                pub non_collecting: u32,
+
                 /// The VM state associated with this function.
                 ///
                 /// The actual definition of what this pointer points to depends on the
@@ -194,6 +198,10 @@ macro_rules! for_each_vm_type {
                 #[readonly]
                 #[can_move]
                 pub type_index: VMSharedTypeIndex,
+                /// Checked bounded non-collecting effect (zero for host functions).
+                #[readonly]
+                pub non_collecting: u32,
+
 
                 /// Same as `VMFuncRef::vmctx`.
                 #[readonly]
@@ -327,6 +335,9 @@ macro_rules! for_each_vm_type {
                 /// turning positive a wasm trap will be generated. This field is only
                 /// modified if wasm is configured to consume fuel.
                 pub fuel_consumed: UnsafeCell<i64>,
+
+                /// Debug assertion guard around non-safepoint calls.
+                pub non_collecting_depth: UnsafeCell<u64>,
 
                 /// Deadline epoch for interruption: if epoch-based interruption
                 /// is enabled and the global (per engine) epoch counter is
@@ -748,6 +759,17 @@ macro_rules! for_each_vm_type {
 
                 /// End of the active semi-space.
                 pub active_space_end: u32,
+
+                /// Offscript: the generational collector's card table, one
+                /// byte per `CARD_SIZE` bytes of the GC heap's whole 32-bit
+                /// index space (`CARD_TABLE_BYTES`), which compiled code sets
+                /// to 1 for every reference it stores into an object, biased
+                /// by the heap's (page-aligned) base: the card of the slot at
+                /// native address `a` is at `card_table_biased + (a >>
+                /// CARD_SHIFT)`. It changes when the heap's memory moves, like
+                /// the base, so compiled code reloads it after calls. Zero for
+                /// the other collectors.
+                pub card_table_biased: usize,
             }
 
             /// The null collector's JIT-accessible bump-allocation state.

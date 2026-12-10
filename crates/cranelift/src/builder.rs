@@ -116,6 +116,19 @@ impl CompilerBuilder for Builder {
         self.tunables.as_ref()
     }
 
+    fn metadata(&self) -> Result<wasmtime_environ::CompilerMetadata> {
+        // Finishing settings checks target constraints (e.g. SIMD extensions).
+        // The temporary ISA owns only configuration; no Compiler, compilation
+        // contexts, code memory, or worker pool is constructed here.
+        let isa = self.inner.build()?;
+        Ok(wasmtime_environ::CompilerMetadata {
+            triple: isa.triple().clone(),
+            flags: crate::clif_flags_to_wasmtime(isa.flags().iter()),
+            isa_flags: crate::clif_flags_to_wasmtime(isa.isa_flags()),
+            branch_protection: isa.is_branch_protection_enabled(),
+        })
+    }
+
     fn build(&self) -> Result<Box<dyn wasmtime_environ::Compiler>> {
         let isa = self.inner.build()?;
         Ok(Box::new(crate::compiler::Compiler::new(

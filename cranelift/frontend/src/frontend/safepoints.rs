@@ -1,7 +1,7 @@
 //! Support for safepoints and stack maps.
 
 use super::*;
-use crate::{HashMap, HashSet};
+use crate::HashMap;
 use core::ops::{Index, IndexMut};
 
 #[derive(Clone, Copy)]
@@ -100,80 +100,120 @@ impl<T> SlotSizeMap<T> {
 
 /// A set of live values.
 ///
-/// Make sure to copy to a vec and sort, or something, before iterating over the
-/// values to ensure deterministic output.
-type LiveSet = HashSet<ir::Value>;
+/// Offscript: a sorted vector without duplicates instead of a hash set. The
+/// fixed point unions whole sets into each other for every block it visits;
+/// merging sorted runs costs a fraction of hashing every member, which made
+/// this analysis superlinear for functions with many GC references and
+/// blocks. The sets' contents, and so the output, are unchanged.
+type LiveSet = Vec<ir::Value>;
 
-/// A worklist of blocks' post-order indices that we need to process.
-#[derive(Default)]
-struct Worklist {
-    /// Stack of blocks to process.
-    stack: Vec<u32>,
-
-    /// The set of blocks that need to be updated.
-    ///
-    /// This is a subset of the elements present in `self.stack`, *not* the
-    /// exact same elements. `self.stack` is allowed to have duplicates, and
-    /// once we pop the first occurrence of a duplicate, we remove it from this
-    /// set, since it no longer needs updates at that point. This potentially
-    /// uses more stack space than necessary, but prefers processing immediate
-    /// predecessors, and therefore inner loop bodies before continuing to
-    /// process outer loop bodies. This ultimately results in fewer iterations
-    /// required to reach a fixed point.
-    need_updates: HashSet<u32>,
-}
-
-impl Extend<u32> for Worklist {
-    fn extend<T>(&mut self, iter: T)
-    where
-        T: IntoIterator<Item = u32>,
-    {
-        for block_index in iter {
-            self.push(block_index);
-        }
+/// `dst = dst ∪ src`, both sorted without duplicates.
+fn union_into(dst: &mut LiveSet, src: &[ir::Value], scratch: &mut LiveSet) {
+    if src.is_empty() {
+        return;
     }
-}
-
-impl Worklist {
-    fn clear(&mut self) {
-        let Worklist {
-            stack,
-            need_updates,
-        } = self;
-        stack.clear();
-        need_updates.clear();
+    if dst.is_empty() {
+        dst.extend_from_slice(src);
+        return;
     }
-
-    fn reserve(&mut self, capacity: usize) {
-        let Worklist {
-            stack,
-            need_updates,
-        } = self;
-        stack.reserve(capacity);
-        need_updates.reserve(capacity);
+    // Common case: nothing new.
+    if src.len() <= dst.len() && src.iter().all(|v| dst.binary_search(v).is_ok()) {
+        return;
     }
-
-    fn push(&mut self, block_index: u32) {
-        // Mark this block as needing an update. If it wasn't in `self.stack`,
-        // now it is and it needs an update. If it was already in `self.stack`,
-        // then pushing this copy logically hoists it to the top of the
-        // stack. See the above note about processing inner-most loops first.
-        self.need_updates.insert(block_index);
-        self.stack.push(block_index);
-    }
-
-    fn pop(&mut self) -> Option<u32> {
-        while let Some(block_index) = self.stack.pop() {
-            // If this block was pushed multiple times, we only need to update
-            // it once, so remove it from the need-updates set. In other words
-            // it was logically hoisted up to the top of the stack, while this
-            // entry was left behind, and we already popped the hoisted
-            // copy. See the above note about processing inner-most loops first.
-            if self.need_updates.remove(&block_index) {
-                return Some(block_index);
+    scratch.clear();
+    scratch.reserve(dst.len() + src.len());
+    let (mut i, mut j) = (0, 0);
+    while i < dst.len() && j < src.len() {
+        match dst[i].cmp(&src[j]) {
+            core::cmp::Ordering::Less => {
+                scratch.push(dst[i]);
+                i += 1;
+            }
+            core::cmp::Ordering::Greater => {
+                scratch.push(src[j]);
+                j += 1;
+            }
+            core::cmp::Ordering::Equal => {
+                scratch.push(dst[i]);
+                i += 1;
+                j += 1;
             }
         }
-        None
+    }
+    scratch.extend_from_slice(&dst[i..]);
+    scratch.extend_from_slice(&src[j..]);
+    core::mem::swap(dst, scratch);
+}
+
+/// The live set of the block being walked: a bit per value of the function
+/// and the values inserted since the last reset (some of them since
+/// removed).
+#[derive(Default)]
+struct CurrentlyLive {
+    active: usize,
+    bits: Vec<u64>,
+    members: Vec<ir::Value>,
+}
+
+impl CurrentlyLive {
+    fn reset(&mut self, num_values: usize) {
+        self.active = 0;
+        for val in self.members.drain(..) {
+            let index = val.as_u32() as usize;
+            self.bits[index / 64] &= !(1 << (index % 64));
+        }
+        let words = num_values.div_ceil(64);
+        if self.bits.len() < words {
+            self.bits.resize(words, 0);
+        }
+    }
+
+    fn contains(&self, val: ir::Value) -> bool {
+        let index = val.as_u32() as usize;
+        self.bits
+            .get(index / 64)
+            .is_some_and(|word| word & (1 << (index % 64)) != 0)
+    }
+
+    fn insert(&mut self, val: ir::Value) -> bool {
+        let index = val.as_u32() as usize;
+        let word = &mut self.bits[index / 64];
+        let bit = 1 << (index % 64);
+        if *word & bit != 0 {
+            return false;
+        }
+        *word |= bit;
+        self.active += 1;
+        self.members.push(val);
+        true
+    }
+
+    fn remove(&mut self, val: ir::Value) -> bool {
+        let index = val.as_u32() as usize;
+        let Some(word) = self.bits.get_mut(index / 64) else {
+            return false;
+        };
+        let bit = 1 << (index % 64);
+        let present = *word & bit != 0;
+        *word &= !bit;
+        if present { self.active -= 1; }
+        present
+    }
+
+    /// The members, sorted.
+    fn sorted_into(&self, out: &mut LiveSet) {
+        out.clear();
+        out.extend(self.members.iter().copied().filter(|val| self.contains(*val)));
+        out.sort_unstable();
+        out.dedup();
+    }
+}
+
+impl core::fmt::Debug for CurrentlyLive {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let mut live = LiveSet::new();
+        self.sorted_into(&mut live);
+        live.fmt(f)
     }
 }
 
@@ -249,9 +289,6 @@ pub(crate) struct LivenessAnalysis {
     /// of its direct (non-transitive) predecessors.
     predecessors: Vec<SmallVec<[u32; 4]>>,
 
-    /// A worklist of blocks to process. Used to determine which blocks need
-    /// updates cascaded to them and when we reach a fixed-point.
-    worklist: Worklist,
 
     /// A map from a block's post-order index to its live-in set.
     live_ins: Vec<LiveSet>,
@@ -261,7 +298,14 @@ pub(crate) struct LivenessAnalysis {
 
     /// The set of each needs-stack-map value that is currently live while
     /// processing a block.
-    currently_live: LiveSet,
+    currently_live: CurrentlyLive,
+
+    /// Blocks (by post-order index) to visit in the next sweep.
+    dirty: Vec<bool>,
+
+    /// Scratch space for set unions and sorted copies.
+    scratch: LiveSet,
+    sorted: LiveSet,
 
     /// A mapping from each safepoint instruction to the set of needs-stack-map
     /// values that are live across it.
@@ -279,10 +323,12 @@ impl Default for LivenessAnalysis {
             post_order: Default::default(),
             block_to_index: SecondaryMap::with_default(u32::MAX),
             predecessors: Default::default(),
-            worklist: Default::default(),
             live_ins: Default::default(),
             live_outs: Default::default(),
             currently_live: Default::default(),
+            dirty: Default::default(),
+            scratch: Default::default(),
+            sorted: Default::default(),
             safepoints: Default::default(),
             live_across_any_safepoint: Default::default(),
         }
@@ -304,21 +350,32 @@ impl LivenessAnalysis {
             post_order,
             block_to_index,
             predecessors,
-            worklist,
             live_ins,
             live_outs,
             currently_live,
+            dirty: _,
+            scratch: _,
+            sorted: _,
             safepoints,
             live_across_any_safepoint,
         } = self;
+        // Offscript: keep the per-block sets' allocations for the next
+        // function, unless one grew large (clearing costs its capacity).
+        // Only the previous function's blocks' sets are in use; the rest
+        // were cleared before.
+        let used = post_order.len().min(live_ins.len());
         dfs.clear();
         post_order.clear();
         block_to_index.clear();
         predecessors.clear();
-        worklist.clear();
-        live_ins.clear();
-        live_outs.clear();
-        currently_live.clear();
+        for set in live_ins[..used].iter_mut().chain(live_outs[..used].iter_mut()) {
+            if set.capacity() > 64 {
+                *set = LiveSet::default();
+            } else {
+                set.clear();
+            }
+        }
+        currently_live.reset(0);
         safepoints.clear();
         live_across_any_safepoint.clear();
     }
@@ -331,10 +388,12 @@ impl LivenessAnalysis {
             post_order,
             block_to_index,
             predecessors,
-            worklist,
             live_ins,
             live_outs,
             currently_live: _,
+            dirty: _,
+            scratch: _,
+            sorted: _,
             safepoints: _,
             live_across_any_safepoint: _,
         } = self;
@@ -342,10 +401,11 @@ impl LivenessAnalysis {
         block_to_index.resize(func.dfg.num_blocks());
 
         let capacity = post_order.len();
-        worklist.reserve(capacity);
         predecessors.resize(capacity, Default::default());
-        live_ins.resize(capacity, Default::default());
-        live_outs.resize(capacity, Default::default());
+        if live_ins.len() < capacity {
+            live_ins.resize(capacity, Default::default());
+            live_outs.resize(capacity, Default::default());
+        }
     }
 
     fn initialize_block_to_index_map(&mut self) {
@@ -369,7 +429,7 @@ impl LivenessAnalysis {
     /// Process a value's definition, removing it from the currently-live set.
     fn process_def(&mut self, func: &Function, val: ir::Value) {
         debug_assert!(!func.dfg.value_is_alias(val));
-        if self.currently_live.remove(&val) {
+        if self.currently_live.remove(val) {
             log::trace!("liveness:   defining {val:?}, removing it from the live set");
         }
     }
@@ -382,10 +442,10 @@ impl LivenessAnalysis {
         );
         log::trace!("liveness:     live set = {:?}", self.currently_live);
 
-        let mut live = self.currently_live.iter().copied().collect::<SmallVec<_>>();
+        self.currently_live.sorted_into(&mut self.sorted);
         // Keep order deterministic since we add stack map entries in this
-        // order.
-        live.sort();
+        // order (sorted).
+        let live = self.sorted.iter().copied().collect::<SmallVec<_>>();
         debug_assert!(live.iter().all(|v| !func.dfg.value_is_alias(*v)));
 
         self.live_across_any_safepoint.extend(live.iter().copied());
@@ -411,14 +471,17 @@ impl LivenessAnalysis {
         stack_map_values: &EntitySet<ir::Value>,
         block_index: usize,
         record_safepoints: RecordSafepoints,
+        non_safepoints: &EntitySet<Inst>,
+        reference_limit: u32,
     ) {
         let block = self.post_order[block_index];
         log::trace!("liveness: traversing {block:?}");
 
         // Reset the currently-live set to this block's live-out set.
-        self.currently_live.clear();
-        self.currently_live
-            .extend(self.live_outs[block_index].iter().copied());
+        self.currently_live.reset(func.dfg.num_values());
+        for val in &self.live_outs[block_index] {
+            self.currently_live.insert(*val);
+        }
 
         // Now process this block's instructions, incrementally building its
         // live-in set inside the currently-live set.
@@ -450,7 +513,7 @@ impl LivenessAnalysis {
             // 3. If this instruction is a safepoint and we've been
             // asked to record safepoints, then do so.
             let opcode = func.dfg.insts[inst].opcode();
-            if record_safepoints == RecordSafepoints::Yes && opcode.is_safepoint() {
+            if record_safepoints == RecordSafepoints::Yes && opcode.is_safepoint() && !(non_safepoints.contains(inst) && self.currently_live.active <= reference_limit as usize) {
                 self.record_safepoint(func, inst);
             }
 
@@ -491,61 +554,83 @@ impl LivenessAnalysis {
     }
 
     /// Run the liveness analysis on the given function.
+    #[cfg(test)]
     pub fn run(&mut self, func: &mut Function, stack_map_values: &EntitySet<ir::Value>) {
+        self.run_with_non_safepoints(func, stack_map_values, &EntitySet::new(), u32::MAX);
+    }
+
+    fn run_with_non_safepoints(&mut self, func: &mut Function, stack_map_values: &EntitySet<ir::Value>, non_safepoints: &EntitySet<Inst>, reference_limit: u32) {
         self.clear();
         self.post_order.extend(self.dfs.post_order_iter(func));
         self.reserve_capacity(func);
         self.initialize_block_to_index_map();
         self.initialize_predecessors_map(func);
 
-        // Initially enqueue all blocks for processing. We push them in reverse
-        // post-order (which yields them in post-order when popped) because if
-        // there are no back-edges in the control-flow graph, post-order will
-        // result in only a single pass over the blocks.
-        self.worklist
-            .extend((0..u32::try_from(self.post_order.len()).unwrap()).rev());
+        // Offscript: sweep the blocks in post-order, visiting only those
+        // whose successors' live-in sets changed since their last visit,
+        // until a sweep changes nothing. The least fixed point does not
+        // depend on the order, so the live sets are the ones the upstream
+        // LIFO worklist computes. That worklist re-propagated each loop's
+        // values around the loop separately: in a 1 MB function with 10,623
+        // blocks it took 1.6 M block visits; post-order sweeps converge in
+        // about loop-nesting-depth + 2 passes.
+        let blocks = self.post_order.len();
+        self.dirty.clear();
+        self.dirty.resize(blocks, true);
+        let mut any = true;
+        while any {
+            any = false;
+            for block_index in 0..blocks {
+                if !self.dirty[block_index] {
+                    continue;
+                }
+                self.dirty[block_index] = false;
+                any = true;
 
-        // Pump the worklist until we reach a fixed-point.
-        while let Some(block_index) = self.worklist.pop() {
-            let block_index = usize::try_from(block_index).unwrap();
+                // Because our live sets grow monotonically, we just need to see if
+                // the size changed to determine whether the whole set changed.
+                let initial_live_in_len = self.live_ins[block_index].len();
 
-            // Because our live sets grow monotonically, we just need to see if
-            // the size changed to determine whether the whole set changed.
-            let initial_live_in_len = self.live_ins[block_index].len();
+                // The live-out set for a block is the union of the live-in sets of
+                // its successors.
+                for successor in func.block_successors(self.post_order[block_index]) {
+                    let successor_index = self.block_to_index[successor];
+                    debug_assert_ne!(successor_index, u32::MAX);
+                    let successor_index = usize::try_from(successor_index).unwrap();
+                    union_into(
+                        &mut self.live_outs[block_index],
+                        &self.live_ins[successor_index],
+                        &mut self.scratch,
+                    );
+                }
+                debug_assert!(
+                    self.live_outs[block_index]
+                        .iter()
+                        .all(|v| !func.dfg.value_is_alias(*v))
+                );
 
-            // The live-out set for a block is the union of the live-in sets of
-            // its successors.
-            for successor in func.block_successors(self.post_order[block_index]) {
-                let successor_index = self.block_to_index[successor];
-                debug_assert_ne!(successor_index, u32::MAX);
-                let successor_index = usize::try_from(successor_index).unwrap();
-                self.live_outs[block_index].extend(self.live_ins[successor_index].iter().copied());
-            }
-            debug_assert!(
-                self.live_outs[block_index]
-                    .iter()
-                    .all(|v| !func.dfg.value_is_alias(*v))
-            );
+                // Process the block to compute its live-in set, but do not record
+                // safepoints yet, as we haven't yet processed loop back edges (see
+                // below).
+                self.process_block(func, stack_map_values, block_index, RecordSafepoints::No, non_safepoints, reference_limit);
 
-            // Process the block to compute its live-in set, but do not record
-            // safepoints yet, as we haven't yet processed loop back edges (see
-            // below).
-            self.process_block(func, stack_map_values, block_index, RecordSafepoints::No);
+                // The live-in set for a block is the set of values that are still
+                // live after the block's instructions have been processed.
+                self.currently_live.sorted_into(&mut self.sorted);
+                union_into(&mut self.live_ins[block_index], &self.sorted, &mut self.scratch);
+                debug_assert!(
+                    self.live_ins[block_index]
+                        .iter()
+                        .all(|v| !func.dfg.value_is_alias(*v))
+                );
 
-            // The live-in set for a block is the set of values that are still
-            // live after the block's instructions have been processed.
-            self.live_ins[block_index].extend(self.currently_live.iter().copied());
-            debug_assert!(
-                self.live_ins[block_index]
-                    .iter()
-                    .all(|v| !func.dfg.value_is_alias(*v))
-            );
-
-            // If the live-in set changed, then we need to revisit all this
-            // block's predecessors.
-            if self.live_ins[block_index].len() != initial_live_in_len {
-                self.worklist
-                    .extend(self.predecessors[block_index].iter().copied());
+                // If the live-in set changed, then we need to revisit all this
+                // block's predecessors.
+                if self.live_ins[block_index].len() != initial_live_in_len {
+                    for &predecessor in &self.predecessors[block_index] {
+                        self.dirty[predecessor as usize] = true;
+                    }
+                }
             }
         }
 
@@ -553,10 +638,15 @@ impl LivenessAnalysis {
         // each safepoint instruction in each block, backwards from the block's
         // live-out set.
         for block_index in 0..self.post_order.len() {
-            self.process_block(func, stack_map_values, block_index, RecordSafepoints::Yes);
+            self.process_block(func, stack_map_values, block_index, RecordSafepoints::Yes, non_safepoints, reference_limit);
 
             debug_assert_eq!(
-                self.currently_live, self.live_ins[block_index],
+                {
+                    let mut live = LiveSet::new();
+                    self.currently_live.sorted_into(&mut live);
+                    live
+                },
+                self.live_ins[block_index],
                 "when we recompute the live-in set for a block as part of \
                  computing live sets at each safepoint, we should get the same \
                  result we computed in the fixed-point"
@@ -671,11 +761,23 @@ impl SafepointSpiller {
     /// Identify needs-stack-map values that are live across safepoints, and
     /// rewrite the function's instructions to spill and reload them as
     /// necessary.
+    #[cfg(test)]
     pub fn run(
         &mut self,
         func: &mut Function,
         stack_map_values: &EntitySet<ir::Value>,
         pointer_type: ir::Type,
+    ) {
+        self.run_with_non_safepoints(func, stack_map_values, pointer_type, &EntitySet::new(), u32::MAX);
+    }
+
+    pub fn run_with_non_safepoints(
+        &mut self,
+        func: &mut Function,
+        stack_map_values: &EntitySet<ir::Value>,
+        pointer_type: ir::Type,
+        non_safepoints: &EntitySet<Inst>,
+        reference_limit: u32,
     ) {
         log::trace!("values needing inclusion in stack maps: {stack_map_values:?}");
         log::trace!(
@@ -684,7 +786,7 @@ impl SafepointSpiller {
         );
 
         self.clear();
-        self.liveness.run(func, stack_map_values);
+        self.liveness.run_with_non_safepoints(func, stack_map_values, non_safepoints, reference_limit);
         self.rewrite(func, pointer_type);
 
         log::trace!(
@@ -697,9 +799,15 @@ impl SafepointSpiller {
     /// included in stack maps and is live across any safepoints.
     ///
     /// The given cursor must point just after this value's definition.
-    fn rewrite_def(&mut self, pos: &mut FuncCursor<'_>, val: ir::Value, pointer_type: ir::Type) {
+    fn rewrite_def(
+        &mut self,
+        pos: &mut FuncCursor<'_>,
+        val: ir::Value,
+        pointer_type: ir::Type,
+    ) -> Option<(ir::StackSlot, Inst)> {
         debug_assert!(!pos.func.dfg.value_is_alias(val));
-        if let Some(slot) = self.stack_slots.get(val) {
+        let slot = self.stack_slots.get(val)?;
+        {
             let ty = pos.func.dfg.value_type(val);
 
             let mut flags = ir::MemFlagsData::trusted();
@@ -723,7 +831,206 @@ impl SafepointSpiller {
             // of it, and therefore this stack slot is now available for reuse.
             let size = SlotSize::try_from(ty).unwrap();
             self.stack_slots.free_stack_slot(size, slot);
+            Some((slot, inst))
         }
+    }
+
+    /// Offscript: move block parameters' spills onto the edges that change
+    /// them.
+    ///
+    /// A block parameter that is live across a safepoint is stored to its
+    /// slot at the head of its block, on every entry. Every use of it is a
+    /// reload from that slot, including the use that passes it back around a
+    /// loop, so on such an edge the head store writes the slot's own
+    /// contents back. An interpreter's dispatch loop carries its state this
+    /// way and paid one store, and one register or stack move, per value per
+    /// dispatch.
+    ///
+    /// For each such parameter with at least one edge that passes a reload of
+    /// its own slot, taken just before the branch, the store moves to the
+    /// other edges (splitting those that leave a conditional branch) and the
+    /// parameter, which then has no use left, is removed. The slot holds the
+    /// parameter's value at every point where it did before: each entry edge
+    /// either stores it or found it there.
+    fn sink_param_spills(
+        &mut self,
+        func: &mut Function,
+        pointer_type: ir::Type,
+        spills: &[(ir::Block, ir::Value, ir::StackSlot, Inst)],
+    ) {
+        if spills.is_empty() || !sink_param_spills_enabled() {
+            return;
+        }
+        // Predecessor edges of the blocks concerned: (source, terminator,
+        // destination index).
+        let mut edges: HashMap<ir::Block, SmallVec<[(ir::Block, Inst, usize); 4]>> =
+            HashMap::default();
+        for (block, ..) in spills {
+            edges.entry(*block).or_default();
+        }
+        for source in func.layout.blocks() {
+            let Some(terminator) = func.layout.last_inst(source) else { continue };
+            let dests = func.dfg.insts[terminator]
+                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables);
+            for (index, call) in dests.iter().enumerate() {
+                if let Some(list) = edges.get_mut(&call.block(&func.dfg.value_lists)) {
+                    list.push((source, terminator, index));
+                }
+            }
+        }
+
+        for &(block, param, slot, store) in spills {
+            let Some(position) = func.dfg.block_params(block).iter().position(|p| *p == param)
+            else {
+                continue;
+            };
+            let list = edges[&block].clone();
+            if list.is_empty() {
+                continue;
+            }
+            // Per edge: the argument, and whether it is a reload of `slot`.
+            let mut plan: SmallVec<[(ir::Value, bool); 4]> = SmallVec::new();
+            let mut possible = true;
+            let mut any_same = false;
+            for &(_, terminator, index) in &list {
+                let call = func.dfg.insts[terminator]
+                    .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)[index];
+                let Some(ir::BlockArg::Value(arg)) = call.args(&func.dfg.value_lists).nth(position)
+                else {
+                    possible = false;
+                    break;
+                };
+                let arg = func.dfg.resolve_aliases(arg);
+                let same = Self::reloads_slot_before(func, arg, slot, terminator);
+                if !same
+                    && !matches!(
+                        func.dfg.insts[terminator].opcode(),
+                        ir::Opcode::Jump | ir::Opcode::Brif
+                    )
+                {
+                    possible = false;
+                    break;
+                }
+                any_same |= same;
+                plan.push((arg, same));
+            }
+            if !possible || !any_same {
+                continue;
+            }
+
+            let ty = func.dfg.value_type(param);
+            let list_len = list.len();
+            for edge in 0..list_len {
+                let (source, terminator, index) = edges[&block][edge];
+                let (arg, same) = plan[edge];
+                if same {
+                    continue;
+                }
+                let mut flags = ir::MemFlagsData::trusted();
+                flags.set_notrap();
+                if let Some(make_alias_region) = &self.make_alias_region {
+                    if let Some(region) = make_alias_region(&mut func.dfg.alias_regions, ty, slot, 0)
+                    {
+                        flags.set_alias_region(Some(region));
+                    }
+                }
+                if func.dfg.insts[terminator].opcode() == ir::Opcode::Jump {
+                    let mut pos = FuncCursor::new(func).at_inst(terminator);
+                    let addr = pos.ins().stack_addr(pointer_type, slot, 0);
+                    pos.ins().store(flags, arg, addr, 0);
+                } else {
+                    // A conditional branch: the store belongs to this edge only.
+                    let call = func.dfg.insts[terminator]
+                        .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+                        [index];
+                    let args: SmallVec<[ir::BlockArg; 8]> =
+                        call.args(&func.dfg.value_lists).collect();
+                    let landing = func.dfg.make_block();
+                    func.layout.insert_block_after(landing, source);
+                    if func.layout.is_cold(block) {
+                        func.layout.set_cold(landing);
+                    }
+                    let mut pos = FuncCursor::new(func).at_bottom(landing);
+                    let addr = pos.ins().stack_addr(pointer_type, slot, 0);
+                    pos.ins().store(flags, arg, addr, 0);
+                    let jump = pos.ins().jump(block, &args);
+                    let new_call = ir::BlockCall::new(landing, [], &mut func.dfg.value_lists);
+                    let dfg = &mut func.dfg;
+                    dfg.insts[terminator]
+                        .branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables)
+                        [index] = new_call;
+                    edges.get_mut(&block).unwrap()[edge] = (landing, jump, 0);
+                }
+            }
+
+            // Every use of the parameter was rewritten to a reload, so with
+            // its store gone nothing names it: drop it and its arguments.
+            func.layout.remove_inst(store);
+            for edge in 0..list_len {
+                let (_, terminator, index) = edges[&block][edge];
+                let dfg = &mut func.dfg;
+                let mut call = dfg.insts[terminator]
+                    .branch_destination(&dfg.jump_tables, &dfg.exception_tables)[index];
+                call.remove(position, &mut dfg.value_lists);
+                dfg.insts[terminator]
+                    .branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables)
+                    [index] = call;
+            }
+            func.dfg.remove_block_param(param);
+        }
+    }
+
+    /// Whether `value` is a load of `slot` in `terminator`'s block with only
+    /// other reloads between it and `terminator`.
+    fn reloads_slot_before(
+        func: &Function,
+        value: ir::Value,
+        slot: ir::StackSlot,
+        terminator: Inst,
+    ) -> bool {
+        let ir::ValueDef::Result(load, 0) = func.dfg.value_def(value) else {
+            return false;
+        };
+        let ir::InstructionData::Load { opcode: ir::Opcode::Load, arg, offset, .. } =
+            func.dfg.insts[load]
+        else {
+            return false;
+        };
+        if i32::from(offset) != 0 {
+            return false;
+        }
+        let ir::ValueDef::Result(addr, 0) = func.dfg.value_def(func.dfg.resolve_aliases(arg))
+        else {
+            return false;
+        };
+        match func.dfg.insts[addr] {
+            ir::InstructionData::StackAddr {
+                opcode: ir::Opcode::StackAddr,
+                stack_slot,
+                offset,
+            } if stack_slot == slot && i32::from(offset) == 0 => {}
+            _ => return false,
+        }
+        if func.layout.inst_block(load) != func.layout.inst_block(terminator) {
+            return false;
+        }
+        let mut next = func.layout.next_inst(load);
+        for _ in 0..256 {
+            match next {
+                Some(inst) if inst == terminator => return true,
+                Some(inst) => {
+                    if !matches!(
+                        func.dfg.insts[inst].opcode(),
+                        ir::Opcode::Load | ir::Opcode::StackAddr
+                    ) {
+                        return false;
+                    }
+                    next = func.layout.next_inst(inst);
+                }
+                None => return false,
+            }
+        }
+        false
     }
 
     /// Add a stack map entry for each needs-stack-map value that is live across
@@ -900,8 +1207,15 @@ impl SafepointSpiller {
     /// 3. Uses of needs-stack-map values that have been spilled to a stack slot
     ///    need to be replaced with reloads from the slot.
     fn rewrite(&mut self, func: &mut Function, pointer_type: ir::Type) {
+        // Offscript: without a value live across a safepoint, this pass
+        // cannot emit any spills, reloads, stack-map entries or split edges.
+        if self.liveness.live_across_any_safepoint.is_empty() {
+            return;
+        }
+
         // Shared temporary storage for operand and result lists.
         let mut vals: SmallVec<[_; 8]> = Default::default();
+        let mut param_spills: Vec<(ir::Block, ir::Value, ir::StackSlot, Inst)> = Vec::new();
 
         // Rewrite the function's instructions in post-order. This ensures that
         // we rewrite uses before defs, and therefore once we see a def we know
@@ -918,19 +1232,24 @@ impl SafepointSpiller {
             // across the whole loop, rather than just at the first use site we
             // see within the loop, which could otherwise lead to incorrect
             // stack slot reuse.
-            vals.extend(
-                self.liveness.live_outs[block_index]
-                    .iter()
-                    .copied()
-                    .filter(|val| self.liveness.live_across_any_safepoint.contains(*val)),
-            );
-            vals.sort_unstable();
-            for val in vals.drain(..) {
-                self.stack_slots.get_or_create_stack_slot(func, val);
+            // Offscript: live-out sets are already sorted and unique.
+            // Filtering preserves their order, so neither a scratch copy nor
+            // another sort is needed to keep stack-slot assignment stable.
+            for &val in &self.liveness.live_outs[block_index] {
+                if self.liveness.live_across_any_safepoint.contains(val) {
+                    self.stack_slots.get_or_create_stack_slot(func, val);
+                }
             }
 
             let mut option_inst = func.layout.last_inst(block);
             while let Some(inst) = option_inst {
+                // Offscript: visit only the original instructions. Reloads
+                // inserted before `inst` contain only a stack address and a
+                // load; their new values cannot need spilling or reloading.
+                // Looking up the predecessor after rewriting would walk both
+                // inserted instructions again for every rewritten use.
+                option_inst = func.layout.prev_inst(inst);
+
                 // If this instruction defines a needs-stack-map value that is
                 // live across a safepoint, then spill the value to its stack
                 // slot.
@@ -971,7 +1290,6 @@ impl SafepointSpiller {
                     vals.clear();
                 }
 
-                option_inst = func.layout.prev_inst(inst);
             }
 
             // Spill needs-stack-map values defined by block parameters to their
@@ -981,9 +1299,26 @@ impl SafepointSpiller {
             vals.clear();
             vals.extend_from_slice(pos.func.dfg.block_params(block));
             for val in vals.drain(..) {
-                self.rewrite_def(&mut pos, val, pointer_type);
+                if let Some((slot, store)) = self.rewrite_def(&mut pos, val, pointer_type) {
+                    param_spills.push((block, val, slot, store));
+                }
             }
         }
+        self.sink_param_spills(func, pointer_type, &param_spills);
+    }
+}
+
+/// Offscript measurement switch: `OFFSCRIPT_SINK_PARAM_SPILLS=0` keeps
+/// every block parameter's spill at the head of its block.
+fn sink_param_spills_enabled() -> bool {
+    #[cfg(feature = "std")]
+    {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| std::env::var("OFFSCRIPT_SINK_PARAM_SPILLS").as_deref() != Ok("0"))
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        true
     }
 }
 

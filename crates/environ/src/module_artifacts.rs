@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 
 /// Description of where a function is located in the text section of a
 /// compiled image.
+#[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FunctionLoc {
     /// The byte offset from the start of the text section where this
@@ -23,6 +24,9 @@ pub struct FunctionLoc {
     /// The byte length of this function's function body.
     pub length: u32,
 }
+
+const _: () = assert!(core::mem::size_of::<FunctionLoc>() == 8);
+const _: () = assert!(core::mem::align_of::<FunctionLoc>() == 4);
 
 impl FunctionLoc {
     /// Is this an empty function location?
@@ -84,6 +88,7 @@ impl CompiledFunctionsTableBuilder {
                 src_loc_starts: TryPrimaryMap::new(),
                 sparse_indices: TryPrimaryMap::new(),
                 func_locs: TryPrimaryMap::new(),
+                mapped_func_locs: None,
                 src_locs: TryPrimaryMap::new(),
             },
         }
@@ -280,10 +285,10 @@ cranelift_entity::entity_impl!(SrcLocIndex);
 ///    table of the function locations for just trampolines of that new kind. We
 ///    should be able to store and query all kinds of functions uniformly.
 //
-// TODO: This structure could be directly encoded as raw ELF sections, instead
-// of a `struct` containing a bunch of `PrimaryMap`s, which would allow us to
-// avoid the serialize/deserialize runtime costs.
-#[derive(Debug, Serialize, Deserialize)]
+// Core-module function locations are mapped directly from an aligned ELF section.
+// The smaller namespace/source maps still use postcard; components retain the
+// complete owned representation.
+#[derive(Debug, Deserialize)]
 pub struct CompiledFunctionsTable {
     /// A binary-search index for this table, mapping raw `FuncKeyNamespace`s to
     /// their associated `NamespaceIndex`. That `NamespaceIndex` can then be
@@ -340,6 +345,9 @@ pub struct CompiledFunctionsTable {
     /// represented with `FunctionLoc::none()`.
     func_locs: TryPrimaryMap<FuncLocIndex, FunctionLoc>,
 
+    #[serde(skip)]
+    mapped_func_locs: Option<MappedFunctionLocations>,
+
     /// `self.src_locs[i]` contains the initial source location of
     /// `FuncKey::from_parts(self.namespaces[ns], i - start)`'s function, where
     /// `ns` and `start` are determined by `self.src_loc_starts`.
@@ -348,7 +356,76 @@ pub struct CompiledFunctionsTable {
     src_locs: TryPrimaryMap<SrcLocIndex, FilePos>,
 }
 
+impl serde::Serialize for CompiledFunctionsTable {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut fields = serializer.serialize_struct("CompiledFunctionsTable", 7)?;
+        fields.serialize_field("namespaces", &self.namespaces)?;
+        fields.serialize_field("func_loc_starts", &self.func_loc_starts)?;
+        fields.serialize_field("sparse_starts", &self.sparse_starts)?;
+        fields.serialize_field("src_loc_starts", &self.src_loc_starts)?;
+        fields.serialize_field("sparse_indices", &self.sparse_indices)?;
+        fields.serialize_field("func_locs", self.function_locations())?;
+        fields.serialize_field("src_locs", &self.src_locs)?;
+        fields.end()
+    }
+}
+
+/// Immutable function locations backed by a retained native artifact.
+struct MappedFunctionLocations {
+    ptr: core::ptr::NonNull<FunctionLoc>,
+    len: usize,
+    _owner: alloc::sync::Arc<dyn core::any::Any + Send + Sync>,
+}
+
+// SAFETY: the constructor requires immutable storage retained by a Send + Sync owner.
+unsafe impl Send for MappedFunctionLocations {}
+unsafe impl Sync for MappedFunctionLocations {}
+
+impl fmt::Debug for MappedFunctionLocations {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MappedFunctionLocations").field("len", &self.len).finish()
+    }
+}
+
 impl CompiledFunctionsTable {
+    /// The immutable function locations in text order.
+    #[inline]
+    pub fn function_locations(&self) -> &[FunctionLoc] {
+        match &self.mapped_func_locs {
+            // SAFETY: set_mapped_function_locations retains their immutable backing storage.
+            Some(mapped) => unsafe { core::slice::from_raw_parts(mapped.ptr.as_ptr(), mapped.len) },
+            None => self.func_locs.as_values_slice(),
+        }
+    }
+
+    /// Serialize a core-module index whose locations live in a separate ELF section.
+    pub fn without_function_locations<R>(&mut self, f: impl FnOnce(&Self) -> R) -> R {
+        debug_assert!(self.mapped_func_locs.is_none());
+        let locs = core::mem::replace(&mut self.func_locs, TryPrimaryMap::new());
+        let result = f(self);
+        self.func_locs = locs;
+        result
+    }
+
+    /// Use a native artifact's aligned location array instead of an owned allocation.
+    ///
+    /// # Safety
+    /// `locations` must remain valid and immutable until `owner` is dropped.
+    /// The locations must describe this table, in the same order as its owned array.
+    pub unsafe fn set_mapped_function_locations(
+        &mut self,
+        locations: &[FunctionLoc],
+        owner: alloc::sync::Arc<dyn core::any::Any + Send + Sync>,
+    ) {
+        self.mapped_func_locs = Some(MappedFunctionLocations {
+            ptr: core::ptr::NonNull::new(locations.as_ptr().cast_mut()).unwrap(),
+            len: locations.len(),
+            _owner: owner,
+        });
+        self.func_locs = TryPrimaryMap::new();
+    }
+
     #[inline]
     fn namespace_index(&self, namespace: FuncKeyNamespace) -> Option<NamespaceIndex> {
         const LINEAR_SEARCH_LIMIT: usize = 32;
@@ -371,7 +448,7 @@ impl CompiledFunctionsTable {
             .func_loc_starts
             .get(next_ns_idx)
             .copied()
-            .unwrap_or_else(|| self.func_locs.next_key());
+            .unwrap_or_else(|| FuncLocIndex::new(self.function_locations().len()));
         start..end
     }
 
@@ -403,6 +480,21 @@ impl CompiledFunctionsTable {
     /// the given `key`, if any.
     #[inline]
     fn func_loc_index(&self, key: FuncKey) -> Option<FuncLocIndex> {
+        // Core modules overwhelmingly query their dense defined-function
+        // namespace. Avoid decomposing a general key and searching the
+        // namespace table for every runtime ref.func/lazy function wrapper.
+        // The builder sorts namespaces and starts the first range at zero;
+        // components/other namespaces retain the general indexed lookup.
+        if let FuncKey::DefinedWasmFunction(module, index) = key {
+            if module.as_u32() == 0
+                && self.namespaces.as_values_slice().first().is_some_and(|n| n.into_raw() == 0)
+            {
+                debug_assert_eq!(self.func_loc_starts[NamespaceIndex::from_u32(0)].as_u32(), 0);
+                let end = self.func_loc_starts.as_values_slice().get(1)
+                    .map_or_else(|| self.function_locations().len(), |i| i.index());
+                return (index.index() < end).then(|| FuncLocIndex::new(index.index()));
+            }
+        }
         let (key_ns, key_index) = key.into_parts();
         let ns_idx = self.namespace_index(key_ns)?;
         let Range { start, end } = self.func_loc_range(ns_idx);
@@ -427,7 +519,7 @@ impl CompiledFunctionsTable {
     #[inline]
     pub fn func_loc(&self, key: FuncKey) -> Option<&FunctionLoc> {
         let index = self.func_loc_index(key)?;
-        let loc = &self.func_locs[index];
+        let loc = &self.function_locations()[index.index()];
         if loc.is_empty() { None } else { Some(loc) }
     }
 
@@ -461,7 +553,7 @@ impl CompiledFunctionsTable {
     /// Given an offset into the text section, get the key for its associated
     /// function and its offset within that function.
     pub fn func_by_text_offset(&self, text_offset: u32) -> Option<FuncKey> {
-        let index = match self.func_locs.as_values_slice().binary_search_by(|loc| {
+        let index = match self.function_locations().binary_search_by(|loc| {
             if loc.is_empty() {
                 loc.start
                     .cmp(&text_offset)
@@ -493,7 +585,7 @@ impl CompiledFunctionsTable {
         // offset within a function but not exactly at its inclusive end, or
         // because the text offset is not within any of our functions. We filter
         // that latter case out with this check.
-        let loc = self.func_locs.get(index)?;
+        let loc = self.function_locations().get(index.index())?;
         let start = loc.start;
         let end = start + loc.length;
         if text_offset < start || end < text_offset {
@@ -603,7 +695,7 @@ pub struct CompiledModuleInfo {
 
 /// The name of a function stored in the
 /// [`ELF_NAME_DATA`](crate::obj::ELF_NAME_DATA) section.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 pub struct FunctionName {
     /// The Wasm function index of this function.
     pub idx: FuncIndex,
@@ -612,6 +704,70 @@ pub struct FunctionName {
     pub offset: u32,
     /// The length of the name in bytes.
     pub len: u32,
+}
+
+// Keep this three-word decode inside the vector loop. Depending on the final
+// link graph, deriving it outlined a fallible call per runtime function (over
+// 6,000 even for an empty script). Preserve the struct wire format and its map
+// representation; only the inlining decision changes.
+impl<'de> serde::Deserialize<'de> for FunctionName {
+    #[inline(always)]
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier)]
+        enum Field {
+            #[serde(rename = "idx")]
+            Index,
+            #[serde(rename = "offset")]
+            Offset,
+            #[serde(rename = "len")]
+            Length,
+            #[serde(other)]
+            Other,
+        }
+        struct NameVisitor;
+        impl<'de> serde::de::Visitor<'de> for NameVisitor {
+            type Value = FunctionName;
+            fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+                out.write_str("FunctionName")
+            }
+            #[inline(always)]
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut fields: A) -> Result<Self::Value, A::Error> {
+                use serde::de::Error;
+                let idx = fields.next_element()?.ok_or_else(|| A::Error::invalid_length(0, &self))?;
+                let offset = fields.next_element()?.ok_or_else(|| A::Error::invalid_length(1, &self))?;
+                let len = fields.next_element()?.ok_or_else(|| A::Error::invalid_length(2, &self))?;
+                Ok(FunctionName { idx, offset, len })
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut fields: A) -> Result<Self::Value, A::Error> {
+                use serde::de::Error;
+                let (mut idx, mut offset, mut len) = (None, None, None);
+                while let Some(field) = fields.next_key()? {
+                    match field {
+                        Field::Index => {
+                            if idx.is_some() { return Err(A::Error::duplicate_field("idx")); }
+                            idx = Some(fields.next_value()?);
+                        }
+                        Field::Offset => {
+                            if offset.is_some() { return Err(A::Error::duplicate_field("offset")); }
+                            offset = Some(fields.next_value()?);
+                        }
+                        Field::Length => {
+                            if len.is_some() { return Err(A::Error::duplicate_field("len")); }
+                            len = Some(fields.next_value()?);
+                        }
+                        Field::Other => { let _: serde::de::IgnoredAny = fields.next_value()?; }
+                    }
+                }
+                Ok(FunctionName {
+                    idx: idx.ok_or_else(|| A::Error::missing_field("idx"))?,
+                    offset: offset.ok_or_else(|| A::Error::missing_field("offset"))?,
+                    len: len.ok_or_else(|| A::Error::missing_field("len"))?,
+                })
+            }
+        }
+        input.deserialize_struct("FunctionName", &["idx", "offset", "len"], NameVisitor)
+    }
 }
 
 /// Metadata associated with a compiled ELF artifact.
@@ -637,7 +793,7 @@ pub struct Metadata {
 }
 
 /// Value of a configured setting for a [`Compiler`](crate::Compiler)
-#[derive(Serialize, Deserialize, Hash, Eq, PartialEq, Debug)]
+#[derive(Clone, Copy, Serialize, Deserialize, Hash, Eq, PartialEq, Debug)]
 pub enum FlagValue<'a> {
     /// Name of the value that has been configured for this setting.
     Enum(&'a str),
@@ -756,6 +912,9 @@ mod tests {
             (def_func_key(0, 3), None),
             (def_func_key(0, 4), None),
             (def_func_key(0, 5), Some(30)),
+            (def_func_key(0, 6), None),
+            (def_func_key(0, u32::MAX), None),
+            (def_func_key(1, 0), None),
             (array_to_wasm_tramp_key(0, 0), None),
             (array_to_wasm_tramp_key(0, 1), Some(100)),
             (array_to_wasm_tramp_key(0, 2), Some(110)),
@@ -775,6 +934,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn dense_location_without_module_zero_uses_general_lookup() {
+        let mut builder=CompiledFunctionsTableBuilder::new();
+        builder.push_func(def_func_key(1,0),func_loc(0..10),FilePos::none());
+        let table=builder.finish();
+        assert!(table.func_loc(def_func_key(0,0)).is_none());
+        assert_eq!(table.func_loc(def_func_key(1,0)).unwrap().start,0);
+        assert!(table.func_loc(def_func_key(1,1)).is_none());
     }
 
     #[test]

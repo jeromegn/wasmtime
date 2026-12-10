@@ -415,6 +415,17 @@ fn inline_one(
             let inlined_inst = func.dfg.make_inst(inlined_inst_data);
             func.layout.append_inst(inlined_inst, inlined_block);
 
+            // Offscript: keep an inlined call's source location (rebased
+            // to the caller's base), so that its return address still maps
+            // to the callee's Wasm offset and a stack trace can name the
+            // inlined function. Only calls: other instructions would only
+            // grow the address map.
+            let callee_loc = callee.srclocs[callee_inst].expand(callee.params.base_srcloc());
+            if !callee_loc.is_default() && callee.dfg.insts[callee_inst].opcode().is_call() {
+                let base = func.params.ensure_base_srcloc(callee_loc);
+                func.srclocs[inlined_inst] = ir::RelSourceLoc::from_base_offset(base, callee_loc);
+            }
+
             // Copy over debug tags, translating referenced entities
             // as appropriate.
             let debug_tags = callee.debug_tags.get(callee_inst);

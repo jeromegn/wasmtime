@@ -18,6 +18,7 @@ use core::fmt::{self, Write};
 use core::slice;
 use cranelift_assembler_x64 as asm;
 use smallvec::{SmallVec, smallvec};
+use regalloc2::PRegSet;
 
 pub mod args;
 mod emit;
@@ -1471,6 +1472,14 @@ impl MachInst for Inst {
                 true
             }
             _ => false,
+        }
+    }
+
+    fn cold_call_saves(&self) -> PRegSet {
+        match self {
+            Inst::CallKnown { info } => info.cold_saves,
+            Inst::CallUnknown { info } => info.cold_saves,
+            _ => PRegSet::empty(),
         }
     }
 
