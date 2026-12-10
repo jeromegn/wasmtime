@@ -115,17 +115,39 @@ impl LivePolicy {
     /// `large_ratio_percent` from `large_live`, and in between linear in
     /// log(live).
     fn ratio_percent(&self, live: usize) -> u32 {
+        #[inline]
+        fn ln(x: f64) -> f64 {
+            #[cfg(feature = "std")]
+            {
+                x.ln()
+            }
+            #[cfg(not(feature = "std"))]
+            {
+                wasmtime_core::math::f64_ln(x)
+            }
+        }
+        #[inline]
+        fn round(x: f64) -> f64 {
+            #[cfg(feature = "std")]
+            {
+                x.round()
+            }
+            #[cfg(not(feature = "std"))]
+            {
+                wasmtime_core::math::f64_round(x)
+            }
+        }
         if live <= self.small_live || self.large_live <= self.small_live {
             return self.small_ratio_percent;
         }
         if live >= self.large_live {
             return self.large_ratio_percent;
         }
-        let position = ((live as f64).ln() - (self.small_live as f64).ln())
-            / ((self.large_live as f64).ln() - (self.small_live as f64).ln());
+        let position = (ln(live as f64) - ln(self.small_live as f64))
+            / (ln(self.large_live as f64) - ln(self.small_live as f64));
         let small = f64::from(self.small_ratio_percent);
         let large = f64::from(self.large_ratio_percent);
-        (small + (large - small) * position).round() as u32
+        round(small + (large - small) * position) as u32
     }
 
     /// The capacity to grow to for the live set `live`, which requires

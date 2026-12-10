@@ -113,12 +113,17 @@ const SURVIVAL_LIMIT_PERCENT_DEFAULT: u64 = 60;
 const SURVIVAL_LIMIT_PERCENT_SMALL_INTEGERS: u64 = 75;
 
 fn survival_limit_override() -> Option<u64> {
-    static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    *LIMIT.get_or_init(|| {
-        std::env::var("OFFSCRIPT_GC_SURVIVAL_LIMIT")
-            .ok()
-            .and_then(|v| v.parse().ok())
-    })
+    #[cfg(feature = "std")]
+    {
+        static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        return *LIMIT.get_or_init(|| {
+            std::env::var("OFFSCRIPT_GC_SURVIVAL_LIMIT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+        });
+    }
+    #[cfg(not(feature = "std"))]
+    None
 }
 
 fn survival_limit_percent() -> u64 {
