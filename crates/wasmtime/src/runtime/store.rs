@@ -571,9 +571,15 @@ struct OffscriptSharedStore {
 // No feature field in the hot Store/GC layout. One record per live configured
 // Store, initialized only on shared use and removed before that Store's globals
 // are freed. No GC roots or pointers into a different Store are kept here.
-static OFFSCRIPT_SHARED_STORES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<StoreId,OffscriptSharedStore>>> = std::sync::OnceLock::new();
-fn offscript_shared_stores()->&'static std::sync::Mutex<std::collections::HashMap<StoreId,OffscriptSharedStore>> {
-    OFFSCRIPT_SHARED_STORES.get_or_init(||std::sync::Mutex::new(std::collections::HashMap::new()))
+#[cfg(feature = "std")]
+type OffscriptSharedStoreMap = std::collections::HashMap<StoreId, OffscriptSharedStore>;
+#[cfg(not(feature = "std"))]
+type OffscriptSharedStoreMap = alloc::collections::BTreeMap<StoreId, OffscriptSharedStore>;
+
+static OFFSCRIPT_SHARED_STORES: crate::sync::OnceLock<crate::sync::Mutex<OffscriptSharedStoreMap>> =
+    crate::sync::OnceLock::new();
+fn offscript_shared_stores() -> &'static crate::sync::Mutex<OffscriptSharedStoreMap> {
+    OFFSCRIPT_SHARED_STORES.get_or_init(|| crate::sync::Mutex::new(OffscriptSharedStoreMap::new()))
 }
 impl Default for OffscriptSharedStore {
     fn default()->Self{Self{can_block:true,signal:core::sync::atomic::AtomicPtr::new(core::ptr::null_mut())}}
@@ -1641,21 +1647,21 @@ impl StoreOpaque {
     pub(crate) fn offscript_rollback_host_memory(&mut self){self.memory_count-=1;}
     pub(crate) fn offscript_can_block(&self)->bool {
         let Some(states)=OFFSCRIPT_SHARED_STORES.get() else{return true};
-        states.lock().unwrap_or_else(|e|e.into_inner()).get(&self.id()).is_none_or(|s|s.can_block)
+        states.lock().get(&self.id()).is_none_or(|s|s.can_block)
     }
     fn offscript_set_can_block(&mut self,value:bool) {
         if value {
             if let Some(states)=OFFSCRIPT_SHARED_STORES.get() {
-                if let Some(state)=states.lock().unwrap_or_else(|e|e.into_inner()).get_mut(&self.id()) {state.can_block=true;}
+                if let Some(state)=states.lock().get_mut(&self.id()) {state.can_block=true;}
             }
-        }else{offscript_shared_stores().lock().unwrap_or_else(|e|e.into_inner()).entry(self.id()).or_default().can_block=false;}
+        }else{offscript_shared_stores().lock().entry(self.id()).or_default().can_block=false;}
     }
     pub(crate) fn offscript_set_shared_signal(&mut self,signal:*mut crate::runtime::vm::VMGlobalDefinition) {
-        offscript_shared_stores().lock().unwrap_or_else(|e|e.into_inner()).entry(self.id()).or_default().signal.store(signal,core::sync::atomic::Ordering::Relaxed);
+        offscript_shared_stores().lock().entry(self.id()).or_default().signal.store(signal,core::sync::atomic::Ordering::Relaxed);
     }
     pub(crate) fn offscript_shared_memory_grew(&self) {
         let Some(states)=OFFSCRIPT_SHARED_STORES.get() else{return};
-        let signal=states.lock().unwrap_or_else(|e|e.into_inner()).get(&self.id()).map_or(core::ptr::null_mut(),|s|s.signal.load(core::sync::atomic::Ordering::Relaxed));
+        let signal=states.lock().get(&self.id()).map_or(core::ptr::null_mut(),|s|s.signal.load(core::sync::atomic::Ordering::Relaxed));
         if !signal.is_null() {
             // The lock is released before accessing the currently borrowed
             // Store. No other thread can destroy that Store during this call.
@@ -2710,10 +2716,13 @@ impl<T> Drop for Store<T> {
 impl Drop for StoreOpaque {
     fn drop(&mut self) {
         if let Some(states)=OFFSCRIPT_SHARED_STORES.get() {
-            let mut states=states.lock().unwrap_or_else(|e|e.into_inner());
+            let mut states=states.lock();
             states.remove(&self.id());
-            if states.is_empty(){states.shrink_to_fit();}
-            else if states.capacity()>64 && states.len()<states.capacity()/8 {let len=states.len();states.shrink_to(len.max(16));}
+            #[cfg(feature = "std")]
+            {
+                if states.is_empty(){states.shrink_to_fit();}
+                else if states.capacity()>64 && states.len()<states.capacity()/8 {let len=states.len();states.shrink_to(len.max(16));}
+            }
         }
         // NB it's important that this destructor does not access `self.data`.
         // That is deallocated by `Drop for Store<T>` above.

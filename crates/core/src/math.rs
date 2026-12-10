@@ -66,6 +66,14 @@ pub const fn f64_cvt_to_int_bounds(signed: bool, out_bits: u32) -> (f64, f64) {
     }
 }
 
+pub fn f64_ln(x: f64) -> f64 {
+    libm::log(x)
+}
+
+pub fn f64_round(x: f64) -> f64 {
+    libm::round(x)
+}
+
 pub trait WasmFloat {
     fn wasm_trunc(self) -> Self;
     fn wasm_copysign(self, sign: Self) -> Self;

@@ -1995,9 +1995,19 @@ unsafe extern "C" fn host_entry_unavailable(
     _args_and_results: NonNull<ValRaw>,
     _len: usize,
 ) -> bool {
-    eprintln!(
-        "wasmtime: the host called a function compiled without a host entry \
-         (Config::offscript_host_entries_for_exports_only)"
-    );
-    std::process::abort()
+    #[cfg(feature = "std")]
+    {
+        eprintln!(
+            "wasmtime: the host called a function compiled without a host entry \
+             (Config::offscript_host_entries_for_exports_only)"
+        );
+        std::process::abort()
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        panic!(
+            "wasmtime: the host called a function compiled without a host entry \
+             (Config::offscript_host_entries_for_exports_only)"
+        )
+    }
 }
