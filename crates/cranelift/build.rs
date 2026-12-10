@@ -53,15 +53,16 @@ fn offscript_cache_build_key() {
         hash.update(bytes);
     }
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
-    let vendor = manifest.parent().unwrap();
+    let repo_root = manifest.parent().unwrap().parent().unwrap();
     let mut files = Vec::new();
     for name in [
-        "wasmtime",
-        "wasmtime-environ",
-        "wasmtime-internal-cranelift",
-        "cranelift-frontend",
+        "crates/wasmtime",
+        "crates/environ",
+        "crates/cranelift",
+        "cranelift/frontend",
+        "cranelift/codegen",
     ] {
-        let root = vendor.join(name);
+        let root = repo_root.join(name);
         visit(&root.join("src"), &mut files);
         for name in ["Cargo.toml", "build.rs"] {
             let path = root.join(name);
@@ -77,7 +78,7 @@ fn offscript_cache_build_key() {
     for path in files {
         part(
             &mut hash,
-            path.strip_prefix(vendor)
+            path.strip_prefix(repo_root)
                 .unwrap()
                 .to_str()
                 .unwrap()
