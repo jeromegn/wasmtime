@@ -2194,6 +2194,25 @@ impl Config {
         self
     }
 
+    /// Offscript: place the GC heap at the fixed virtual address
+    /// `wasmtime_environ::copying::UNIKERNEL_FIXED_GC_HEAP_BASE` and the
+    /// generational collector's card table at
+    /// `UNIKERNEL_FIXED_CARD_TABLE_BASE`, and compile code that treats both
+    /// as constants (no GC heap base loads, two-instruction card marks).
+    ///
+    /// Intended for single-`Store` address spaces (the Ring-0 unikernel):
+    /// only one GC heap can exist at a time. Requires a 64-bit target and a
+    /// GC heap reservation of at least 4 GiB, so the heap never moves.
+    /// Creating a GC heap needs `custom-virtual-memory` (the embedder's
+    /// `wasmtime_mmap_new_at`) or Linux (`MAP_FIXED_NOREPLACE`); merely
+    /// compiling modules works on any host.
+    ///
+    /// Default: `false`.
+    pub fn unikernel_fixed_gc_heap(&mut self, enable: bool) -> &mut Self {
+        self.tunables.unikernel_fixed_gc_heap = Some(enable);
+        self
+    }
+
     /// Indicates whether a guard region is present before allocations of
     /// linear memory.
     ///
@@ -2974,6 +2993,30 @@ impl Config {
 
         if tunables.debug_native && !tunables.debug_symbols {
             bail!("cannot enable native debug info while debug symbols are disabled");
+        }
+
+        if tunables.unikernel_fixed_gc_heap {
+            let pointer_width = match &self.target {
+                Some(target) => target.pointer_width().map(|w| w.bits()).unwrap_or(0),
+                None => usize::BITS as u8,
+            };
+            if pointer_width != 64 {
+                bail!("`unikernel_fixed_gc_heap` requires a 64-bit target");
+            }
+            if tunables.gc_heap_reservation < (1 << 32) {
+                bail!(
+                    "`unikernel_fixed_gc_heap` requires a `gc_heap_reservation` of at \
+                     least 4 GiB so the GC heap never moves (got {})",
+                    tunables.gc_heap_reservation,
+                );
+            }
+            #[cfg(feature = "pooling-allocator")]
+            if matches!(
+                &self.allocation_strategy,
+                InstanceAllocationStrategy::Pooling(_)
+            ) {
+                bail!("`unikernel_fixed_gc_heap` is incompatible with the pooling allocator");
+            }
         }
 
         Ok((tunables, features))

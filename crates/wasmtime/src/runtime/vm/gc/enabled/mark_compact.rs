@@ -52,6 +52,7 @@ use core::{alloc::Layout, any::Any, mem, num::NonZeroU32, ptr::NonNull, sync::at
 use wasmtime_environ::copying::{
     ALIGN, ARRAY_LENGTH_OFFSET, CARD_SHIFT, CARD_SIZE, CARD_TABLE_BYTES, CopyingTypeLayouts,
     FORWARDING_REF_OFFSET, HEADER_COPIED_BIT, HEADER_SIZE, InlineTraceInfo, MIN_OBJECT_SIZE,
+    UNIKERNEL_FIXED_CARD_TABLE_BASE, UNIKERNEL_FIXED_GC_HEAP_BASE,
 };
 use wasmtime_environ::{
     GcArrayLayout, GcStructLayout, GcTypeLayouts, POISON, VMGcKind, VMSharedTypeIndex, gc_assert,
@@ -364,8 +365,9 @@ unsafe impl GcRuntime for MarkCompactCollector {
         &self.layouts
     }
 
-    fn new_gc_heap(&self, _engine: &Engine) -> Result<Box<dyn GcHeap>> {
-        Ok(Box::new(MarkCompactHeap::new(self.generational)?) as _)
+    fn new_gc_heap(&self, engine: &Engine) -> Result<Box<dyn GcHeap>> {
+        let fixed = engine.tunables().unikernel_fixed_gc_heap;
+        Ok(Box::new(MarkCompactHeap::new(self.generational, fixed)?) as _)
     }
 }
 
@@ -386,11 +388,22 @@ struct CardTable {
 const CARD_TABLE_SLACK: usize = 4096;
 
 impl CardTable {
-    fn new() -> Result<Self> {
+    /// `fixed`: at `UNIKERNEL_FIXED_CARD_TABLE_BASE`, which compiled code
+    /// assumes (`Tunables::unikernel_fixed_gc_heap`).
+    fn new(fixed: bool) -> Result<Self> {
         let len = CARD_TABLE_BYTES + CARD_TABLE_SLACK;
         #[cfg(has_virtual_memory)]
         {
-            let mmap = crate::runtime::vm::Mmap::with_at_least(len)?;
+            let mmap = if fixed {
+                let len = crate::runtime::vm::HostAlignedByteCount::new_rounded_up(len)?;
+                crate::runtime::vm::Mmap::accessible_reserved_at(
+                    usize::try_from(UNIKERNEL_FIXED_CARD_TABLE_BASE)?,
+                    len,
+                    len,
+                )?
+            } else {
+                crate::runtime::vm::Mmap::with_at_least(len)?
+            };
             Ok(CardTable {
                 table: SendSyncPtr::new(mmap.as_non_null()),
                 _mmap: mmap,
@@ -398,6 +411,9 @@ impl CardTable {
         }
         #[cfg(not(has_virtual_memory))]
         {
+            if fixed {
+                bail!("`unikernel_fixed_gc_heap` requires virtual memory");
+            }
             let mut bytes = alloc::vec![0u8; len].into_boxed_slice();
             Ok(CardTable {
                 table: SendSyncPtr::new(NonNull::new(bytes.as_mut_ptr()).unwrap()),
@@ -520,12 +536,12 @@ impl Nursery {
         self.pretenure_streak = streak;
     }
 
-    fn new() -> Result<Self> {
+    fn new(fixed_card_table: bool) -> Result<Self> {
         Ok(Nursery {
             start: 0,
             old_end: ALIGN,
             major_live: 0,
-            cards: CardTable::new()?,
+            cards: CardTable::new(fixed_card_table)?,
             crossing: Vec::new(),
             crossing_valid: true,
             young_extern_refs: None,
@@ -728,6 +744,10 @@ struct MarkCompactHeap {
     /// For every type that we have allocated in this heap, how do we trace it?
     trace_infos: TraceInfos,
 
+    /// Offscript: the heap and card table are at fixed addresses
+    /// (`Tunables::unikernel_fixed_gc_heap`).
+    fixed: bool,
+
     /// Count of how many no-gc scopes we are currently within.
     no_gc_count: u64,
 
@@ -917,16 +937,19 @@ impl MarkCompactHeap {
     }
 
 
-    fn new(generational: bool) -> Result<Self> {
-        log::trace!("allocating new mark-compact heap (generational: {generational})");
+    fn new(generational: bool, fixed: bool) -> Result<Self> {
+        log::trace!(
+            "allocating new mark-compact heap (generational: {generational}, fixed: {fixed})"
+        );
         let vmctx_data = VMCopyingHeapDataCell::default();
         let nursery = if generational {
-            Some(Box::new(Nursery::new()?))
+            Some(Box::new(Nursery::new(fixed)?))
         } else {
             None
         };
         Ok(Self {
             trace_infos: TraceInfos::new(),
+            fixed,
             no_gc_count: 0,
             memory: None,
             vmmemory: None,
@@ -1002,6 +1025,13 @@ impl MarkCompactHeap {
             let base = self.vmmemory.as_ref().unwrap().base.as_ptr() as usize;
             assert!(base.is_multiple_of(CARD_SIZE as usize));
             let biased = (n.cards.table.as_ptr() as usize).wrapping_sub(base >> CARD_SHIFT);
+            // Compiled code with `unikernel_fixed_gc_heap` assumes a zero
+            // bias (both addresses are fixed), and never reads this field.
+            debug_assert!(
+                !self.fixed || (base as u64 == UNIKERNEL_FIXED_GC_HEAP_BASE && biased == 0),
+                "unikernel fixed GC heap requires a zero-bias card table \
+                 (heap {base:#x}, biased {biased:#x})"
+            );
             self.vmctx_data.set_card_table_biased(biased);
             if self.holes.is_some() {
                 n.crossing.resize((capacity >> CARD_SHIFT) as usize + 1, 0);
@@ -2789,6 +2819,7 @@ unsafe impl GcHeap for MarkCompactHeap {
         self.compact_requested = false;
 
         let MarkCompactHeap {
+            fixed: _,
             no_gc_count,
             memory,
             vmmemory,

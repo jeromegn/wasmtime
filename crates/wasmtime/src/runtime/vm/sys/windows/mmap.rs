@@ -61,6 +61,26 @@ impl Mmap {
         })
     }
 
+    /// Offscript: map `size` bytes at exactly `addr`, accessible if
+    /// `accessible` and reserved otherwise; fails if the range is taken.
+    pub fn new_at(addr: usize, size: HostAlignedByteCount, accessible: bool) -> Result<Self> {
+        let (kind, prot) = if accessible {
+            (MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        } else {
+            (MEM_RESERVE, PAGE_NOACCESS)
+        };
+        let ptr = unsafe { VirtualAlloc(addr as *mut _, size.byte_count(), kind, prot) };
+        if ptr.is_null() {
+            bail!(io::Error::last_os_error())
+        }
+        let memory = std::ptr::slice_from_raw_parts_mut(ptr.cast(), size.byte_count());
+        let memory = SendSyncPtr::new(NonNull::new(memory).unwrap());
+        Ok(Self {
+            memory,
+            is_file: false,
+        })
+    }
+
     pub fn reserve(size: HostAlignedByteCount) -> Result<Self> {
         let ptr = unsafe {
             VirtualAlloc(

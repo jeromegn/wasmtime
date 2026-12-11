@@ -48,9 +48,17 @@ impl Load {
 
 /// A chain of loads, rooted at the `vmctx`.
 ///
-/// Used to compute a heap's base address or bound.
+/// Used to compute a heap's base address or bound. Offscript: or a
+/// compile-time constant (`VmctxLoadChain::constant`), for a GC heap at a
+/// fixed address (`Tunables::unikernel_fixed_gc_heap`).
 #[derive(Clone, PartialEq, Hash)]
-pub struct VmctxLoadChain(SmallVec<[Load; 2]>);
+pub struct VmctxLoadChain(VmctxLoadChainKind);
+
+#[derive(Clone, PartialEq, Hash)]
+enum VmctxLoadChainKind {
+    Loads(SmallVec<[Load; 2]>),
+    Const { ty: Type, value: i64 },
+}
 
 impl VmctxLoadChain {
     /// Create a new load sequence.
@@ -58,17 +66,28 @@ impl VmctxLoadChain {
     /// The sequence must be non-empty.
     pub fn new(loads: SmallVec<[Load; 2]>) -> Self {
         assert!(!loads.is_empty());
-        VmctxLoadChain(loads)
+        VmctxLoadChain(VmctxLoadChainKind::Loads(loads))
+    }
+
+    /// A value known at compile time, which `emit` materializes without
+    /// touching the `vmctx`.
+    pub fn constant(ty: Type, value: i64) -> Self {
+        VmctxLoadChain(VmctxLoadChainKind::Const { ty, value })
     }
 
     /// Emit the load chain, starting from `vmctx`, returning the final loaded
     /// value.
     pub fn emit(&self, cursor: &mut FuncCursor<'_>, vmctx: ir::Value) -> ir::Value {
-        let mut val = vmctx;
-        for load in &self.0 {
-            val = load.emit(cursor, val);
+        match &self.0 {
+            VmctxLoadChainKind::Loads(loads) => {
+                let mut val = vmctx;
+                for load in loads {
+                    val = load.emit(cursor, val);
+                }
+                val
+            }
+            VmctxLoadChainKind::Const { ty, value } => cursor.ins().iconst(*ty, *value),
         }
-        val
     }
 
     /// Emit the load chain, starting from `vmctx`, as a sequence of CLIF global
@@ -77,9 +96,17 @@ impl VmctxLoadChain {
     /// Prefer plain `emit`; this is only for cases where a global value is
     /// required (like the stack limit checks that Cranelift emits inline in the
     /// compiled function's prologue).
+    ///
+    /// # Panics
+    ///
+    /// On a `constant` chain: CLIF has no constant global value, and the only
+    /// caller (the stack limit) is always a load chain.
     pub fn emit_global(&self, func: &mut ir::Function) -> ir::GlobalValue {
+        let VmctxLoadChainKind::Loads(loads) = &self.0 else {
+            panic!("VmctxLoadChain::emit_global on a constant chain");
+        };
         let mut val = func.global_values.push(ir::GlobalValueData::VMContext);
-        for load in &self.0 {
+        for load in loads {
             val = load.emit_global(func, val);
         }
         val

@@ -180,8 +180,16 @@
 ;;
 ;;   (op (op x k) k) --> (op x (op k k))
 
+;;
+;; Offscript: except `(x + WIDE) + narrow`, where `WIDE` needs a register of
+;; its own anyway (it doesn't fit a sign-extended 32-bit immediate) and
+;; `narrow` does: folding them makes one wide constant per distinct `narrow`
+;; (e.g. a constant GC heap base plus each field offset, a 10-byte `movabs`
+;; per access on x64) instead of sharing `x + WIDE` and folding `narrow` into
+;; an addressing-mode displacement.
 (rule (simplify
-       (iadd ty (iadd ty x k1 @ (iconst ty _)) k2 @ (iconst ty _)))
+       (iadd ty (iadd ty x k1 @ (iconst ty c1)) k2 @ (iconst ty c2)))
+      (if-let true (imm64_add_reassoc_profitable ty c1 c2))
       (iadd ty x (iadd ty k1 k2)))
 ;; sub is not directly associative, but we can flip a sub to an add to
 ;; make it work:
