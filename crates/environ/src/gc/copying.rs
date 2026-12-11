@@ -58,7 +58,7 @@ pub const CARD_SIZE: u32 = 1 << CARD_SHIFT;
 
 /// Offscript: the size of a card table covering the 32-bit GC heap index
 /// space, so that every slot a store can reach has a card.
-pub const CARD_TABLE_BYTES: usize = (1usize << 32) >> CARD_SHIFT;
+pub const CARD_TABLE_BYTES: usize = ((1u64 << 32) >> CARD_SHIFT) as usize;
 
 /// Offscript: the GC heap's base address under
 /// `Tunables::unikernel_fixed_gc_heap` (1 TiB, the start of `PML4[2]` in a
