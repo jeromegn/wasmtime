@@ -114,6 +114,36 @@ impl Mmap<AlignedLength> {
         }
     }
 
+    /// Offscript: like [`Mmap::accessible_reserved`], but the mapping starts
+    /// at exactly the page-aligned address `addr`, failing if any of it is
+    /// taken (`Config::unikernel_fixed_gc_heap`).
+    pub fn accessible_reserved_at(
+        addr: usize,
+        accessible_size: HostAlignedByteCount,
+        mapping_size: HostAlignedByteCount,
+    ) -> Result<Self> {
+        assert!(accessible_size <= mapping_size);
+        assert!(!mapping_size.is_zero());
+        let all_accessible = accessible_size == mapping_size;
+        let result = Mmap {
+            sys: mmap::Mmap::new_at(addr, mapping_size, all_accessible).with_context(|| {
+                format!("mmap failed to map {mapping_size:#x} bytes at {addr:#x}")
+            })?,
+            data: AlignedLength {},
+        };
+        if !all_accessible && !accessible_size.is_zero() {
+            // SAFETY: result was just created and is not in use.
+            unsafe {
+                result
+                    .make_accessible(HostAlignedByteCount::ZERO, accessible_size)
+                    .with_context(|| {
+                        format!("mmap failed to allocate {accessible_size:#x} bytes")
+                    })?;
+            }
+        }
+        Ok(result)
+    }
+
     /// Converts this `Mmap` into a `Mmap<UnalignedLength>`.
     ///
     /// `UnalignedLength` really means "_possibly_ unaligned length", so it can

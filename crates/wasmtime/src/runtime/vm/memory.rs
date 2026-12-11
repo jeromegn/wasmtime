@@ -149,6 +149,9 @@ impl RuntimeMemoryCreator for DefaultMemoryCreator {
         }
 
         let _ = maximum;
+        if memory_tunables.fixed_base().is_some() {
+            bail!("`unikernel_fixed_gc_heap` requires virtual memory and a GC heap reservation");
+        }
         Ok(
             try_new::<Box<_>>(MallocMemory::new(ty, memory_tunables, minimum)?)?
                 as Box<dyn RuntimeLinearMemory>,
@@ -256,6 +259,14 @@ impl Memory {
         let memory_tunables = MemoryTunables::new(tunables, kind);
         let quota = ResourceCharge::allocate(0,minimum)?;
         let allocation = creator.new_memory(ty, &memory_tunables, minimum, maximum)?;
+        // Offscript: compiled code assumes a fixed GC heap's base, so a
+        // custom memory creator must honor it.
+        if let Some(base) = memory_tunables.fixed_base() {
+            ensure!(
+                allocation.base().as_mut_ptr() as u64 == base,
+                "`unikernel_fixed_gc_heap`: the GC heap is not at {base:#x}"
+            );
+        }
 
         let memory = LocalMemory::new(ty, &memory_tunables, allocation, memory_image, quota)?;
         Ok(if ty.shared {

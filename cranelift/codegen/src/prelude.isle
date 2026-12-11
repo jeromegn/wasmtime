@@ -54,6 +54,16 @@
 (decl pure add_overflows_with_type (Type u64 u64) bool)
 (extern constructor add_overflows_with_type add_overflows_with_type)
 
+;; Offscript: whether `(x + k1) + k2` should fold to `x + (k1 + k2)` (see
+;; the reassociation rule in `opts/cprop.isle`).
+(decl pure imm64_add_reassoc_profitable (Type Imm64 Imm64) bool)
+
+;; Offscript: whether rematerializing `iconst ty k` in every block that uses
+;; it is cheap (see `opts/remat.isle`).
+(decl pure imm64_cheap_to_remat (Type Imm64) bool)
+(extern constructor imm64_cheap_to_remat imm64_cheap_to_remat)
+(extern constructor imm64_add_reassoc_profitable imm64_add_reassoc_profitable)
+
 (decl pure partial imm64_sdiv (Type Imm64 Imm64) Imm64)
 (extern constructor imm64_sdiv imm64_sdiv)
 

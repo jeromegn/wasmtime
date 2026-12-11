@@ -66,6 +66,22 @@ unsafe extern "C" {
     #[cfg(has_virtual_memory)]
     pub fn wasmtime_mmap_new(size: usize, prot_flags: u32, ret: &mut *mut u8) -> i32;
 
+    /// Offscript: creates a new virtual memory mapping of the `size`
+    /// specified at exactly the page-aligned address `addr`, with protection
+    /// bits specified in `prot_flags`, failing (without touching any existing
+    /// mapping) if any part of `[addr, addr + size)` is already mapped or
+    /// reserved.
+    ///
+    /// Only called for `Config::unikernel_fixed_gc_heap` (the GC heap and the
+    /// generational card table at fixed addresses).
+    ///
+    /// Returns 0 on success and an error code on failure.
+    ///
+    /// Similar to `mmap(addr, size, prot_flags, MAP_PRIVATE |
+    /// MAP_FIXED_NOREPLACE, 0, -1)` on Linux.
+    #[cfg(has_virtual_memory)]
+    pub fn wasmtime_mmap_new_at(addr: *mut u8, size: usize, prot_flags: u32) -> i32;
+
     /// Remaps the virtual memory starting at `addr` going for `size` bytes to
     /// the protections specified with a new blank mapping.
     ///

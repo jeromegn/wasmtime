@@ -41,6 +41,10 @@ impl Mmap {
         Ok(ret)
     }
 
+    pub fn new_at(_addr: usize, _size: HostAlignedByteCount, _accessible: bool) -> Result<Self> {
+        bail!("fixed-address mappings are not supported under miri");
+    }
+
     pub fn reserve(size: HostAlignedByteCount) -> Result<Self> {
         // Miri will abort execution on OOM instead of returning null from
         // `alloc::alloc` so detect "definitely too large" requests that the

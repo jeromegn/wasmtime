@@ -52,6 +52,21 @@ macro_rules! isle_common_prelude_methods {
         }
 
         #[inline]
+        fn imm64_add_reassoc_profitable(&mut self, ty: Type, k1: Imm64, k2: Imm64) -> bool {
+            let fits_simm32 = |k: Imm64| {
+                let k = k.sign_extend_from_width(ty.bits()).bits();
+                i32::try_from(k).is_ok()
+            };
+            ty.bits() <= 32 || fits_simm32(k1) || !fits_simm32(k2)
+        }
+
+        #[inline]
+        fn imm64_cheap_to_remat(&mut self, ty: Type, k: Imm64) -> bool {
+            let k = k.sign_extend_from_width(ty.bits()).bits();
+            ty.bits() <= 32 || i32::try_from(k).is_ok() || u32::try_from(k).is_ok()
+        }
+
+        #[inline]
         fn imm64_sdiv(&mut self, ty: Type, x: Imm64, y: Imm64) -> Option<Imm64> {
             // Sign extend `x` and `y`.
             let type_width = ty.bits();

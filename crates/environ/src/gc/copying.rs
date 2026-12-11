@@ -60,6 +60,22 @@ pub const CARD_SIZE: u32 = 1 << CARD_SHIFT;
 /// space, so that every slot a store can reach has a card.
 pub const CARD_TABLE_BYTES: usize = (1usize << 32) >> CARD_SHIFT;
 
+/// Offscript: the GC heap's base address under
+/// `Tunables::unikernel_fixed_gc_heap` (1 TiB, the start of `PML4[2]` in a
+/// 4-level x86-64 address space). The heap's 4 GiB index space then spans
+/// `[0x0100_0000_0000, 0x0101_0000_0000)`.
+pub const UNIKERNEL_FIXED_GC_HEAP_BASE: u64 = 0x0000_0100_0000_0000;
+
+/// Offscript: the card table's address under
+/// `Tunables::unikernel_fixed_gc_heap`: `UNIKERNEL_FIXED_GC_HEAP_BASE >>
+/// CARD_SHIFT` (2 GiB), so that the biased card table
+/// (`table - (heap_base >> CARD_SHIFT)`) is zero and the card of the slot at
+/// the native address `a` is the byte at `a >> CARD_SHIFT`.
+pub const UNIKERNEL_FIXED_CARD_TABLE_BASE: u64 = UNIKERNEL_FIXED_GC_HEAP_BASE >> CARD_SHIFT;
+
+const _: () = assert!(UNIKERNEL_FIXED_CARD_TABLE_BASE == 0x8000_0000);
+const _: () = assert!(UNIKERNEL_FIXED_GC_HEAP_BASE % (1 << 32) == 0);
+
 /// The layout of Wasm GC objects in the copying collector.
 #[derive(Default)]
 pub struct CopyingTypeLayouts;

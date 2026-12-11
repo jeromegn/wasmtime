@@ -215,6 +215,20 @@ define_tunables! {
         /// Whether `metadata.code.branch_hint` sections are parsed and used to
         /// mark cold blocks during compilation.
         pub branch_hinting: bool,
+
+        /// Offscript: the GC heap lives at the compile-time constant address
+        /// [`crate::copying::UNIKERNEL_FIXED_GC_HEAP_BASE`] and the
+        /// generational collector's card table at
+        /// [`crate::copying::UNIKERNEL_FIXED_CARD_TABLE_BASE`], so that the
+        /// biased card table is zero. Compiled code then materializes the GC
+        /// heap base as a constant (no `vmctx -> store_context -> base` loads)
+        /// and a card mark is `mov byte [field_addr >> CARD_SHIFT], 1`.
+        ///
+        /// Only valid for a single-`Store` address space (the Ring-0
+        /// unikernel): the runtime maps the GC heap and card table at those
+        /// fixed addresses and fails to create a second GC heap while the
+        /// first is alive.
+        pub unikernel_fixed_gc_heap: bool,
     }
 
     pub struct ConfigTunables {
@@ -305,6 +319,7 @@ impl Tunables {
             metadata_for_internal_asserts: false,
             metadata_for_gc_heap_corruption: true,
             branch_hinting: false,
+            unikernel_fixed_gc_heap: false,
             debug_symbols: true,
         }
     }
@@ -426,6 +441,18 @@ impl<'a> MemoryTunables<'a> {
         match self.kind {
             MemoryKind::LinearMemory => self.tunables.memory_reservation_for_growth,
             MemoryKind::GcHeap => self.tunables.gc_heap_reservation_for_growth,
+        }
+    }
+
+    /// Offscript: the fixed address of this kind of memory's base, if it has
+    /// one ([`Tunables::unikernel_fixed_gc_heap`]).
+    pub fn fixed_base(&self) -> Option<u64> {
+        match self.kind {
+            MemoryKind::LinearMemory => None,
+            MemoryKind::GcHeap => self
+                .tunables
+                .unikernel_fixed_gc_heap
+                .then_some(crate::copying::UNIKERNEL_FIXED_GC_HEAP_BASE),
         }
     }
 

@@ -46,6 +46,21 @@ impl Mmap {
         Ok(Mmap { memory })
     }
 
+    /// Offscript: map `size` bytes at exactly `addr`, accessible if
+    /// `accessible` and reserved otherwise.
+    pub fn new_at(addr: usize, size: HostAlignedByteCount, accessible: bool) -> Result<Self> {
+        let prot = if accessible {
+            capi::PROT_READ | capi::PROT_WRITE
+        } else {
+            0
+        };
+        let ptr = addr as *mut u8;
+        cvt(unsafe { capi::wasmtime_mmap_new_at(ptr, size.byte_count(), prot) })?;
+        let memory = ptr::slice_from_raw_parts_mut(ptr.cast(), size.byte_count());
+        let memory = SendSyncPtr::new(NonNull::new(memory).unwrap());
+        Ok(Mmap { memory })
+    }
+
     #[cfg(feature = "std")]
     pub fn from_file(_file: &File) -> Result<Self> {
         crate::bail!("not supported on this platform");

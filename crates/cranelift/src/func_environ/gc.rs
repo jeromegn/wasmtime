@@ -593,8 +593,14 @@ fn emit_card_mark(
     let card = builder
         .ins()
         .ushr_imm_u(field_addr, i64::from(wasmtime_environ::copying::CARD_SHIFT));
-    let table = load_biased_card_table(func_env, builder);
-    let address = builder.ins().iadd(table, card);
+    // A fixed GC heap's card table is at `UNIKERNEL_FIXED_GC_HEAP_BASE >>
+    // CARD_SHIFT`, so the biased table is zero and the card is its address.
+    let address = if func_env.tunables.unikernel_fixed_gc_heap {
+        card
+    } else {
+        let table = load_biased_card_table(func_env, builder);
+        builder.ins().iadd(table, card)
+    };
     let dirty = builder.ins().iconst(ir::types::I8, 1);
     let region = func_env.alias_regions.gc_card_table_region(builder.func);
     let store = builder.ins().store(
@@ -621,7 +627,9 @@ pub(crate) fn emit_card_range_mark(
     let first = builder.ins().ushr_imm_u(addr, i64::from(CARD_SHIFT));
     let end = builder.ins().iadd_imm(end, i64::from(CARD_SIZE - 1));
     let end_card = builder.ins().ushr_imm_u(end, i64::from(CARD_SHIFT));
-    let table = load_biased_card_table(func_env, builder);
+    // As in `emit_card_mark`: a fixed GC heap's biased card table is zero.
+    let table = (!func_env.tunables.unikernel_fixed_gc_heap)
+        .then(|| load_biased_card_table(func_env, builder));
     let region = func_env.alias_regions.gc_card_table_region(builder.func);
 
     let head = builder.create_block();
@@ -636,7 +644,10 @@ pub(crate) fn emit_card_range_mark(
     builder.ins().brif(more, body, &[], done, &[]);
     builder.switch_to_block(body);
     builder.seal_block(body);
-    let address = builder.ins().iadd(table, card);
+    let address = match table {
+        Some(table) => builder.ins().iadd(table, card),
+        None => card,
+    };
     let dirty = builder.ins().iconst(ir::types::I8, 1);
     builder.ins().store(
         ir::MemFlagsData::trusted().with_alias_region(Some(region)),
@@ -2751,6 +2762,12 @@ impl FuncEnvironment<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
     ) -> WasmResult<ir::Value> {
+        if self.tunables.unikernel_fixed_gc_heap {
+            return Ok(builder.ins().iconst(
+                self.fixed_gc_heap_pointer_type(),
+                wasmtime_environ::copying::UNIKERNEL_FIXED_GC_HEAP_BASE as i64,
+            ));
+        }
         let mut flags = ir::MemFlagsData::trusted();
         let memory_tunables =
             wasmtime_environ::MemoryTunables::new(self.tunables, MemoryKind::GcHeap);
@@ -2786,9 +2803,45 @@ impl FuncEnvironment<'_> {
             .vmstore_context_gc_heap_current_length(&mut builder.cursor(), store_context_ptr))
     }
 
+    /// Offscript: the pointer type of a GC heap at a fixed address, which
+    /// `Config::unikernel_fixed_gc_heap` only allows on 64-bit targets.
+    fn fixed_gc_heap_pointer_type(&self) -> ir::Type {
+        let ty = self.pointer_type();
+        assert_eq!(
+            ty,
+            ir::types::I64,
+            "unikernel_fixed_gc_heap requires a 64-bit target"
+        );
+        ty
+    }
+
     /// Get or create the `Heap` for our GC heap.
     fn get_gc_heap(&mut self, func: &mut ir::Function) -> Heap {
         if let Some(heap) = self.gc_heap {
+            return heap;
+        }
+
+        if self.tunables.unikernel_fixed_gc_heap {
+            let ty = self.fixed_gc_heap_pointer_type();
+            let store_ctx = self
+                .alias_regions
+                .vmctx()
+                .store_context()
+                .to_deferred_load(func);
+            let bound = self
+                .alias_regions
+                .vmstore_context_gc_heap_current_length_load(func);
+            let memory = self.tunables.gc_heap_memory_type();
+            let heap = self.heaps.push(HeapData {
+                base: VmctxLoadChain::constant(
+                    ty,
+                    wasmtime_environ::copying::UNIKERNEL_FIXED_GC_HEAP_BASE as i64,
+                ),
+                bound: VmctxLoadChain::new(smallvec![store_ctx, bound]),
+                memory,
+                kind: MemoryKind::GcHeap,
+            });
+            self.gc_heap = Some(heap);
             return heap;
         }
 

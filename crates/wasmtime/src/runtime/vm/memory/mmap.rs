@@ -43,6 +43,10 @@ pub struct MmapMemory {
     // optimize loads and stores with constant offsets.
     pre_guard_size: HostAlignedByteCount,
     offset_guard_size: HostAlignedByteCount,
+
+    // Offscript: the base is at a fixed address (`unikernel_fixed_gc_heap`)
+    // that compiled code assumes, so the memory can never move.
+    fixed_base: bool,
 }
 
 impl MmapMemory {
@@ -104,7 +108,19 @@ impl MmapMemory {
             .and_then(|i| i.checked_add(offset_guard_bytes))
             .with_context(|| format!("cannot allocate {minimum} with guard regions"))?;
 
-        let mmap = Mmap::accessible_reserved(HostAlignedByteCount::ZERO, request_bytes)?;
+        // Offscript: a GC heap at a fixed address (`unikernel_fixed_gc_heap`)
+        // maps its pre-guard region right below that address. Its
+        // reservation covers the whole 32-bit index space, so it never moves.
+        let mmap = match memory_tunables.fixed_base() {
+            Some(base) => {
+                let base = usize::try_from(base).context("fixed GC heap base overflows")?;
+                let start = base
+                    .checked_sub(pre_guard_bytes.byte_count())
+                    .context("fixed GC heap pre-guard underflows")?;
+                Mmap::accessible_reserved_at(start, HostAlignedByteCount::ZERO, request_bytes)?
+            }
+            None => Mmap::accessible_reserved(HostAlignedByteCount::ZERO, request_bytes)?,
+        };
 
         if minimum > 0 {
             let accessible = HostAlignedByteCount::new_rounded_up(minimum)?;
@@ -121,6 +137,7 @@ impl MmapMemory {
             pre_guard_size: pre_guard_bytes,
             offset_guard_size: offset_guard_bytes,
             extra_to_reserve_on_growth,
+            fixed_base: memory_tunables.fixed_base().is_some(),
         })
     }
 
@@ -157,6 +174,9 @@ impl RuntimeLinearMemory for MmapMemory {
         let new_accessible = HostAlignedByteCount::new_rounded_up(new_size)?;
         let current_capacity = self.current_capacity();
         if new_accessible > current_capacity {
+            if self.fixed_base {
+                bail!("a GC heap at a fixed address cannot grow beyond its reservation");
+            }
             // If the new size of this heap exceeds the current size of the
             // allocation we have, then this must be a dynamic heap. Use
             // `new_size` to calculate a new size of an allocation, allocate it,

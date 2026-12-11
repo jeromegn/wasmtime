@@ -83,6 +83,35 @@ impl Mmap {
         Ok(Mmap { memory })
     }
 
+    /// Offscript: map `size` bytes at exactly `addr`, accessible if
+    /// `accessible` and reserved otherwise. `addr` is only a hint to the
+    /// kernel (never `MAP_FIXED`, which would replace existing mappings), so
+    /// this fails if the range is taken.
+    pub fn new_at(addr: usize, size: HostAlignedByteCount, accessible: bool) -> Result<Self> {
+        let prot = if accessible {
+            rustix::mm::ProtFlags::READ | rustix::mm::ProtFlags::WRITE
+        } else {
+            rustix::mm::ProtFlags::empty()
+        };
+        let ptr = unsafe {
+            rustix::mm::mmap_anonymous(
+                addr as *mut _,
+                size.byte_count(),
+                prot,
+                rustix::mm::MapFlags::PRIVATE | MMAP_NORESERVE_FLAG,
+            )?
+        };
+        if ptr as usize != addr {
+            unsafe {
+                rustix::mm::munmap(ptr, size.byte_count())?;
+            }
+            bail!("the address range is already in use");
+        }
+        let memory = std::ptr::slice_from_raw_parts_mut(ptr.cast(), size.byte_count());
+        let memory = SendSyncPtr::new(NonNull::new(memory).unwrap());
+        Ok(Mmap { memory })
+    }
+
     #[cfg(feature = "std")]
     pub fn from_file(file: &File) -> Result<Self> {
         let len = file

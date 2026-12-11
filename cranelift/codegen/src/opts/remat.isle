@@ -23,7 +23,12 @@
       (remat x))
 (rule (simplify x @ (bnot _ _))
       (remat x))
-(rule (simplify x @ (iconst _ _))
+;; Offscript: except a 64-bit constant that no 32-bit immediate (sign- or
+;; zero-extended) can encode: materializing it is a 10-byte `movabs` on x64,
+;; so it stays in one (hoistable) register rather than being repeated in every
+;; block, e.g. a fixed GC heap base used by every object access.
+(rule (simplify x @ (iconst ty k))
+      (if-let true (imm64_cheap_to_remat ty k))
       (remat x))
 (rule (simplify x @ (f32const _ _))
       (remat x))
