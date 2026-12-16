@@ -143,6 +143,7 @@ impl Metadata {
                 digest(&(
                     f.signature,
                     f.non_collecting,
+                    f.bounded_entry,
                     signatures[f.signature.unwrap_module_type_index().as_u32() as usize].unwrap(),
                     import_offset,
                     search,
@@ -325,7 +326,7 @@ pub(crate) fn inlining_key(
         .downcast_ref::<Key>()
         .unwrap();
     digest(&(
-        b"inlining-prepared-module-v2",
+        b"inlining-prepared-module-v3",
         engine,
         module,
         key.into_raw_parts(),

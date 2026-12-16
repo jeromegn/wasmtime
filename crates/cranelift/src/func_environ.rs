@@ -282,6 +282,10 @@ pub struct FuncEnvironment<'module_environment> {
     /// Validated bounded helper; no entry epoch callback can collect.
     non_collecting_function: bool,
 
+    /// Offscript: proven to run boundedly between epoch checks without its
+    /// entry check (`wasmtime_environ::bounded_entry_functions`).
+    bounded_entry_function: bool,
+
     /// Cached alias regions for alias analysis.
     pub(crate) alias_regions: AliasRegions<VMOffsets<u8>>,
 }
@@ -313,6 +317,7 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
         let offsets = VMOffsets::new(isa.pointer_bytes(), &translation.module);
         Self {
             non_collecting_function: func_index.is_some_and(|i| translation.module.functions[i].non_collecting),
+            bounded_entry_function: func_index.is_some_and(|i| translation.module.functions[i].bounded_entry),
             key,
             isa,
             module: &translation.module,
@@ -865,6 +870,24 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
         let continuation_block = builder.create_block();
         let cur_epoch_value = self.epoch_load_current(builder);
         self.epoch_check_full(builder, cur_epoch_value, continuation_block);
+    }
+
+    /// Offscript: the entry of a function that omits its entry check
+    /// (`bounded_entry_function`). A bulk operation in it still checks after
+    /// its work, so define the epoch state that check reads: the counter's
+    /// address (a read-only load that is removed when unused) and a deadline
+    /// of zero, which sends the first check to the full check that loads the
+    /// real deadline.
+    fn epoch_bounded_function_entry(&mut self, builder: &mut FunctionBuilder<'_>) {
+        debug_assert!(self.epoch_deadline_var.is_reserved_value());
+        self.epoch_deadline_var = builder.declare_var(ir::types::I64);
+        let zero = builder.ins().iconst(ir::types::I64, 0);
+        builder.def_var(self.epoch_deadline_var, zero);
+
+        debug_assert!(self.epoch_ptr_var.is_reserved_value());
+        self.epoch_ptr_var = builder.declare_var(self.pointer_type());
+        let epoch_ptr = self.epoch_ptr(builder);
+        builder.def_var(self.epoch_ptr_var, epoch_ptr);
     }
 
     fn hook_malloc_exit(&mut self, builder: &mut FunctionBuilder, retvals: &[ir::Value]) {
@@ -5775,7 +5798,11 @@ impl FuncEnvironment<'_> {
         // nor effects that invoke host code. Omitting their entry check makes
         // the proof hold with epochs too. All unbounded paths retain checks.
         if self.tunables.epoch_interruption && !self.non_collecting_function {
-            self.epoch_function_entry(builder);
+            if self.bounded_entry_function {
+                self.epoch_bounded_function_entry(builder);
+            } else {
+                self.epoch_function_entry(builder);
+            }
         }
 
         if self.compiler.wmemcheck {

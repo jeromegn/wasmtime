@@ -585,6 +585,7 @@ impl Module {
                 signature,
                 func_ref: FuncRefIndex::reserved_value(),
                 non_collecting: false,
+                bounded_entry: false,
             })
             .panic_on_oom()
     }
@@ -770,6 +771,10 @@ impl TypeTrace for ModuleStartup {
 pub struct FunctionType {
     /// Proven bounded non-collecting definition, or a checked import requirement.
     pub non_collecting: bool,
+    /// Offscript: a defined function only Wasm calls, proven to run boundedly
+    /// between epoch checks without its entry check
+    /// (`bounded_entry_functions`).
+    pub bounded_entry: bool,
     /// The type of this function, indexed into the module-wide type tables for
     /// a module compilation.
     pub signature: EngineOrModuleTypeIndex,

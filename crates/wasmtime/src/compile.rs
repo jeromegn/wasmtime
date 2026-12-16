@@ -122,9 +122,48 @@ pub(crate) fn build_module_artifacts<T: FinishedObject>(
     if compiler.supports_non_collecting_calls() && tunables.offscript_non_collecting_calls && !tunables.consume_fuel && !tunables.debug_guest && !engine.config().wmemcheck
         && matches!(tunables.collector, Some(wasmtime_environ::Collector::Copying | wasmtime_environ::Collector::MarkCompact | wasmtime_environ::Collector::Generational))
     {
-        let effects = wasmtime_environ::non_collecting_functions(wasm)?;
+        let mut unchecked = wasmtime_environ::non_collecting_work(wasm)?;
         for (index, function) in translation.module.functions.iter_mut() {
-            function.non_collecting = effects.get(index.as_u32() as usize).copied().unwrap_or(false);
+            function.non_collecting = unchecked.get(index.as_u32() as usize).is_some_and(|work| work.is_some());
+        }
+        // Offscript: functions only Wasm calls and that run boundedly omit
+        // their entry epoch check as well
+        // (`bounded_entry_functions`); every entry from the host, and every
+        // loop, still checks. It shares the gate of the effect analysis
+        // above: fuel and debugging keep their instrumentation everywhere.
+        // OFFSCRIPT_BOUNDED_ENTRY=0 disables it (an experiment hook: the
+        // setting is not part of the engine's or module's cache keys).
+        if tunables.epoch_interruption
+            && std::env::var_os("OFFSCRIPT_BOUNDED_ENTRY").is_none_or(|value| value != "0")
+        {
+            let module = &translation.module;
+            // The host enters a module through its exports and start
+            // function, and through any escaping function unless only
+            // exports have host entries (`Config::
+            // offscript_host_entries_for_exports_only`; `cont.new` uses
+            // them too).
+            let exports_only = engine.config().host_entries_for_exports_only;
+            #[cfg(feature = "stack-switching")]
+            let exports_only = exports_only && !owned_continuations;
+            let mut host_entered: Vec<bool> = module
+                .functions
+                .iter()
+                .map(|(index, function)| module.is_imported_function(index) || (!exports_only && function.is_escaping()))
+                .collect();
+            for entity in module.exports.values() {
+                if let EntityIndex::Function(index) = entity {
+                    host_entered[index.as_u32() as usize] = true;
+                }
+            }
+            if let Some(start) = translation.start_func {
+                host_entered[start.as_u32() as usize] = true;
+            }
+            let root: Vec<bool> = host_entered.iter().map(|entered| !entered).collect();
+            unchecked.resize(module.functions.len(), None);
+            let bounded = wasmtime_environ::bounded_entry_functions(wasm, &root, &unchecked)?;
+            for (index, function) in translation.module.functions.iter_mut() {
+                function.bounded_entry = bounded[index.as_u32() as usize];
+            }
         }
     }
     // Offscript shared adapters snapshot an internal dispatch channel on
@@ -834,10 +873,15 @@ the use case.
             .then(|| inlining_compiler.size(&output.function))
             .filter(|&size| size > INLINING_CALLEE_CEILING);
         if let Some(size) = size {
-            let finish = size > tunables.inlining_sum_size_threshold;
+            // Offscript: a function over the sum threshold still inlines
+            // small callees (`should_inline`), so only one over the
+            // small-callee caller ceiling, or one without a call to inline,
+            // is finished here.
+            let mut keys = IndexSet::default();
+            inlining_compiler.calls(&output.function, &mut keys)?;
+            let finish = size >= INLINING_SMALL_CALLEE_CALLER_CEILING
+                || (size > tunables.inlining_sum_size_threshold && keys.is_empty());
             if finish || output.validator.is_some() {
-                let mut keys = IndexSet::default();
-                inlining_compiler.calls(&output.function, &mut keys)?;
                 calls = Some((keys, finish));
             }
             if finish {
@@ -874,10 +918,11 @@ the use case.
         //   here owns its context, so the pool only accumulates them: release
         //   it after each step.
         // * A function that can neither be inlined (larger than the callee
-        //   ceiling) nor take a callee (larger than the sum threshold, which
-        //   `should_inline` checks first) cannot take part, so it is finished
-        //   as soon as it is translated. Its calls stay in the call graph, so
-        //   the strata, and with them every inlining decision, are unchanged.
+        //   ceiling) nor take a callee (at least the small-callee caller
+        //   ceiling, or over the sum threshold without a call to inline)
+        //   cannot take part, so it is finished as soon as it is
+        //   translated. Its calls stay in the call graph, so the strata, and
+        //   with them every inlining decision, are unchanged.
         // * A Wasm function over the callee ceiling that can still take a
         //   callee is needed only when its layer comes: its IR is dropped
         //   after translation and translated again then, which gives the
@@ -1176,18 +1221,6 @@ the use case.
         );
         debug_assert_ne!(caller_key, callee_key, "we never inline recursion");
 
-        // Put a limit on how large we can make a function via inlining to cap
-        // code bloat.
-        let sum_size = caller_size.saturating_add(callee_size);
-        if sum_size > tunables.inlining_sum_size_threshold {
-            log::trace!(
-                "  --> not inlining: the sum of the caller's and callee's sizes is greater than \
-                 the inlining-sum-size threshold: {callee_size} + {caller_size} > {}",
-                tunables.inlining_sum_size_threshold
-            );
-            return false;
-        }
-
         // Skip inlining into array-abi functions which are entry
         // trampolines into wasm. ABI-wise it's required that these have a
         // single `try_call` into the module and it doesn't work if multiple
@@ -1237,14 +1270,33 @@ the use case.
         }
 
         // Small callees are often worth inlining regardless of the size of the
-        // caller.
-        if callee_size <= tunables.inlining_small_callee_size {
+        // caller. Offscript: this is checked before the sum threshold, which
+        // otherwise kept every caller over the threshold (a JavaScript
+        // program's largest and hottest functions) from inlining even
+        // single-value helpers. A small callee replaces its call's argument
+        // moves, spills and stack map, so it adds little code; the caller
+        // ceiling still bounds the compile time of very large functions.
+        if callee_size <= tunables.inlining_small_callee_size
+            && caller_size < INLINING_SMALL_CALLEE_CALLER_CEILING
+        {
             log::trace!(
                 "  --> inlining: callee's size is less than the small-callee size: \
                  {callee_size} <= {}",
                 tunables.inlining_small_callee_size
             );
             return true;
+        }
+
+        // Put a limit on how large we can make a function via inlining to cap
+        // code bloat.
+        let sum_size = caller_size.saturating_add(callee_size);
+        if sum_size > tunables.inlining_sum_size_threshold {
+            log::trace!(
+                "  --> not inlining: the sum of the caller's and callee's sizes is greater than \
+                 the inlining-sum-size threshold: {callee_size} + {caller_size} > {}",
+                tunables.inlining_sum_size_threshold
+            );
+            return false;
         }
 
         // Offscript: a combined caller/callee budget alone can duplicate
@@ -1264,6 +1316,12 @@ the use case.
 
 /// Offscript: the largest callee `should_inline` accepts.
 const INLINING_CALLEE_CEILING: u32 = 250;
+
+/// Offscript: callers of this many values or more inline nothing, not even
+/// small callees, which bounds the time and memory of compiling very large
+/// generated functions. Smaller callers over the sum threshold still inline
+/// small callees.
+const INLINING_SMALL_CALLEE_CALLER_CEILING: u32 = 32_768;
 
 /// Offscript: the code of a function whose IR waits to be translated again.
 struct Dropped;

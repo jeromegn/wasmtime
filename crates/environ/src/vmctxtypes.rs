@@ -147,7 +147,14 @@ macro_rules! for_each_vmctx_type {
                         builtin_functions: VmPtr<VMBuiltinFunctionsArray>
                     }
 
+                    // Offscript: set with `store_context` when the instance
+                    // joins its store and never changed afterwards, so its
+                    // loads can be shared and hoisted (an inlined callee's
+                    // entry check reuses its caller's). The counter it points
+                    // to changes at any time.
                     field {
+                        #[readonly]
+                        #[can_move]
                         #[pointee(EpochCounter as epoch_counter: AtomicU64)]
                         epoch_ptr: VmPtr<AtomicU64>
                     }
