@@ -108,15 +108,16 @@ impl MmapMemory {
             .and_then(|i| i.checked_add(offset_guard_bytes))
             .with_context(|| format!("cannot allocate {minimum} with guard regions"))?;
 
-        // Offscript: a GC heap at a fixed address (`unikernel_fixed_gc_heap`)
-        // maps its pre-guard region right below that address. Its
-        // reservation covers the whole 32-bit index space, so it never moves.
+        // Offscript: a GC heap or primary linear memory at a fixed address
+        // (`unikernel_fixed_gc_heap` / `unikernel_fixed_linear_memory`) maps
+        // its pre-guard region right below that address. Its reservation covers
+        // the whole 32-bit index space, so it never moves.
         let mmap = match memory_tunables.fixed_base() {
             Some(base) => {
-                let base = usize::try_from(base).context("fixed GC heap base overflows")?;
+                let base = usize::try_from(base).context("fixed memory base overflows")?;
                 let start = base
                     .checked_sub(pre_guard_bytes.byte_count())
-                    .context("fixed GC heap pre-guard underflows")?;
+                    .context("fixed memory pre-guard underflows")?;
                 Mmap::accessible_reserved_at(start, HostAlignedByteCount::ZERO, request_bytes)?
             }
             None => Mmap::accessible_reserved(HostAlignedByteCount::ZERO, request_bytes)?,
@@ -175,7 +176,7 @@ impl RuntimeLinearMemory for MmapMemory {
         let current_capacity = self.current_capacity();
         if new_accessible > current_capacity {
             if self.fixed_base {
-                bail!("a GC heap at a fixed address cannot grow beyond its reservation");
+                bail!("a memory at a fixed address cannot grow beyond its reservation");
             }
             // If the new size of this heap exceeds the current size of the
             // allocation we have, then this must be a dynamic heap. Use

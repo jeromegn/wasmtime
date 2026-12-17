@@ -2213,6 +2213,26 @@ impl Config {
         self
     }
 
+    /// Offscript: place the primary 32-bit static linear memory (`memory 0`)
+    /// at the fixed virtual address
+    /// `wasmtime_environ::UNIKERNEL_FIXED_LINEAR_MEMORY_BASE`
+    /// (`0x0000_0200_0000_0000`), and compile code that materializes its base
+    /// as a constant instead of loading `VMMemoryDefinition.base` from
+    /// `vmctx`.
+    ///
+    /// Auxiliary memories (`memory 1..`) and modules compiled with this flag
+    /// set to `false` (e.g. auxiliary lazy engines or a self-hosted compiler)
+    /// load their base from `vmctx` and can be deserialized into an engine
+    /// that enables this setting. Requires a 64-bit target and a
+    /// `memory_reservation` of at least 4 GiB, so the primary linear memory
+    /// never moves.
+    ///
+    /// Default: `false`.
+    pub fn unikernel_fixed_linear_memory(&mut self, enable: bool) -> &mut Self {
+        self.tunables.unikernel_fixed_linear_memory = Some(enable);
+        self
+    }
+
     /// Indicates whether a guard region is present before allocations of
     /// linear memory.
     ///
@@ -3016,6 +3036,30 @@ impl Config {
                 InstanceAllocationStrategy::Pooling(_)
             ) {
                 bail!("`unikernel_fixed_gc_heap` is incompatible with the pooling allocator");
+            }
+        }
+
+        if tunables.unikernel_fixed_linear_memory {
+            let pointer_width = match &self.target {
+                Some(target) => target.pointer_width().map(|w| w.bits()).unwrap_or(0),
+                None => usize::BITS as u8,
+            };
+            if pointer_width != 64 {
+                bail!("`unikernel_fixed_linear_memory` requires a 64-bit target");
+            }
+            if tunables.memory_reservation < (1 << 32) {
+                bail!(
+                    "`unikernel_fixed_linear_memory` requires a `memory_reservation` of at \
+                     least 4 GiB so primary linear memory never moves (got {})",
+                    tunables.memory_reservation,
+                );
+            }
+            #[cfg(feature = "pooling-allocator")]
+            if matches!(
+                &self.allocation_strategy,
+                InstanceAllocationStrategy::Pooling(_)
+            ) {
+                bail!("`unikernel_fixed_linear_memory` is incompatible with the pooling allocator");
             }
         }
 

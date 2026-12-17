@@ -150,7 +150,7 @@ impl RuntimeMemoryCreator for DefaultMemoryCreator {
 
         let _ = maximum;
         if memory_tunables.fixed_base().is_some() {
-            bail!("`unikernel_fixed_gc_heap` requires virtual memory and a GC heap reservation");
+            bail!("fixed-address memory requires virtual memory and a 4 GiB reservation");
         }
         Ok(
             try_new::<Box<_>>(MallocMemory::new(ty, memory_tunables, minimum)?)?
@@ -253,18 +253,21 @@ impl Memory {
         memory_image: Option<&Arc<MemoryImage>>,
         limiter: Option<&mut StoreResourceLimiter<'_>>,
         kind: MemoryKind,
+        fixed_linear_memory: bool,
     ) -> Result<Self> {
         let (minimum, maximum) = Self::limit_new(ty, limiter).await?;
         let tunables = engine.tunables();
-        let memory_tunables = MemoryTunables::new(tunables, kind);
+        let memory_tunables =
+            MemoryTunables::new(tunables, kind).with_fixed_linear_memory(fixed_linear_memory);
         let quota = ResourceCharge::allocate(0,minimum)?;
         let allocation = creator.new_memory(ty, &memory_tunables, minimum, maximum)?;
-        // Offscript: compiled code assumes a fixed GC heap's base, so a
-        // custom memory creator must honor it.
+        // Offscript: compiled code assumes a fixed GC heap or fixed primary
+        // linear memory's base, so a custom memory creator must honor it.
         if let Some(base) = memory_tunables.fixed_base() {
             ensure!(
                 allocation.base().as_mut_ptr() as u64 == base,
-                "`unikernel_fixed_gc_heap`: the GC heap is not at {base:#x}"
+                "fixed-address {kind:?} is not at {base:#x} (got {:#x})",
+                allocation.base().as_mut_ptr() as u64,
             );
         }
 

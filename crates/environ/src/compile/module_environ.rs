@@ -465,8 +465,10 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
         types: &'a mut ModuleTypesBuilder,
         module_index: StaticModuleIndex,
     ) -> Self {
+        let mut result = ModuleTranslation::new(module_index);
+        result.module.unikernel_fixed_linear_memory = tunables.unikernel_fixed_linear_memory;
         Self {
-            result: ModuleTranslation::new(module_index),
+            result,
             types,
             tunables,
             validator,

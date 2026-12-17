@@ -355,6 +355,7 @@ impl Metadata<'_> {
             gc_heap_may_move,
             gc_heap_initial_size,
             unikernel_fixed_gc_heap,
+            unikernel_fixed_linear_memory,
 
             // This doesn't affect compilation, it's just a runtime setting.
             gc_heap_reservation_for_growth: _,
@@ -475,6 +476,16 @@ impl Metadata<'_> {
             other.unikernel_fixed_gc_heap,
             "unikernel fixed GC heap",
         )?;
+        // Offscript: a module compiled with `unikernel_fixed_linear_memory`
+        // requires the host engine to enable it so primary `memory 0` lives at
+        // `UNIKERNEL_FIXED_LINEAR_MEMORY_BASE`. Modules compiled without it
+        // (auxiliary lazy engines, self-hosted compiler) always load their
+        // memory base from `vmctx` and load safely into either engine.
+        if unikernel_fixed_linear_memory && !other.unikernel_fixed_linear_memory {
+            bail!(
+                "Module was compiled with unikernel fixed linear memory but it is not enabled for the host"
+            );
+        }
 
         Ok(())
     }

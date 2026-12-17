@@ -11,7 +11,7 @@ use alloc::sync::Arc;
 use core::future::Future;
 use core::pin::Pin;
 use wasmtime_environ::{
-    DefinedMemoryIndex, DefinedTableIndex, HostPtr, MemoryKind, Module, VMOffsets,
+    DefinedMemoryIndex, DefinedTableIndex, HostPtr, MemoryIndex, MemoryKind, Module, VMOffsets,
 };
 
 #[cfg(feature = "gc")]
@@ -134,6 +134,18 @@ unsafe impl InstanceAllocator for OnDemandInstanceAllocator {
             };
 
             let allocation_index = MemoryAllocationIndex::default();
+            let fixed_linear_memory = memory_kind == MemoryKind::LinearMemory
+                && memory_index == Some(DefinedMemoryIndex::from_u32(0))
+                && {
+                    let module = request.runtime_info.env_module();
+                    module.unikernel_fixed_linear_memory
+                        && module.num_imported_memories == 0
+                        && wasmtime_environ::is_unikernel_fixed_linear_memory(
+                            request.store.engine().tunables(),
+                            MemoryIndex::from_u32(0),
+                            ty,
+                        )
+                };
             let memory = Memory::new_dynamic(
                 ty,
                 request.store.engine(),
@@ -141,6 +153,7 @@ unsafe impl InstanceAllocator for OnDemandInstanceAllocator {
                 image,
                 request.limiter.as_deref_mut(),
                 memory_kind,
+                fixed_linear_memory,
             )
             .await?;
             Ok((allocation_index, memory))

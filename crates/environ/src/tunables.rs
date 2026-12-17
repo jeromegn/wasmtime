@@ -229,6 +229,19 @@ define_tunables! {
         /// fixed addresses and fails to create a second GC heap while the
         /// first is alive.
         pub unikernel_fixed_gc_heap: bool,
+
+        /// Offscript: the primary 32-bit static linear memory (`memory 0`)
+        /// lives at the compile-time constant address
+        /// [`UNIKERNEL_FIXED_LINEAR_MEMORY_BASE`] (`0x0000_0200_0000_0000`),
+        /// so compiled code materializes its base as an immediate instead of
+        /// loading `VMMemoryDefinition.base` from `vmctx`.
+        ///
+        /// Auxiliary memories (`memory 1..`) and modules compiled with this
+        /// flag set to `false` (e.g. lazy engines such as `regex_engine`,
+        /// `normalizer`, `temporal`, `intl`, or a self-hosted `compiler`)
+        /// continue loading their base from `vmctx` and can coexist safely in
+        /// the same `Engine` and `Store`.
+        pub unikernel_fixed_linear_memory: bool,
     }
 
     pub struct ConfigTunables {
@@ -320,6 +333,7 @@ impl Tunables {
             metadata_for_gc_heap_corruption: true,
             branch_hinting: false,
             unikernel_fixed_gc_heap: false,
+            unikernel_fixed_linear_memory: false,
             debug_symbols: true,
         }
     }
@@ -406,17 +420,60 @@ pub enum MemoryKind {
     GcHeap,
 }
 
+/// Offscript: the primary 32-bit linear memory (`memory 0`) base address under
+/// [`Tunables::unikernel_fixed_linear_memory`] (2 TiB, the start of `PML4[4]`
+/// in a 4-level x86-64 address space). Its 4 GiB index space spans
+/// `[0x0200_0000_0000, 0x0201_0000_0000)` with hardware guards immediately
+/// below and above.
+pub const UNIKERNEL_FIXED_LINEAR_MEMORY_BASE: u64 = 0x0000_0200_0000_0000;
+
+const _: () = assert!(UNIKERNEL_FIXED_LINEAR_MEMORY_BASE % (1 << 32) == 0);
+const _: () = assert!(
+    UNIKERNEL_FIXED_LINEAR_MEMORY_BASE >= crate::copying::UNIKERNEL_FIXED_GC_HEAP_BASE + (16 << 30)
+);
+
+/// Offscript: whether linear memory `index` uses the compile-time constant
+/// base [`UNIKERNEL_FIXED_LINEAR_MEMORY_BASE`] under `tunables`.
+///
+/// Only applies to the primary (`memory 0`), 32-bit, non-shared, non-moving
+/// linear memory; auxiliary memories (`memory 1..`) always load their base
+/// from `vmctx`.
+#[inline]
+pub fn is_unikernel_fixed_linear_memory(
+    tunables: &Tunables,
+    index: crate::MemoryIndex,
+    memory: &Memory,
+) -> bool {
+    tunables.unikernel_fixed_linear_memory
+        && index == crate::MemoryIndex::from_u32(0)
+        && memory.idx_type == IndexType::I32
+        && !memory.shared
+        && !memory.memory_may_move(&MemoryTunables::new(tunables, MemoryKind::LinearMemory))
+}
+
 /// A view into a [`Tunables`] that selects the appropriate linear-memory or
 /// GC-heap flavor of each tunable based on a [`MemoryKind`].
 pub struct MemoryTunables<'a> {
     tunables: &'a Tunables,
     kind: MemoryKind,
+    fixed_linear_memory: bool,
 }
 
 impl<'a> MemoryTunables<'a> {
     /// Create a new `MemoryTunables` view.
     pub fn new(tunables: &'a Tunables, kind: MemoryKind) -> Self {
-        Self { tunables, kind }
+        Self {
+            tunables,
+            kind,
+            fixed_linear_memory: false,
+        }
+    }
+
+    /// Offscript: request [`UNIKERNEL_FIXED_LINEAR_MEMORY_BASE`] placement for
+    /// this primary linear memory allocation.
+    pub fn with_fixed_linear_memory(mut self, fixed: bool) -> Self {
+        self.fixed_linear_memory = fixed;
+        self
     }
 
     /// The virtual memory reservation for this kind of memory.
@@ -445,10 +502,13 @@ impl<'a> MemoryTunables<'a> {
     }
 
     /// Offscript: the fixed address of this kind of memory's base, if it has
-    /// one ([`Tunables::unikernel_fixed_gc_heap`]).
+    /// one ([`Tunables::unikernel_fixed_gc_heap`] or
+    /// [`Tunables::unikernel_fixed_linear_memory`]).
     pub fn fixed_base(&self) -> Option<u64> {
         match self.kind {
-            MemoryKind::LinearMemory => None,
+            MemoryKind::LinearMemory => self
+                .fixed_linear_memory
+                .then_some(UNIKERNEL_FIXED_LINEAR_MEMORY_BASE),
             MemoryKind::GcHeap => self
                 .tunables
                 .unikernel_fixed_gc_heap
