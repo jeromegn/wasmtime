@@ -1742,6 +1742,23 @@ impl FuncEnvironment<'_> {
         // this memory's base can never move.
         let memory_tunables = MemoryTunables::new(self.tunables, MemoryKind::LinearMemory);
         let base_readonly = !memory.memory_may_move(&memory_tunables);
+        let fixed_base = wasmtime_environ::is_unikernel_fixed_linear_memory(
+            self.tunables,
+            index,
+            &memory,
+        )
+        .then(|| {
+            let ty = self.pointer_type();
+            assert_eq!(
+                ty,
+                ir::types::I64,
+                "unikernel_fixed_linear_memory requires a 64-bit target"
+            );
+            VmctxLoadChain::constant(
+                ty,
+                wasmtime_environ::UNIKERNEL_FIXED_LINEAR_MEMORY_BASE as i64,
+            )
+        });
 
         if let Some(def_index) = self.module.defined_memory_index(index) {
             if is_shared {
@@ -1777,24 +1794,24 @@ impl FuncEnvironment<'_> {
                 // field's offset.
                 let owned_index = self.module.owned_memory_index(def_index);
                 let vmctx_off = self.offsets.owned_memories().at(owned_index);
-                let base = self
-                    .alias_regions
-                    .vm_memory_definition()
-                    .base()
-                    .can_move()
-                    .readonly_if(base_readonly)
-                    .relative_to(vmctx_off)
-                    .to_deferred_load(func);
                 let len = self
                     .alias_regions
                     .vm_memory_definition()
                     .current_length()
                     .relative_to(vmctx_off)
                     .to_deferred_load(func);
-                (
-                    VmctxLoadChain::new(smallvec![base]),
-                    VmctxLoadChain::new(smallvec![len]),
-                )
+                let base = fixed_base.unwrap_or_else(|| {
+                    let base = self
+                        .alias_regions
+                        .vm_memory_definition()
+                        .base()
+                        .can_move()
+                        .readonly_if(base_readonly)
+                        .relative_to(vmctx_off)
+                        .to_deferred_load(func);
+                    VmctxLoadChain::new(smallvec![base])
+                });
+                (base, VmctxLoadChain::new(smallvec![len]))
             }
         } else {
             let import_off = self.offsets.imported_memories().at(index);
@@ -1804,22 +1821,22 @@ impl FuncEnvironment<'_> {
                 .from()
                 .relative_to(import_off)
                 .to_deferred_load(func);
-            let base = self
-                .alias_regions
-                .vm_memory_definition()
-                .base()
-                .can_move()
-                .readonly_if(base_readonly)
-                .to_deferred_load(func);
             let len = self
                 .alias_regions
                 .vm_memory_definition()
                 .current_length()
                 .to_deferred_load(func);
-            (
-                VmctxLoadChain::new(smallvec![mem, base]),
-                VmctxLoadChain::new(smallvec![mem, len]),
-            )
+            let base = fixed_base.unwrap_or_else(|| {
+                let base = self
+                    .alias_regions
+                    .vm_memory_definition()
+                    .base()
+                    .can_move()
+                    .readonly_if(base_readonly)
+                    .to_deferred_load(func);
+                VmctxLoadChain::new(smallvec![mem.clone(), base])
+            });
+            (base, VmctxLoadChain::new(smallvec![mem, len]))
         }
     }
 

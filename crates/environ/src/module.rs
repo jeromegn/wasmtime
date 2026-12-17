@@ -243,6 +243,11 @@ pub struct Module {
     /// Does this module need a GC heap to run?
     pub needs_gc_heap: bool,
 
+    /// Offscript: was this module compiled with
+    /// [`Tunables::unikernel_fixed_linear_memory`] enabled (baking
+    /// [`UNIKERNEL_FIXED_LINEAR_MEMORY_BASE`] into its `memory 0` accesses)?
+    pub unikernel_fixed_linear_memory: bool,
+
     /// Number of functions that "escape" from this module may need to have a
     /// `VMFuncRef` constructed for them.
     ///
@@ -316,6 +321,7 @@ impl Module {
             num_imported_globals: Default::default(),
             num_imported_tags: Default::default(),
             needs_gc_heap: Default::default(),
+            unikernel_fixed_linear_memory: Default::default(),
             num_escaped_funcs: Default::default(),
             functions: Default::default(),
             tables: Default::default(),
@@ -664,6 +670,7 @@ impl TypeTrace for Module {
             num_imported_tags: _,
             num_escaped_funcs: _,
             needs_gc_heap: _,
+            unikernel_fixed_linear_memory: _,
             functions,
             tables,
             memories: _,
@@ -716,6 +723,7 @@ impl TypeTrace for Module {
             num_imported_tags: _,
             num_escaped_funcs: _,
             needs_gc_heap: _,
+            unikernel_fixed_linear_memory: _,
             functions,
             tables,
             memories: _,

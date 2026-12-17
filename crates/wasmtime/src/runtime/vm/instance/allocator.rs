@@ -10,7 +10,7 @@ use core::future::Future;
 use core::mem;
 use core::pin::Pin;
 use wasmtime_environ::{
-    DefinedMemoryIndex, DefinedTableIndex, HostPtr, MemoryKind, Module, VMOffsets,
+    DefinedMemoryIndex, DefinedTableIndex, HostPtr, MemoryIndex, MemoryKind, Module, VMOffsets,
 };
 
 #[cfg(feature = "gc")]
@@ -324,6 +324,27 @@ impl dyn InstanceAllocator + '_ {
 
         let num_defined_memories = module.num_defined_memories();
         let num_defined_tables = module.num_defined_tables();
+
+        // Offscript: if this module was compiled assuming a fixed base for
+        // imported primary linear memory 0 (`unikernel_fixed_linear_memory`),
+        // verify the provided import actually lives at that base before
+        // instantiating.
+        if module.unikernel_fixed_linear_memory && module.num_imported_memories > 0 {
+            let mem0 = MemoryIndex::from_u32(0);
+            if wasmtime_environ::is_unikernel_fixed_linear_memory(
+                request.store.engine().tunables(),
+                mem0,
+                &module.memories[mem0],
+            ) {
+                let base =
+                    unsafe { (*request.imports.memories[0].from.as_ptr()).base.as_ptr() as u64 };
+                ensure!(
+                    base == wasmtime_environ::UNIKERNEL_FIXED_LINEAR_MEMORY_BASE,
+                    "`unikernel_fixed_linear_memory`: imported memory 0 is at {base:#x}, expected {:#x}",
+                    wasmtime_environ::UNIKERNEL_FIXED_LINEAR_MEMORY_BASE,
+                );
+            }
+        }
 
         let memories = TryPrimaryMap::with_capacity(num_defined_memories)?;
         let tables = TryPrimaryMap::with_capacity(num_defined_tables)?;
