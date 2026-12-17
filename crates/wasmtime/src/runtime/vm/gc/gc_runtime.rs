@@ -389,6 +389,25 @@ pub unsafe trait GcHeap: 'static + Send + Sync {
         None
     }
 
+    /// Offscript: override the generational nursery byte ceiling (`None` restores
+    /// the collector's default). Re-places the nursery immediately when empty.
+    fn set_nursery_size_override(&mut self, _bytes: Option<u32>) {}
+
+    /// Offscript: zero-allocation snapshot of heap/nursery occupancy and
+    /// collection counts:
+    /// `(nursery_used, nursery_capacity, old_used, capacity, minor_collections, full_collections)`.
+    fn quick_stats(&self) -> (u32, u32, u32, u32, u64, u64) {
+        let alloc = self.allocated_bytes().min(u32::MAX as usize) as u32;
+        (alloc, 0, 0, alloc, 0, 0)
+    }
+
+    /// Offscript: if the next collection is guaranteed to be a minor
+    /// generational collection, return the nursery's start offset (old-space
+    /// references `< young_start` will neither move nor be collected).
+    fn minor_young_start(&self) -> Option<u32> {
+        None
+    }
+
     /// Diagnostic census of active-space objects: (type id, count, bytes).
     /// Only a census immediately after collection describes live objects.
     fn object_statistics(&self) -> Result<Vec<(u32, u64, u64)>> {

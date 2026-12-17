@@ -36,6 +36,7 @@ pub(crate) struct StoreGcData {
     target_utilization_min_capacity: usize,
     growth_target_percent: Option<u8>,
     live_policy: Option<LivePolicy>,
+    nursery_size_override: Option<u32>,
     #[cfg(feature = "std")]
     trace_context: Option<(usize, usize)>,
     gc_roots: RootSet,
@@ -286,6 +287,33 @@ impl<T> Store<T> {
         StoreContextMut(&mut self.inner).gc(why)
     }
 
+    /// Perform a generational minor collection when old space has headroom,
+    /// falling back to a full collection otherwise. Unlike `gc(None)`, this
+    /// does not force a full compacting collection when a minor suffices.
+    pub fn gc_minor(&mut self) -> Result<()> {
+        StoreContextMut(&mut self.inner).gc_minor()
+    }
+
+    /// Override the generational nursery byte ceiling (`None` restores the
+    /// collector's default; `Some(u32::MAX)` expands the nursery across all
+    /// free space above old space for epoch-bump mode).
+    pub fn set_gc_nursery_size(&mut self, bytes: Option<u32>) {
+        self.inner.gc_data.nursery_size_override = bytes;
+        if let Some(gc) = self.inner.gc_store.as_mut() {
+            gc.gc_heap.set_nursery_size_override(bytes);
+        }
+    }
+
+    /// Zero-allocation snapshot of GC heap/nursery occupancy and collection
+    /// counts: `(nursery_used, nursery_capacity, old_used, capacity,
+    /// minor_collections, full_collections)`.
+    pub fn gc_heap_quick_stats(&self) -> (u32, u32, u32, u32, u64, u64) {
+        self.inner
+            .gc_store
+            .as_ref()
+            .map_or((0, 0, 0, 0, 0, 0), |gc| gc.gc_heap.quick_stats())
+    }
+
     /// Returns the current capacity of the GC heap in bytes, or 0 if the GC
     /// heap has not been initialized yet.
     pub fn gc_heap_capacity(&self) -> usize {
@@ -521,6 +549,14 @@ impl<'a, T> StoreContextMut<'a, T> {
             why.map(|e| e.bytes_needed()),
             Asyncness::No,
         ))?;
+        Ok(())
+    }
+
+    /// Perform a generational minor collection when old space has headroom,
+    /// falling back to a full collection otherwise.
+    pub fn gc_minor(&mut self) -> Result<()> {
+        let (mut limiter, store) = self.0.validate_sync_resource_limiter_and_store_opaque()?;
+        vm::assert_ready(store.gc(limiter.as_mut(), None, None, Asyncness::No))?;
         Ok(())
     }
 
@@ -1154,12 +1190,27 @@ impl StoreOpaque {
         }
 
         // Caches are disposable, not owners. Clear their nullable references
-        // and validity words before roots are traced, including moving/minor GC.
-        // Locals already loaded from a cache remain ordinary stack-map roots.
+        // and validity words before roots are traced. During a guaranteed minor
+        // collection, old-space references (< young_start) cannot move or be
+        // reclaimed, so only caches holding young references need clearing.
+        let minor_young_start = self
+            .gc_store
+            .as_ref()
+            .and_then(|gc| gc.gc_heap.minor_young_start());
         if !self.gc_data.cache_globals.is_empty() {
         let caches = core::mem::take(&mut self.gc_data.cache_globals);
         let result = (|| -> Result<()> {
             for (&id, globals) in &caches {
+                if let Some(young_start) = minor_young_start {
+                    let any_young = globals.iter().any(|&(index, reset)| {
+                        reset.is_none()
+                            && crate::Global::new_instance(self, id, index)
+                                .offscript_is_young_gc_ref(self, young_start)
+                    });
+                    if !any_young {
+                        continue;
+                    }
+                }
                 for &(index, reset) in globals {
                     let value=reset.map_or(crate::Val::AnyRef(None),crate::Val::I32);
                     // SAFETY: registration validated the mutable global's reset type;
@@ -1176,8 +1227,10 @@ impl StoreOpaque {
         let arrays=core::mem::take(&mut self.gc_data.cache_arrays);
         let result=(||->Result<()>{
             for (&id,globals) in &arrays {for (index,layout,epoch) in globals {
-                crate::Global::new_instance(self,id,*index).offscript_clear_cache_array(self,layout)?;
-                if let Some(epoch)=epoch {crate::Global::new_instance(self,id,*epoch).offscript_bump_cache_epoch(self);}
+                let cleared = crate::Global::new_instance(self,id,*index).offscript_clear_cache_array(self,layout,minor_young_start)?;
+                if cleared {
+                    if let Some(epoch)=epoch {crate::Global::new_instance(self,id,*epoch).offscript_bump_cache_epoch(self);}
+                }
             }}
             Ok(())
         })();
@@ -1624,6 +1677,9 @@ impl StoreOpaque {
                 },
             };
         heap.attach(mem);
+        if let Some(nursery_bytes) = self.gc_data.nursery_size_override {
+            heap.set_nursery_size_override(Some(nursery_bytes));
+        }
 
         let gc_store = GcStore::new(index, heap, engine.tunables().gc_zeal_alloc_counter);
         *self.vm_store_context.gc_heap.get_mut() = gc_store.vmmemory_definition();

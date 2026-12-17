@@ -502,6 +502,8 @@ struct Nursery {
     retry_cycles: u32,
     /// The last scheduled retry was skipped (`RETRY_ESTIMATE_MIN_BYTES`).
     retry_skipped: bool,
+    /// Optional explicit nursery byte ceiling (`Store::set_gc_nursery_size`).
+    size_override: Option<u32>,
 }
 
 impl Nursery {
@@ -556,6 +558,7 @@ impl Nursery {
             pretenure_streak: 0,
             retry_cycles: PRETENURE_RETRY_CYCLES,
             retry_skipped: false,
+            size_override: None,
         })
     }
 }
@@ -977,7 +980,10 @@ impl MarkCompactHeap {
     fn place_nursery(&mut self) {
         let capacity = self.capacity();
         let n = self.nursery.as_deref_mut().unwrap();
-        let size = (capacity / 4).min(NURSERY_BYTES) & !(CARD_SIZE - 1);
+        let size = match n.size_override {
+            Some(override_bytes) => override_bytes.min(capacity) & !(CARD_SIZE - 1),
+            None => (capacity / 4).min(NURSERY_BYTES) & !(CARD_SIZE - 1),
+        };
         let floor = n.old_end.checked_next_multiple_of(CARD_SIZE).unwrap_or(capacity);
         let start = if n.pretenure {
             floor.min(capacity)
@@ -1636,7 +1642,7 @@ impl MarkCompactHeap {
         {
             n.pretenure = true;
         }
-        n.cards.clear_range(young_start, capacity);
+        n.cards.clear_range(young_start, young_end);
         if cfg!(gc_zeal) {
             self.heap_slice_mut()[young_start as usize..young_end as usize].fill(POISON);
         }
@@ -3196,6 +3202,59 @@ unsafe impl GcHeap for MarkCompactHeap {
             None => Some([(0, end), (end, 0)]),
             // The nursery, then the old space below it.
             Some(n) => Some([(n.start as usize, end - n.start as usize), (0, n.start as usize)]),
+        }
+    }
+
+    fn set_nursery_size_override(&mut self, bytes: Option<u32>) {
+        let start = if let Some(n) = self.nursery.as_deref_mut() {
+            if n.size_override == bytes {
+                return;
+            }
+            n.size_override = bytes;
+            Some(n.start)
+        } else {
+            None
+        };
+        if let Some(start) = start
+            && self.is_attached()
+            && self.holes.is_none()
+            && self.bump_ptr() == start
+        {
+            self.place_nursery();
+        }
+    }
+
+    fn quick_stats(&self) -> (u32, u32, u32, u32, u64, u64) {
+        let cap = if self.is_attached() {
+            self.capacity()
+        } else {
+            0
+        };
+        let (nursery_used, nursery_cap, old_used) = if self.holes.is_some() {
+            (self.allocated_bytes().min(u32::MAX as usize) as u32, cap, 0)
+        } else if let Some(n) = self.nursery.as_deref() {
+            let bump = self.bump_ptr();
+            let used = bump.saturating_sub(n.start);
+            let ncap = self.space_end().saturating_sub(n.start);
+            (used, ncap, n.old_end)
+        } else {
+            (self.bump_ptr(), cap, 0)
+        };
+        (
+            nursery_used,
+            nursery_cap,
+            old_used,
+            cap,
+            self.stats.minor_collections,
+            self.stats.full_collections,
+        )
+    }
+
+    fn minor_young_start(&self) -> Option<u32> {
+        if self.marking.is_none() && self.minor_collection_suffices() {
+            self.nursery.as_deref().map(|n| n.start)
+        } else {
+            None
         }
     }
 

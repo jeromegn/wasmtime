@@ -337,19 +337,56 @@ impl Global {
     }
 
     #[cfg(feature="gc")]
+    pub(crate) fn offscript_is_young_gc_ref(&self, store: &StoreOpaque, young_start: u32) -> bool {
+        // SAFETY: registration validated that this definition holds a nullable GC ref.
+        unsafe {
+            self.definition(store)
+                .as_ref()
+                .as_gc_ref()
+                .is_some_and(|r| !r.is_i31() && r.as_raw_u32() >= young_start)
+        }
+    }
+
+    #[cfg(feature="gc")]
     pub(crate) fn offscript_clear_cache_array(&self, store:&mut StoreOpaque,
-        layout:&wasmtime_environ::GcArrayLayout)->Result<()> {
+        layout:&wasmtime_environ::GcArrayLayout, minor_young_start: Option<u32>)->Result<bool> {
         // Registration proves nullable GC elements; reading the handle does not
         // create a host root. No guest allocation or collection occurs here.
         // SAFETY: registration validated that this definition holds a GC array.
-        let Some(raw)=(unsafe{self.definition(store).as_ref().as_gc_ref().map(|r|r.unchecked_copy())})else{return Ok(())};
+        let Some(raw)=(unsafe{self.definition(store).as_ref().as_gc_ref().map(|r|r.unchecked_copy())})else{return Ok(false)};
         let mut store=AutoAssertNoGc::new(store);
         let array=raw.as_arrayref(&*store.unwrap_gc_store().gc_heap).ok_or_else(||crate::format_err!("cache global is not an array"))?;
         let length=store.unwrap_gc_store().gc_heap.array_len(array)?;
+        // During a minor collection, old-space objects (< young_start) neither
+        // move nor die. Only clear slots that hold a young heap reference so
+        // warm old-space inline caches survive minor GC without refilling.
+        if let Some(young_start) = minor_young_start
+            && (raw.is_i31() || raw.as_raw_u32() < young_start)
+        {
+            let mut cleared = false;
+            for index in 0..length {
+                let offset = match layout.elem_offset(index) {
+                    Some(offset) => offset,
+                    None => continue,
+                };
+                let bits = store
+                    .unwrap_gc_store()
+                    .gc_heap
+                    .gc_object_data(array.as_gc_ref())?
+                    .read_u32(offset)?;
+                if crate::runtime::vm::VMGcRef::from_raw_u32(bits)
+                    .is_some_and(|r| !r.is_i31() && r.as_raw_u32() >= young_start)
+                {
+                    array.write_elem(&mut store,layout,&crate::StorageType::ValType(ValType::ANYREF),index,Val::AnyRef(None))?;
+                    cleared = true;
+                }
+            }
+            return Ok(cleared);
+        }
         for index in 0..length {
             array.write_elem(&mut store,layout,&crate::StorageType::ValType(ValType::ANYREF),index,Val::AnyRef(None))?;
         }
-        Ok(())
+        Ok(true)
     }
 
     #[cfg(feature="gc")]
