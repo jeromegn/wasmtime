@@ -275,14 +275,27 @@ impl BlockLoweringOrder {
 
                     // Critical edges won't have successor information in block_succ_range, but
                     // they only have a single known successor to record anyway.
-                    &LoweredBlock::CriticalEdge { succ, .. } => {
+                    &LoweredBlock::CriticalEdge { pred, succ, .. } => {
                         let succ_index = lb_to_bindex[&LoweredBlock::Orig { block: succ }];
                         lowered_succ_indices.push(succ_index);
 
-                        // Edges inherit indirect branch and cold block metadata from their
-                        // successor.
-
-                        if f.is_effectively_cold(succ) {
+                        // A chain of guards often has one shared exit. Regalloc
+                        // can insert moves on each edge leading there. Keeping
+                        // these inline puts a taken branch over the moves and a
+                        // jump between every two checks. Sink just the edge
+                        // block when doing so exposes the other successor as
+                        // fallthrough. The shared target itself stays put.
+                        // Keep loop backedges and explicit cold hints intact.
+                        let guard_exit = succ_index.index() > ix
+                            && f.dfg.insts[f.layout.last_inst(pred).unwrap()].opcode()
+                                == Opcode::Brif
+                            && matches!(
+                                lowered_order.get(ix + 1),
+                                Some(next @ LoweredBlock::Orig { block })
+                                    if block_succs[block_succ_range[pred].clone()].contains(next)
+                                        && !f.is_effectively_cold(*block)
+                            );
+                        if f.is_effectively_cold(succ) || guard_exit {
                             cold_blocks.insert(bindex);
                         }
 
@@ -408,6 +421,39 @@ mod test {
     }
 
     #[test]
+    fn guard_exits_leave_the_next_check_as_fallthrough() {
+        // The first two checks both continue at the next check. All
+        // three can exit to block 4, whose own layout must stay hot.
+        let order = build_test_func(5, &[(0, 1), (0, 4), (1, 2), (1, 4), (2, 3), (2, 4)]);
+        for pred in 0..2 {
+            let check = order
+                .lowered_index_for_block(Block::from_u32(pred))
+                .unwrap();
+            let edge = BlockIndex::new(check.index() + 1);
+            let next = order.lowered_order[check.index() + 2].orig_block().unwrap();
+            assert_eq!(next, Block::from_u32(pred + 1));
+            assert_eq!(
+                order.lowered_order[edge.index()].out_edge(),
+                Some(Block::from_u32(4))
+            );
+            assert!(order.is_cold(edge));
+        }
+        assert!(!order.is_cold(order.lowered_index_for_block(Block::from_u32(4)).unwrap()));
+    }
+
+    #[test]
+    fn keep_loop_backedges_inline() {
+        let order = build_test_func(4, &[(0, 1), (1, 2), (2, 1), (2, 3)]);
+        let pred = order.lowered_index_for_block(Block::from_u32(2)).unwrap();
+        let edge = BlockIndex::new(pred.index() + 1);
+        assert_eq!(
+            order.lowered_order[edge.index()].out_edge(),
+            Some(Block::from_u32(1))
+        );
+        assert!(!order.is_cold(edge));
+    }
+
+    #[test]
     fn test_blockorder_critedge() {
         //            0
         //          /   \
@@ -472,6 +518,10 @@ mod test {
         assert!(order.lowered_order[6].orig_block().is_none());
         assert_eq!(order.lowered_order[6].in_edge().unwrap().as_u32(), 3);
         assert_eq!(order.lowered_order[6].out_edge().unwrap().as_u32(), 6);
+
+        // With two critical edges neither successor can fall through.
+        assert!(!order.is_cold(BlockIndex::new(5)));
+        assert!(!order.is_cold(BlockIndex::new(6)));
 
         // block 6
         assert_eq!(order.lowered_order[7].orig_block().unwrap().as_u32(), 6);
