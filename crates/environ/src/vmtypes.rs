@@ -186,8 +186,11 @@ macro_rules! for_each_vm_type {
 
                 /// Same as `VMFuncRef::wasm_call`, except always non-null. Must be filled
                 /// in by the time Wasm is importing this function!
+                // Keep the target and its VMContext read-only, but avoid
+                // hoisting them out of cold call paths. In large loops,
+                // speculating both loads extends live ranges and spills
+                // pointers even on iterations that skip the call.
                 #[readonly]
-                #[can_move]
                 pub wasm_call: VmPtr<VMWasmCallFunction>,
 
                 /// Function signature's _actual_ type id.
@@ -204,8 +207,8 @@ macro_rules! for_each_vm_type {
 
 
                 /// Same as `VMFuncRef::vmctx`.
+                // See wasm_call above.
                 #[readonly]
-                #[can_move]
                 pub vmctx: VmPtr<VMOpaqueContext>,
             }
 
