@@ -1387,6 +1387,9 @@ impl<I: VCodeInst> VCode<I> {
         // Do any optimizations on branches at tail of buffer, as if we had
         // bound one last label.
         buffer.optimize_branches(ctrl_plane);
+        if I::LabelUse::HAS_REL8_BRANCHES {
+            buffer.shorten_branches(&mut inst_offsets, &mut bb_starts);
+        }
 
         // emission state is not needed anymore, move control plane back out
         *ctrl_plane = state.take_ctrl_plane();

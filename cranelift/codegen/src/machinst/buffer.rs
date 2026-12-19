@@ -381,6 +381,9 @@ pub struct MachBuffer<I: VCodeInst> {
     /// Indicates when a patchable region is currently open, to guard that it's
     /// not possible to nest patchable regions.
     open_patchable: bool,
+    // Once an island has patched a displacement in place we no longer
+    // have all the fixups needed to change the code layout.
+    emitted_island: bool,
 }
 
 /// Bulk data that is common between `MachBuffer` and
@@ -586,6 +589,7 @@ impl<I: VCodeInst> MachBuffer<I> {
             constants: Default::default(),
             used_constants: Default::default(),
             open_patchable: false,
+            emitted_island: false,
         }
     }
 
@@ -1324,6 +1328,129 @@ impl<I: VCodeInst> MachBuffer<I> {
         );
     }
 
+    /// Shorten local branches just before emitting deferred traps and
+    /// constants. The long form has a four-byte displacement, the short
+    /// form is a one-byte opcode followed by a signed displacement byte.
+    pub(crate) fn shorten_branches(
+        &mut self,
+        inst_offsets: &mut [CodeOffset],
+        bb_starts: &mut [Option<CodeOffset>],
+    ) {
+        if self.emitted_island || !self.patchable_call_sites.is_empty() {
+            return;
+        }
+        debug_assert_eq!(I::LabelUse::ALIGN, 1);
+        debug_assert!(self.fixup_records.is_empty());
+        debug_assert!(self.used_constants.is_empty());
+
+        // Record (original end, cumulative bytes removed). The distance
+        // to a forward target is unchanged by shortening the branch
+        // itself. For a backward target, measure from the shorter end.
+        // Removing any intervening bytes can only bring a target closer.
+        let mut cuts: SmallVec<[(CodeOffset, CodeOffset); 16]> = SmallVec::new();
+        let mut saved = 0;
+        for f in &self.pending_fixup_records {
+            let Some((start, _)) = f.kind.rel8_branch(&self.data, f.offset) else {
+                continue;
+            };
+            let target = self.resolve_label_offset(f.label);
+            if target == UNKNOWN_LABEL_OFFSET {
+                continue;
+            }
+            let end = f.offset + 4;
+            let base = if target >= end { end } else { start + 2 };
+            if i8::try_from(i64::from(target) - i64::from(base)).is_ok() {
+                debug_assert!(cuts.last().is_none_or(|&(prev, _)| prev <= start));
+                saved += end - start - 2;
+                cuts.push((end, saved));
+            }
+        }
+        if cuts.is_empty() {
+            return;
+        }
+        let remap = |offset: CodeOffset| {
+            if offset == CodeOffset::MAX {
+                return offset; // unknown label or absent instruction
+            }
+            match cuts.partition_point(|&(end, _)| end <= offset) {
+                0 => offset,
+                i => offset - cuts[i - 1].1,
+            }
+        };
+
+        // Compact in place, patching the short branches and leaving all
+        // other fixups (including RIP-relative data references) to finish.
+        // From here on the tail must not be reoptimized.
+        self.latest_branches.clear();
+        self.lazily_clear_labels_at_tail();
+        let mut fixups = core::mem::take(&mut self.pending_fixup_records);
+        let mut cuts_iter = cuts.iter().peekable();
+        let (mut src, mut dst) = (0, 0);
+        self.pending_fixup_deadline = CodeOffset::MAX;
+        fixups.retain(|f| {
+            if cuts_iter.next_if(|cut| cut.0 == f.offset + 4).is_none() {
+                f.offset = remap(f.offset);
+                self.pending_fixup_deadline = self
+                    .pending_fixup_deadline
+                    .min(f.deadline() - I::LabelUse::ALIGN);
+                return true;
+            }
+            let (start, opcode) = f.kind.rel8_branch(&self.data, f.offset).unwrap();
+            let target = remap(self.resolve_label_offset(f.label));
+            self.data.copy_within(src..start as usize, dst);
+            dst += start as usize - src;
+            self.data[dst] = opcode;
+            self.data[dst + 1] = i8::try_from(i64::from(target) - dst as i64 - 2).unwrap() as u8;
+            dst += 2;
+            src = f.offset as usize + 4;
+            false
+        });
+        debug_assert!(cuts_iter.next().is_none());
+        self.data.copy_within(src.., dst);
+        let new_len = self.cur_offset() - saved;
+        self.data.truncate(new_len as usize);
+        self.pending_fixup_records = fixups;
+        self.labels_at_tail_off = new_len;
+
+        // All relocation targets and exception handlers are still labels
+        // until finish(). Stack-map frame sizes and handler ranges are not
+        // code offsets.
+        for offset in &mut self.label_offsets {
+            *offset = remap(*offset);
+        }
+        for trap in &mut self.traps {
+            trap.offset = remap(trap.offset);
+        }
+        for reloc in &mut self.relocs {
+            reloc.offset = remap(reloc.offset);
+        }
+        for call in &mut self.call_sites {
+            call.ret_addr = remap(call.ret_addr);
+        }
+        for tags in &mut self.debug_tags {
+            tags.offset = remap(tags.offset);
+        }
+        for (pc, _, _) in &mut self.user_stack_maps {
+            *pc = remap(*pc);
+        }
+        for (pc, _) in &mut self.unwind_info {
+            *pc = remap(*pc);
+        }
+        for loc in &mut self.srclocs {
+            loc.start = remap(loc.start);
+            loc.end = remap(loc.end);
+        }
+        if let Some((pc, _)) = &mut self.cur_srcloc {
+            *pc = remap(*pc);
+        }
+        for pc in inst_offsets {
+            *pc = remap(*pc);
+        }
+        for pc in bb_starts.iter_mut().flatten() {
+            *pc = remap(*pc);
+        }
+    }
+
     fn purge_latest_branches(&mut self) {
         // All of our branch simplification rules work only if a branch ends at
         // the tail of the buffer, with no following code; and branches are in
@@ -1410,6 +1537,7 @@ impl<I: VCodeInst> MachBuffer<I> {
     /// previous instruction is possible. Callers emitting inside a basic
     /// block should emit a jump-around branch.
     pub fn emit_island(&mut self, distance: CodeOffset, ctrl_plane: &mut ControlPlane) {
+        self.emitted_island = true;
         self.emit_island_maybe_forced(ForceVeneers::No, distance, ctrl_plane);
     }
 

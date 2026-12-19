@@ -10,6 +10,12 @@ use core::num::NonZeroU8;
 
 /// Describe how an instruction is emitted into a code buffer.
 pub trait CodeSink {
+    /// For a known stack slot addressed via RSP, return RBP - RSP if
+    /// the same slot can also be addressed via a stable frame pointer.
+    fn stack_frame_size(&self, _key: KnownOffset) -> Option<i32> {
+        None
+    }
+
     /// Add 1 byte to the code section.
     fn put1(&mut self, _: u8);
 

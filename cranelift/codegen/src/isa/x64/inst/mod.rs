@@ -1632,6 +1632,9 @@ pub enum LabelUse {
     /// location. Used for control flow instructions which consider an offset from the start of the
     /// next instruction (so the size of the payload -- 4 bytes -- is subtracted from the payload).
     JmpRel32,
+    /// Like JmpRel32, but specifically a JMP or Jcc with a zero addend.
+    /// RIP-relative loads and calls must never be relaxed as branches.
+    BranchRel32,
 
     /// A 32-bit offset from location of relocation itself, added to the existing value at that
     /// location.
@@ -1641,21 +1644,37 @@ pub enum LabelUse {
 impl MachInstLabelUse for LabelUse {
     const ALIGN: CodeOffset = 1;
 
+    const HAS_REL8_BRANCHES: bool = true;
+
+    fn rel8_branch(self, code: &[u8], offset: CodeOffset) -> Option<(CodeOffset, u8)> {
+        if self != Self::BranchRel32 {
+            return None;
+        }
+        // Read the final opcode, since branch optimization may have
+        // inverted the condition after the fixup was recorded.
+        let op = code[offset as usize - 1];
+        match op {
+            0xe9 => Some((offset - 1, 0xeb)),
+            0x80..=0x8f if code[offset as usize - 2] == 0x0f => Some((offset - 2, op - 0x10)),
+            _ => unreachable!("invalid branch opcode"),
+        }
+    }
+
     fn max_pos_range(self) -> CodeOffset {
         match self {
-            LabelUse::JmpRel32 | LabelUse::PCRel32 => 0x7fff_ffff,
+            LabelUse::BranchRel32 | LabelUse::JmpRel32 | LabelUse::PCRel32 => 0x7fff_ffff,
         }
     }
 
     fn max_neg_range(self) -> CodeOffset {
         match self {
-            LabelUse::JmpRel32 | LabelUse::PCRel32 => 0x8000_0000,
+            LabelUse::BranchRel32 | LabelUse::JmpRel32 | LabelUse::PCRel32 => 0x8000_0000,
         }
     }
 
     fn patch_size(self) -> CodeOffset {
         match self {
-            LabelUse::JmpRel32 | LabelUse::PCRel32 => 4,
+            LabelUse::BranchRel32 | LabelUse::JmpRel32 | LabelUse::PCRel32 => 4,
         }
     }
 
@@ -1665,7 +1684,7 @@ impl MachInstLabelUse for LabelUse {
         debug_assert!(pc_rel >= -(self.max_neg_range() as i64));
         let pc_rel = pc_rel as u32;
         match self {
-            LabelUse::JmpRel32 => {
+            LabelUse::BranchRel32 | LabelUse::JmpRel32 => {
                 let addend = u32::from_le_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]);
                 let value = pc_rel.wrapping_add(addend).wrapping_sub(4);
                 buffer.copy_from_slice(&value.to_le_bytes()[..]);
@@ -1680,13 +1699,13 @@ impl MachInstLabelUse for LabelUse {
 
     fn supports_veneer(self) -> bool {
         match self {
-            LabelUse::JmpRel32 | LabelUse::PCRel32 => false,
+            LabelUse::BranchRel32 | LabelUse::JmpRel32 | LabelUse::PCRel32 => false,
         }
     }
 
     fn veneer_size(self) -> CodeOffset {
         match self {
-            LabelUse::JmpRel32 | LabelUse::PCRel32 => 0,
+            LabelUse::BranchRel32 | LabelUse::JmpRel32 | LabelUse::PCRel32 => 0,
         }
     }
 
@@ -1696,7 +1715,7 @@ impl MachInstLabelUse for LabelUse {
 
     fn generate_veneer(self, _: &mut [u8], _: CodeOffset) -> (CodeOffset, LabelUse) {
         match self {
-            LabelUse::JmpRel32 | LabelUse::PCRel32 => {
+            LabelUse::BranchRel32 | LabelUse::JmpRel32 | LabelUse::PCRel32 => {
                 panic!("Veneer not supported for JumpRel32 label-use.");
             }
         }

@@ -381,3 +381,128 @@ fn test_x64_emit() {
         assert_eq!(expected_encoding, actual_encoding, "{expected_printing}");
     }
 }
+
+#[test]
+fn rel8_displacement_boundaries() {
+    for (backward, padding, fits) in [
+        (true, 126, true),
+        (true, 127, false),
+        (false, 127, true),
+        (false, 128, false),
+    ] {
+        let mut buf = MachBuffer::<Inst>::new();
+        let mut ctrl = Default::default();
+        let label = buf.get_label();
+        if backward {
+            buf.bind_label(label, &mut ctrl);
+            buf.put_data(&[0x90; 128][..padding]);
+        }
+        let pc = buf.cur_offset();
+        buf.use_label_at_offset(pc + 2, label, LabelUse::BranchRel32);
+        buf.put_data(&[0x0f, 0x85, 0, 0, 0, 0]);
+        if !backward {
+            buf.put_data(&[0x90; 128][..padding]);
+            buf.bind_label(label, &mut ctrl);
+        }
+        buf.shorten_branches(&mut [], &mut []);
+        let buf = buf.finish(&Default::default(), &mut ctrl);
+        let bytes = &buf.data()[pc as usize..];
+        if fits {
+            assert_eq!(&bytes[..2], &[0x75, if backward { 0x80 } else { 0x7f }]);
+        } else {
+            assert_eq!(&bytes[..2], &[0x0f, 0x85]);
+            assert_eq!(
+                i32::from_le_bytes(bytes[2..6].try_into().unwrap()),
+                if backward { -133 } else { 128 }
+            );
+        }
+    }
+}
+
+#[test]
+fn rel8_updates_call_and_trap_metadata() {
+    use crate::isa::unwind::UnwindInst;
+
+    let mut buf = MachBuffer::<Inst>::new();
+    let mut ctrl = Default::default();
+    let start = buf.get_label();
+    let end = buf.get_label();
+    buf.bind_label(start, &mut ctrl);
+    buf.use_label_at_offset(2, end, LabelUse::BranchRel32);
+    buf.put_data(&[0x0f, 0x84, 0, 0, 0, 0]);
+    buf.start_srcloc(Default::default());
+    buf.put_data(&[0xe8, 0, 0, 0, 0]);
+    buf.add_reloc_at_offset(
+        7,
+        Reloc::X86CallPCRel4,
+        &ExternalName::LibCall(LibCall::Memcpy),
+        -4,
+    );
+    buf.add_try_call_site(
+        Some(32),
+        core::iter::once(MachExceptionHandler::Default(LabelOrOffset::label(end))),
+    );
+    buf.push_user_stack_map_sp_relative(11, 32, crate::ir::UserStackMap::from_sp_offsets([4, 12]));
+    buf.push_debug_tags(MachDebugTagPos::Post, &[]);
+    buf.add_unwind(UnwindInst::StackAlloc { size: 32 });
+    buf.end_srcloc();
+    buf.use_label_at_offset(12, start, LabelUse::BranchRel32);
+    buf.put_data(&[0xe9, 0, 0, 0, 0]);
+    buf.add_trap(TrapCode::STACK_OVERFLOW);
+    buf.put1(0xcc);
+    buf.bind_label(end, &mut ctrl);
+    // An ordinary four-byte fixup must still use the relocated label.
+    buf.use_label_at_offset(17, start, LabelUse::JmpRel32);
+    buf.put4(0);
+    let mut insts = [0, 6, 11, u32::MAX, 16, 17];
+    let mut blocks = [Some(0), None, Some(17)];
+    buf.shorten_branches(&mut insts, &mut blocks);
+    let buf = buf.finish(&Default::default(), &mut ctrl);
+    assert_eq!(
+        buf.data(),
+        &[
+            0x74, 8, 0xe8, 0, 0, 0, 0, 0xeb, 0xf7, 0xcc, 0xf2, 0xff, 0xff, 0xff
+        ]
+    );
+    assert_eq!(insts, [0, 2, 7, u32::MAX, 9, 10]);
+    assert_eq!(blocks, [Some(0), None, Some(10)]);
+    assert_eq!(buf.relocs[0].offset, 3);
+    assert_eq!(buf.call_sites[0].ret_addr, 7);
+    assert_eq!(
+        buf.exception_handlers[0],
+        MachExceptionHandler::Default(LabelOrOffset::offset(10))
+    );
+    assert_eq!(buf.user_stack_maps[0].0, 7);
+    assert_eq!(buf.user_stack_maps[0].1, 32);
+    assert_eq!(buf.debug_tags[0].offset, 7);
+    assert_eq!(buf.unwind_info[0].0, 7);
+    assert_eq!((buf.srclocs[0].start, buf.srclocs[0].end), (2, 7));
+    assert_eq!(buf.traps[0].offset, 9);
+}
+
+#[test]
+fn compact_stack_uses_only_known_slots() {
+    for (amode, expected) in [
+        (SyntheticAmode::slot_offset(160), "488B45C0"), // RBP - 64
+        (SyntheticAmode::slot_offset(8), "488B442408"), // RSP + 8
+        (Amode::imm_reg(160, regs::rsp()).into(), "488B8424A0000000"),
+    ] {
+        let mut buf = MachBuffer::new();
+        let Inst::External { inst } = Inst::load(
+            types::I64,
+            amode,
+            Writable::from_reg(regs::rax()),
+            ExtKind::None,
+        ) else {
+            unreachable!()
+        };
+        inst.encode(&mut external::AsmCodeSink {
+            sink: &mut buf,
+            incoming_arg_offset: 0,
+            slot_offset: 0,
+            frame_size: 224,
+        });
+        let buf = buf.finish(&Default::default(), &mut Default::default());
+        assert_eq!(buf.stringify_code_bytes(), expected);
+    }
+}

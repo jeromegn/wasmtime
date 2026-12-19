@@ -85,6 +85,21 @@ impl ABIMachineSpec for X64ABIMachineSpec {
         64
     }
 
+    fn min_slot_alignment(call_conv: CallConv, slot: &ir::StackSlotData) -> u32 {
+        // The Wasm GC spiller explicitly requests four-byte alignment for
+        // i32 roots. Stack maps encode their byte offsets in units of four.
+        // Leave externally identified slots and register spills alone.
+        if call_conv == CallConv::Tail
+            && slot.size == 4
+            && slot.align_shift == 2
+            && slot.key.is_none()
+        {
+            4
+        } else {
+            Self::word_bytes()
+        }
+    }
+
     /// Return required stack alignment in bytes.
     fn stack_align(_call_conv: isa::CallConv) -> u32 {
         16
@@ -575,7 +590,7 @@ impl ABIMachineSpec for X64ABIMachineSpec {
     }
 
     fn gen_epilogue_frame_restore(
-        _call_conv: isa::CallConv,
+        call_conv: isa::CallConv,
         _flags: &settings::Flags,
         _isa_flags: &x64_settings::Flags,
         _frame_layout: &FrameLayout,
@@ -584,10 +599,12 @@ impl ABIMachineSpec for X64ABIMachineSpec {
         let rsp = Gpr::RSP;
 
         let mut insts = SmallVec::new();
-        // `mov %rbp, %rsp`
-        insts.push(Inst::External {
-            inst: asm::inst::movq_mr::new(Writable::from_reg(rsp), rbp).into(),
-        });
+        // The tail convention restores RSP as it pops the clobbers.
+        if call_conv != CallConv::Tail {
+            insts.push(Inst::External {
+                inst: asm::inst::movq_mr::new(Writable::from_reg(rsp), rbp).into(),
+            });
+        }
         // `pop %rbp`
         insts.push(Inst::External {
             inst: asm::inst::popq_o::new(Writable::from_reg(rbp)).into(),
@@ -656,7 +673,7 @@ impl ABIMachineSpec for X64ABIMachineSpec {
     }
 
     fn gen_clobber_save(
-        _call_conv: isa::CallConv,
+        call_conv: isa::CallConv,
         flags: &settings::Flags,
         frame_layout: &FrameLayout,
     ) -> SmallVec<[Self::I; 16]> {
@@ -719,9 +736,36 @@ impl ABIMachineSpec for X64ABIMachineSpec {
 
         // Adjust the stack pointer downward for clobbers and the function fixed
         // frame (spillslots, storage slots, and argument area).
-        let stack_size = frame_layout.fixed_frame_storage_size
-            + frame_layout.clobber_size
-            + frame_layout.outgoing_args_size;
+        let stack_size = frame_layout.active_size();
+        if call_conv == CallConv::Tail {
+            // Tail uses only GPR callee-saves. Push them immediately below
+            // RBP and leave the alignment padding below the last register.
+            // The clobber area, active frame size, and stack check stay the
+            // same. Unwind offsets count up from the bottom of this area.
+            let mut pushed = 0;
+            for reg in &frame_layout.clobbered_callee_saves {
+                let reg = reg.to_reg();
+                insts.push(Inst::External {
+                    inst: asm::inst::pushq_o::new(Gpr::unwrap_new(reg.into())).into(),
+                });
+                pushed += 8;
+                if flags.unwind_info() {
+                    insts.push(Inst::Unwind {
+                        inst: UnwindInst::SaveReg {
+                            clobber_offset: frame_layout.clobber_size - pushed,
+                            reg,
+                        },
+                    });
+                }
+            }
+            if stack_size > pushed {
+                insts.push(Inst::subq_mi(
+                    Writable::from_reg(regs::rsp()),
+                    i32::try_from(stack_size - pushed).unwrap(),
+                ));
+            }
+            return insts;
+        }
         if stack_size > 0 {
             let rsp = Writable::from_reg(regs::rsp());
             let stack_size = i32::try_from(stack_size)
@@ -767,11 +811,39 @@ impl ABIMachineSpec for X64ABIMachineSpec {
     }
 
     fn gen_clobber_restore(
-        _call_conv: isa::CallConv,
+        call_conv: isa::CallConv,
         _flags: &settings::Flags,
         frame_layout: &FrameLayout,
     ) -> SmallVec<[Self::I; 16]> {
         let mut insts = SmallVec::new();
+
+        if call_conv == CallConv::Tail {
+            // Shared by ordinary returns and return_call. Stop at the saved
+            // frame pointer so gen_epilogue_frame_restore need only pop it.
+            let saves = &frame_layout.clobbered_callee_saves;
+            let pushed = u32::try_from(saves.len()).unwrap() * 8;
+            let remaining = frame_layout.active_size() - pushed;
+            if remaining != 0 {
+                if saves.is_empty() {
+                    insts.push(Inst::External {
+                        inst: asm::inst::movq_mr::new(Writable::from_reg(Gpr::RSP), Gpr::RBP)
+                            .into(),
+                    });
+                } else {
+                    insts.push(Inst::addq_mi(
+                        Writable::from_reg(regs::rsp()),
+                        i32::try_from(remaining).unwrap(),
+                    ));
+                }
+            }
+            for reg in saves.iter().rev() {
+                let dst = Writable::from_reg(Gpr::unwrap_new(reg.to_reg().into()));
+                insts.push(Inst::External {
+                    inst: asm::inst::popq_o::new(dst).into(),
+                });
+            }
+            return insts;
+        }
 
         // Restore regs by loading from offsets of RSP. We compute the offset from
         // the same base as above in clobber_save, as RSP won't change between the
@@ -1382,6 +1454,67 @@ mod tests {
             outgoing_args_size: 0,
             clobbered_callee_saves: Vec::new(),
             function_calls: crate::machinst::FunctionCalls::None,
+        }
+    }
+
+    #[test]
+    fn tail_frame_clobber_offsets_and_pop_order() {
+        use crate::settings::Configurable;
+        let mut flag_builder = settings::builder();
+        flag_builder.enable("unwind_info").unwrap();
+        let flags = settings::Flags::new(flag_builder);
+        let isa_flags = x64_settings::Flags::new(&flags, &x64_settings::builder());
+        let info = EmitInfo::new(flags.clone(), isa_flags.clone());
+        // An odd number of registers needs padding. With two saved
+        // registers and no other slots, no adjustment is necessary.
+        for (n, storage, expected) in [
+            (0, 0, "5D"),
+            (0, 16, "4883EC104889EC5D"),
+            (1, 16, "534883EC184883C4185B5D"),
+            (2, 0, "534154415C5B5D"),
+            (2, 16, "5341544883EC104883C410415C5B5D"),
+        ] {
+            let mut frame = make_frame_layout(storage);
+            frame.setup_area_size = 16;
+            frame.clobbered_callee_saves = [regs::rbx(), regs::r12()]
+                .into_iter()
+                .take(n)
+                .map(|r| Writable::from_reg(r.to_real_reg().unwrap()))
+                .collect();
+            frame.clobber_size = compute_clobber_size(&frame.clobbered_callee_saves);
+            let mut buffer = MachBuffer::new();
+            let mut slots = 0;
+            for inst in X64ABIMachineSpec::gen_clobber_save(CallConv::Tail, &flags, &frame)
+                .into_iter()
+                .chain(X64ABIMachineSpec::gen_clobber_restore(
+                    CallConv::Tail,
+                    &flags,
+                    &frame,
+                ))
+                .chain(X64ABIMachineSpec::gen_epilogue_frame_restore(
+                    CallConv::Tail,
+                    &flags,
+                    &isa_flags,
+                    &frame,
+                ))
+            {
+                if let Inst::Unwind {
+                    inst:
+                        UnwindInst::SaveReg {
+                            clobber_offset,
+                            reg,
+                        },
+                } = &inst
+                {
+                    assert_eq!(*reg, frame.clobbered_callee_saves[slots].to_reg());
+                    slots += 1;
+                    assert_eq!(*clobber_offset, frame.clobber_size - 8 * slots as u32);
+                }
+                inst.emit(&mut buffer, &info, &mut Default::default());
+            }
+            assert_eq!(slots, n);
+            let buffer = buffer.finish(&Default::default(), &mut Default::default());
+            assert_eq!(buffer.stringify_code_bytes(), expected);
         }
     }
 

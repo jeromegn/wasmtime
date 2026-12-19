@@ -437,6 +437,8 @@ pub struct AsmCodeSink<'a> {
     pub incoming_arg_offset: i32,
     /// The value of `KEY_SLOT_OFFSET`.
     pub slot_offset: i32,
+    /// Offset from RSP to RBP.
+    pub frame_size: i32,
 }
 
 impl asm::CodeSink for AsmCodeSink<'_> {
@@ -474,6 +476,10 @@ impl asm::CodeSink for AsmCodeSink<'_> {
             }
             asm::DeferredTarget::None => {}
         }
+    }
+
+    fn stack_frame_size(&self, key: asm::KnownOffset) -> Option<i32> {
+        (key == offsets::KEY_SLOT_OFFSET).then_some(self.frame_size)
     }
 
     fn known_offset(&self, offset: asm::KnownOffset) -> i32 {

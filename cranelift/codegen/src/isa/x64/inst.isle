@@ -2489,6 +2489,16 @@
 ;; Helper for creating `test` instructions.
 (decl x64_test (Type Gpr GprMemImm) ProducesFlags)
 
+;; For a nonnegative 7-bit mask, TEST has the same ZF, PF, and SF at
+;; byte width as at full width. CF and OF are cleared at both widths.
+;; src1 is a register: no memory access is narrowed.
+(rule 2 (x64_test $I32 src1 (and (is_imm8 imm) (is_imm32 wide)))
+    (if-let true (u32_lt_eq wide 127))
+    (x64_testb_mi src1 imm))
+(rule 2 (x64_test $I64 src1 (and (is_imm8 imm) (is_imm32 wide)))
+    (if-let true (u32_lt_eq wide 127))
+    (x64_testb_mi src1 imm))
+
 (rule 1 (x64_test $I8 src1 (is_imm8 src2)) (x64_testb_mi src1 src2))
 (rule 1 (x64_test $I16 src1 (is_imm16 src2)) (x64_testw_mi src1 src2))
 (rule 1 (x64_test $I32 src1 (is_imm32 src2)) (x64_testl_mi src1 src2))

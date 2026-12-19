@@ -428,6 +428,16 @@ pub trait MachInst: Clone + Debug {
 
 /// A descriptor of a label reference (use) in an instruction set.
 pub trait MachInstLabelUse: Clone + Copy + Debug + Eq {
+    /// Whether this ISA can shorten branches with a four-byte displacement
+    /// to a one-byte opcode and a signed one-byte displacement.
+    const HAS_REL8_BRANCHES: bool = false;
+
+    /// For a relaxable branch, return its start and the short-form opcode.
+    /// `offset` points to the four-byte displacement in the original code.
+    fn rel8_branch(self, _code: &[u8], _offset: CodeOffset) -> Option<(CodeOffset, u8)> {
+        None
+    }
+
     /// Required alignment for any veneer. Usually the required instruction
     /// alignment (e.g., 4 for a RISC with 32-bit instructions, or 1 for x86).
     const ALIGN: CodeOffset;

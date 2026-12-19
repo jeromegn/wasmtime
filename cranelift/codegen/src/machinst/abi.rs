@@ -381,6 +381,12 @@ pub trait ABIMachineSpec {
         return Self::word_bits() / 8;
     }
 
+    /// Minimum alignment for a sized stack slot. The requested alignment
+    /// is always respected, even if the ABI would permit less.
+    fn min_slot_alignment(_call_conv: isa::CallConv, _slot: &ir::StackSlotData) -> u32 {
+        Self::word_bytes()
+    }
+
     /// Returns word-size integer type.
     fn word_type() -> Type {
         match Self::word_bits() {
@@ -1282,11 +1288,11 @@ impl<M: ABIMachineSpec> Callee<M> {
             let unaligned_start_offset = end_offset;
 
             // The start of the stackslot must be aligned.
-            //
-            // We always at least machine-word-align slots, but also
-            // satisfy the user's requested alignment.
             debug_assert!(data.align_shift < 32);
-            let align = core::cmp::max(M::word_bytes(), 1u32 << data.align_shift);
+            let align = core::cmp::max(
+                M::min_slot_alignment(call_conv, data),
+                1u32 << data.align_shift,
+            );
             let mask = align - 1;
             let start_offset = checked_round_up(unaligned_start_offset, mask)
                 .ok_or(CodegenError::ImplLimitExceeded)?;

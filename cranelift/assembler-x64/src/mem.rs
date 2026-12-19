@@ -444,8 +444,25 @@ pub fn emit_modrm_sib_disp<R: AsReg>(
 ) {
     match *mem_e {
         Amode::ImmReg { simm32, base, .. } => {
-            let enc_e = base.enc();
-            let mut imm = Disp::new(simm32.value(sink), evex_scaling);
+            let mut enc_e = base.enc();
+            let disp = simm32.value(sink);
+            let mut imm = Disp::new(disp, evex_scaling);
+
+            // RBP avoids RSP's SIB byte and can shorten a displacement
+            // near the top of the frame. Neither base sets an extension
+            // bit in the already emitted prefix. Only known frame slots
+            // qualify, never raw RSP-relative addresses (or R12).
+            if enc_e == gpr::enc::RSP
+                && let Some(frame) = simm32.offset.and_then(|key| sink.stack_frame_size(key))
+                && let Some(offset) = disp.checked_sub(frame)
+            {
+                let mut alt = Disp::new(offset, evex_scaling);
+                alt.force_immediate();
+                if alt.m0d() <= imm.m0d() {
+                    enc_e = gpr::enc::RBP;
+                    imm = alt;
+                }
+            }
 
             // Most base registers allow for a single ModRM byte plus an
             // optional immediate. If rsp is the base register, however, then a

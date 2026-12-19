@@ -32,7 +32,7 @@ fn emit_signed_cvt(
 fn one_way_jmp(sink: &mut MachBuffer<Inst>, cc: CC, label: MachLabel) {
     let cond_start = sink.cur_offset();
     let cond_disp_off = cond_start + 2;
-    sink.use_label_at_offset(cond_disp_off, label, LabelUse::JmpRel32);
+    sink.use_label_at_offset(cond_disp_off, label, LabelUse::BranchRel32);
     emit_jcc_no_offset(sink, cc);
     debug_assert_eq!(sink.cur_offset(), cond_disp_off + 4);
 }
@@ -44,7 +44,7 @@ fn cond_jmp(sink: &mut MachBuffer<Inst>, cc: CC, label: MachLabel) {
     let cond_disp_off = cond_start + 2;
     let cond_end = cond_start + 6;
 
-    sink.use_label_at_offset(cond_disp_off, label, LabelUse::JmpRel32);
+    sink.use_label_at_offset(cond_disp_off, label, LabelUse::BranchRel32);
     // FIXME: ideally this `inverted` calculation would go through the external
     // assembler, but for now it's left done manually.
     let inverted: [u8; 6] = [0x0F, 0x80 + (cc.invert().get_enc()), 0x00, 0x00, 0x00, 0x00];
@@ -81,6 +81,7 @@ fn emit_jcc_no_offset(sink: &mut MachBuffer<Inst>, cc: CC) {
         sink,
         incoming_arg_offset: 0,
         slot_offset: 0,
+        frame_size: 0,
     });
 }
 
@@ -90,13 +91,14 @@ fn uncond_jmp(sink: &mut MachBuffer<Inst>, label: MachLabel) {
     let uncond_disp_off = uncond_start + 1;
     let uncond_end = uncond_start + 5;
 
-    sink.use_label_at_offset(uncond_disp_off, label, LabelUse::JmpRel32);
+    sink.use_label_at_offset(uncond_disp_off, label, LabelUse::BranchRel32);
     sink.add_uncond_branch(uncond_start, uncond_end, label);
 
     asm::inst::jmp_d32::new(0).encode(&mut external::AsmCodeSink {
         sink,
         incoming_arg_offset: 0,
         slot_offset: 0,
+        frame_size: 0,
     });
     debug_assert_eq!(sink.cur_offset(), uncond_disp_off + 4);
     debug_assert_eq!(sink.cur_offset(), uncond_end);
@@ -1858,6 +1860,7 @@ pub(crate) fn emit(
                     )
                     .unwrap(),
                     slot_offset: i32::try_from(frame.outgoing_args_size).unwrap(),
+                    frame_size: i32::try_from(frame.sp_to_fp()).unwrap(),
                 },
             );
         }
