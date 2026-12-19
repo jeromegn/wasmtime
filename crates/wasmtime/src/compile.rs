@@ -1165,6 +1165,17 @@ the use case.
                             let local = m.functions.len() - m.num_imported_funcs;
                             m.num_imported_tables == 0
                                 && m.num_imported_funcs + m.exports.len() < local / 8
+                        })
+                        // A callback reached only indirectly can still execute
+                        // helper calls many times per invocation. Preserve the
+                        // ordinary inlining budget for loops. Only scan the
+                        // otherwise eligible roots, after body validation.
+                        && output.func_body.as_ref().is_some_and(|body| {
+                            body.get_operators_reader().is_ok_and(|ops| {
+                                ops.into_iter().all(|op| {
+                                    !matches!(op, Ok(wasmparser::Operator::Loop { .. }) | Err(_))
+                                })
+                            })
                         });
 
                     inlining_compiler.inline(caller, &mut |callee_key: FuncKey| {

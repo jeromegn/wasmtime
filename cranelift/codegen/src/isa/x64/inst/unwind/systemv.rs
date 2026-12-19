@@ -173,9 +173,12 @@ mod tests {
             _ => panic!("expected unwind information"),
         };
 
+        // The short conditional jump saves four bytes. The FDE must span
+        // the complete function, including both returns.
+        assert_eq!(code.code_buffer().len(), 18);
         assert_eq!(
             format!("{fde:?}"),
-            "FrameDescriptionEntry { address: Constant(4321), length: 22, lsda: None, instructions: [(1, CfaOffset(16)), (1, Offset(Register(6), -16)), (4, CfaRegister(Register(6)))] }"
+            "FrameDescriptionEntry { address: Constant(4321), length: 18, lsda: None, instructions: [(1, CfaOffset(16)), (1, Offset(Register(6), -16)), (4, CfaRegister(Register(6)))] }"
         );
     }
 
