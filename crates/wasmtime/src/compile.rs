@@ -667,7 +667,19 @@ impl<'a> CompileInputs<'a> {
                     let offset = data.original_position();
                     let start_srcloc = FilePos::new(u32::try_from(offset).unwrap());
                     let validator = Some(copy_validator(&func_body_data.validator));
-                    let function = if pretranslation_cache {
+                    let deferred = if translation.pretranslation_inlining && !pretranslation_cache {
+                        compiler
+                            .inlining_compiler()
+                            .and_then(|c| c.deferred_calls(translation, &func_body))
+                    } else {
+                        None
+                    };
+                    let function = if let Some(calls) = deferred {
+                        Ok(CompiledFunctionBody {
+                            code: Box::new(Deferred(calls)),
+                            needs_gc_heap: translation.module.needs_gc_heap,
+                        })
+                    } else if pretranslation_cache {
                         compiler.compile_function_no_inlining(translation, key, func_body_data, types, &symbol)
                     } else {
                         compiler.compile_function(translation, key, func_body_data, types, &symbol)
@@ -868,6 +880,11 @@ the use case.
         output: &mut CompileOutput<'a>,
         inlining_compiler: &dyn InliningCompiler, tunables: &wasmtime_environ::Tunables,
     ) -> Result<Option<(IndexSet<FuncKey>, bool)>, Error> {
+        if let Some(deferred) = output.function.code.downcast_mut::<Deferred>() {
+            let calls = mem::take(&mut deferred.0);
+            output.function.code = Box::new(Dropped);
+            return Ok(Some((calls, false)));
+        }
         let mut calls = None;
         let size = is_inlining_function(output.key)
             .then(|| inlining_compiler.size(&output.function))
@@ -927,7 +944,9 @@ the use case.
         //   callee is needed only when its layer comes: its IR is dropped
         //   after translation and translated again then, which gives the
         //   same IR (most of the IR kept otherwise; YouTube's player:
-        //   1.22 GiB peak instead of 0.66 GiB without inlining).
+        //   1.22 GiB peak instead of 0.66 GiB without inlining). When a
+        //   direct-call scan supplies the edges instead, skip the first
+        //   translation and use the same bounded layer processing.
         //
         // `early` holds the calls of the functions finished or dropped at
         // translation (the call graph's closure takes and drops it);
@@ -936,7 +955,8 @@ the use case.
         let (outputs, early): (Vec<_>, Vec<_>) = engine
             .run_maybe_parallel(self.inputs, |f| {
                 let mut output = f(compiler)?;
-                let pretranslated = inlining_compiler.is_pretranslated(&output.function);
+                let pretranslated = !output.function.code.is::<Deferred>()
+                    && inlining_compiler.is_pretranslated(&output.function);
                 let calls = if pretranslated { None } else {
                     Self::prepare_inlining_output(&mut output, inlining_compiler, tunables)?
                 };
@@ -985,7 +1005,7 @@ the use case.
         let early = PrimaryMap::<OutputIndex, Option<(IndexSet<FuncKey>, bool)>>::from(early);
         let mut finished: PrimaryMap<OutputIndex, bool> =
             early.values().map(|early| early.as_ref().is_some_and(|(_, finished)| *finished)).collect();
-        let dropped: PrimaryMap<OutputIndex, bool> =
+        let mut dropped: PrimaryMap<OutputIndex, bool> =
             early.values().map(|early| early.as_ref().is_some_and(|(_, finished)| !*finished)).collect();
 
         // A map from a `FuncKey` to its index in our unlinked outputs.
@@ -1007,10 +1027,35 @@ the use case.
         // We only inline Wasm functions, not trampolines, because we rely on
         // trampolines being in their own stack frame when we save the entry and
         // exit SP, FP, and PC for backtraces in trampolines.
+        let mut known_caller: PrimaryMap<OutputIndex, bool> =
+            outputs.values().map(|_| false).collect();
+        // Exported helpers can receive frequent direct calls from other
+        // modules even when no edge from this compilation points at them.
+        let mut seen = HashSet::<StaticModuleIndex>::default();
+        for output in outputs.values().flatten() {
+            let Some(t) = output.translation else {
+                continue;
+            };
+            let module = t.module_index();
+            if !t.module.needs_gc_heap || !seen.insert(module) {
+                continue;
+            }
+            for export in t.module.exports.values() {
+                let EntityIndex::Function(func) = *export else {
+                    continue;
+                };
+                if let Some(def) = t.module.defined_func_index(func) {
+                    let key = FuncKey::DefinedWasmFunction(module, def);
+                    known_caller[key_to_output[&key]] = true;
+                }
+            }
+        }
+
         let call_graph = EntityGraph::<OutputIndex>::new(inlining_functions(&outputs), {
             let mut func_keys = IndexSet::default();
             let outputs = &outputs;
             let key_to_output = &key_to_output;
+            let known_caller = &mut known_caller;
             move |output_index, calls| {
                 let output = outputs[output_index].as_ref().unwrap();
                 debug_assert!(is_inlining_function(output.key));
@@ -1031,6 +1076,10 @@ the use case.
                         .copied()
                         .filter_map(|key| key_to_output.get(&key).copied()),
                 );
+
+                for &callee in calls.iter() {
+                    known_caller[callee] = true;
+                }
 
                 log::trace!(
                     "call graph edges for {output_index:?} = {:?}: {calls:?}",
@@ -1070,7 +1119,7 @@ the use case.
                     log::trace!("processing inlining for {:?}", output.key);
                     debug_assert!(is_inlining_function(output.key));
 
-                    // Offscript: translate a dropped function again.
+                    // Offscript: translate a dropped or deferred function.
                     if output.function.code.is::<Dropped>() {
                         let data = FunctionBodyData {
                             body: output.func_body.clone().unwrap(),
@@ -1080,6 +1129,20 @@ the use case.
                         output.function = compiler
                             .compile_function(output.translation.unwrap(), output.key, data, types, symbol)
                             .with_context(|| format!("failed to compile: {symbol}"))?;
+                        // A scanned function can be too large for the
+                        // inliner. Match prepare_inlining_output's ceiling.
+                        if inlining_compiler.size(&output.function)
+                            >= INLINING_SMALL_CALLEE_CALLER_CEILING
+                        {
+                            inlining_compiler.finish_compiling(
+                                &mut output.function,
+                                output.func_body.take(),
+                                &output.symbol,
+                            )?;
+                            compiler.release_caches();
+                            *done = true;
+                            return crate::error::Ok(());
+                        }
                     }
 
                     let caller_key = output.key;
@@ -1088,13 +1151,27 @@ the use case.
                     let caller = &mut output.function;
 
                     let mut caller_size = inlining_compiler.size(caller);
+                    // Generated GC modules can have thousands of address-taken
+                    // functions without exports or direct callers. Inlining
+                    // helpers into each of them is expensive. Keep small helpers
+                    // and small callbacks eligible for ordinary inlining.
+                    let limit_growth = caller_needs_gc_heap
+                        && caller_size >= 400
+                        && !known_caller[key_to_output[&caller_key]]
+                        && output.translation.is_some_and(|t| {
+                            // The local graph says little about call frequency
+                            // in shared libraries and dynamically linked units.
+                            let m = &t.module;
+                            let local = m.functions.len() - m.num_imported_funcs;
+                            m.num_imported_tables == 0
+                                && m.num_imported_funcs + m.exports.len() < local / 8
+                        });
 
                     inlining_compiler.inline(caller, &mut |callee_key: FuncKey| {
                         log::trace!("  --> considering call to {callee_key:?}");
                         let callee_output_index: OutputIndex = key_to_output[&callee_key];
-                        // Offscript: a finished or dropped function is too
-                        // large to inline, which `should_inline` would also
-                        // decide.
+                        // A finished function is too large to inline. A
+                        // dropped or deferred function has no IR yet.
                         if finished[callee_output_index] || dropped[callee_output_index] {
                             return None;
                         }
@@ -1111,6 +1188,15 @@ the use case.
 
                         let callee = &callee_output.function;
                         let callee_size = inlining_compiler.size(callee);
+                        if limit_growth
+                            && callee_size > tunables.inlining_small_callee_size
+                            && matches!(
+                                (caller_key, callee_key),
+                                (FuncKey::DefinedWasmFunction(a, _), FuncKey::DefinedWasmFunction(b, _)) if a == b
+                            )
+                        {
+                            return None;
+                        }
 
                         let callee_needs_gc_heap = callee_output
                             .translation
@@ -1152,6 +1238,9 @@ the use case.
                 debug_assert!(outputs[f].is_none());
                 outputs[f] = Some(func);
                 finished[f] = done;
+                // A deferred body that turned out to be small is now a
+                // valid callee for later layers.
+                dropped[f] = false;
             }
         }
 
@@ -1323,8 +1412,11 @@ const INLINING_CALLEE_CEILING: u32 = 250;
 /// small callees.
 const INLINING_SMALL_CALLEE_CALLER_CEILING: u32 = 32_768;
 
-/// Offscript: the code of a function whose IR waits to be translated again.
+/// Offscript: a function awaiting translation in its inlining layer.
 struct Dropped;
+
+/// A function whose call graph can be computed before translation.
+struct Deferred(IndexSet<FuncKey>);
 
 /// Offscript: a second validator for a function, to translate it again.
 fn copy_validator(

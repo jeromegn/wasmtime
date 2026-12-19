@@ -509,6 +509,18 @@ pub trait InliningCompiler: Sync + Send {
     /// Consumers must bypass inlining only when *all* relevant bodies hit.
     fn is_pretranslated(&self, _func: &CompiledFunctionBody) -> bool { false }
 
+    /// Optionally provide a conservative set of direct callees without
+    /// translating a standalone Wasm function. If provided, translation
+    /// (including validation) is deferred until its inlining layer. Only
+    /// return a set when translation will not produce a native cache hit.
+    fn deferred_calls(
+        &self,
+        _translation: &crate::ModuleTranslation<'_>,
+        _body: &wasmparser::FunctionBody<'_>,
+    ) -> Option<IndexSet<FuncKey>> {
+        None
+    }
+
     /// Enumerate the function calls that the given `func` makes.
     fn calls(&self, func: &CompiledFunctionBody, calls: &mut IndexSet<FuncKey>) -> Result<()>;
 

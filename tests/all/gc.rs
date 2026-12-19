@@ -8,6 +8,9 @@ use std::task::{Context, Poll};
 use wasmtime::*;
 use wasmtime_test_macros::wasmtime_test;
 
+#[cfg(all(feature = "cranelift", feature = "gc"))]
+mod deferred_inlining;
+
 struct SetFlagOnDrop(Arc<AtomicBool>);
 
 impl Drop for SetFlagOnDrop {

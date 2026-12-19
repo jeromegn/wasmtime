@@ -1200,6 +1200,43 @@ impl InliningCompiler for Compiler {
         body.code.is::<CachedInlining>()
     }
 
+    fn deferred_calls(
+        &self,
+        translation: &ModuleTranslation<'_>,
+        body: &FunctionBody<'_>,
+    ) -> Option<IndexSet<FuncKey>> {
+        // Small functions usually keep their IR. Very large functions
+        // generally finish in the first parallel pass. Scan only bodies
+        // likely to be translated twice. Leave cache lookup and partial-hit
+        // reconstruction on the ordinary path.
+        if self.cache_store.is_some()
+            || !translation.module.needs_gc_heap
+            || !(192..=65_536).contains(&body.get_binary_reader().bytes_remaining())
+        {
+            return None;
+        }
+
+        // Only direct calls to local functions can introduce inlineable
+        // references here. Imports may resolve to other modules or unsafe
+        // intrinsics, so fall back on any imported call. An unreachable
+        // call may add a conservative edge. This is a scheduling hint only:
+        // the translator still validates the entire body before use.
+        let mut calls = IndexSet::default();
+        let module = translation.module_index();
+        for op in body.get_operators_reader().ok()? {
+            use wasmparser::Operator::{Call, ReturnCall};
+            if let Call { function_index } | ReturnCall { function_index } = op.ok()? {
+                if function_index as usize >= translation.module.functions.len() {
+                    return None;
+                }
+                let func = wasmtime_environ::FuncIndex::from_u32(function_index);
+                let def = translation.module.defined_func_index(func)?;
+                calls.insert(FuncKey::DefinedWasmFunction(module, def));
+            }
+        }
+        Some(calls)
+    }
+
     fn calls(&self, func_body: &CompiledFunctionBody, calls: &mut IndexSet<FuncKey>) -> Result<()> {
         debug_assert!(!func_body.code.is::<CompiledFunction>());
         debug_assert!(func_body.code.is::<Option<Box<CompilerContext>>>());
