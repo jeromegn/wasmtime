@@ -5,7 +5,7 @@ use crate::alias_region::GcAccess;
 use crate::bounds_checks::BoundsCheck;
 use crate::func_environ::{CheckedEntity, Extension, FuncEnvironment, stack_switching::fatpointer};
 use crate::translate::{
-    Heap, HeapData, MemoryKind, StructFieldsVec, TargetEnvironment, VmctxLoadChain,
+    Heap, HeapData, Load, MemoryKind, StructFieldsVec, TargetEnvironment, VmctxLoadChain,
 };
 use crate::trap::TranslateTrap;
 use crate::{Reachability, TRAP_GC_HEAP_CORRUPT, TRAP_INTERNAL_ASSERT};
@@ -572,11 +572,25 @@ fn load_biased_card_table(
         .vmctx()
         .gc_heap_data()
         .load(&mut builder.cursor(), vmctx);
-    func_env
+    let mut load = func_env
         .alias_regions
         .vm_copying_heap_data()
         .card_table_biased()
-        .load(&mut builder.cursor(), heap_data)
+        .to_deferred_load(&mut builder.func);
+    let memory_tunables =
+        wasmtime_environ::MemoryTunables::new(func_env.tunables, MemoryKind::GcHeap);
+    // When the GC heap's base pointer cannot move, the fixed-size card table's
+    // biased base (`card_table - (heap_base >> CARD_SHIFT)`) is immutable for
+    // the lifetime of the store, so Cranelift can CSE and LICM-hoist it.
+    if !func_env
+        .tunables
+        .gc_heap_memory_type()
+        .memory_may_move(&memory_tunables)
+    {
+        load.flags.set_readonly();
+        load.flags.set_can_move();
+    }
+    load.emit(&mut builder.cursor(), heap_data)
 }
 
 /// Offscript: the generational collector's write barrier. Mark the card of
@@ -1099,11 +1113,13 @@ pub fn translate_struct_get(
         let immediate_block = builder.create_block();
         let boxed_block = builder.create_block();
         let continue_block = builder.create_block();
-        // The reference is of the Number type: bit 1 alone tells the forms
-        // apart.
+        // The reference is of the Number type (never an `i31`, so bit 0 is 0):
+        // testing `SMALL_INTEGER_MASK` (`0b11`) matches the canonical mask used
+        // by `translate_ref_test`, so `branch_facts` elides this branch and
+        // shares `gc_heap_base` after a Number type test.
         let is_immediate = builder
             .ins()
-            .band_imm_u(struct_ref, i64::from(wasmtime_environ::SMALL_INTEGER_TAG));
+            .band_imm_u(struct_ref, i64::from(wasmtime_environ::SMALL_INTEGER_MASK));
         builder.ins().brif(is_immediate, immediate_block, &[], boxed_block, &[]);
 
         builder.switch_to_block(immediate_block);
@@ -1503,16 +1519,60 @@ pub fn translate_array_new_fixed(
         array_ty.0.element_type,
         WasmStorageType::Val(WasmValType::Ref(r)) if r.heap_type.top() == WasmHeapTopType::Func
     );
+    let is_contref = matches!(
+        array_ty.0.element_type,
+        WasmStorageType::Val(WasmValType::Ref(r)) if r.heap_type.top() == WasmHeapTopType::Cont
+    );
     let object = object.filter(|_| offscript_fresh_array_init() && !is_funcref);
     let (elem_size, base_size) = {
         let layout = func_env.array_layout(ty)?;
         (layout.elem_size, layout.base_size)
     };
+    let can_coalesce_pairs = object.is_some()
+        && !is_contref
+        && elem_size == 4
+        && base_size % 8 == 0
+        && func_env.isa.triple().architecture == target_lexicon::Architecture::X86_64
+        && matches!(
+            func_env.tunables.collector,
+            Some(Collector::Copying | Collector::MarkCompact | Collector::Generational)
+        );
+    let pair_flags = can_coalesce_pairs.then(|| {
+        func_env
+            .gc_memflags(&mut builder.func, GcAccess::ArrayElements { ty })
+            .with_endianness(ir::Endianness::Little)
+    });
 
-    for (i, elem) in elems.iter().enumerate() {
+    let mut i = 0;
+    while i < elems.len() {
+        if let (Some(object), Some(flags)) = (object, pair_flags)
+            && i + 1 < elems.len()
+            && i % 2 == 0
+            && let (Some(lo), Some(hi)) = (
+                constant_u32_eval(&builder.func, elems[i], 3),
+                constant_u32_eval(&builder.func, elems[i + 1], 3),
+            )
+        {
+            let combined = (u64::from(hi) << 32 | u64::from(lo)) as i64;
+            // Only coalesce when the 64-bit constant fits in a sign-extended
+            // 32-bit immediate (e.g. `(const_i31, null)` or `(0, 0)`), so x64
+            // emits one `movq $imm32, disp(%reg)` instead of two `movl`s.
+            if i32::try_from(combined).is_ok() {
+                let offset =
+                    u64::from(base_size) + u64::try_from(i).unwrap() * u64::from(elem_size);
+                let val = builder.ins().iconst(ir::types::I64, combined);
+                builder
+                    .ins()
+                    .store(flags, val, object, i32::try_from(offset).unwrap());
+                i += 2;
+                continue;
+            }
+        }
+        let elem = &elems[i];
         let addr = match object {
             Some(object) => {
-                let offset = u64::from(base_size) + u64::try_from(i).unwrap() * u64::from(elem_size);
+                let offset =
+                    u64::from(base_size) + u64::try_from(i).unwrap() * u64::from(elem_size);
                 builder
                     .ins()
                     .iadd_imm_s(object, i64::try_from(offset).unwrap())
@@ -1532,6 +1592,7 @@ pub fn translate_array_new_fixed(
             GcAccess::ArrayElements { ty },
             *elem,
         )?;
+        i += 1;
     }
     Ok(result)
 }
@@ -1714,6 +1775,7 @@ pub(crate) fn hoist_loop_array_lengths(
     builder: &mut FunctionBuilder<'_>,
 ) {
     elide_fresh_card_marks(func_env, builder);
+    hoist_gc_metadata(func_env, builder);
     if func_env.stacks.array_lengths.loads.is_empty() {
         return;
     }
@@ -1825,6 +1887,138 @@ pub(crate) fn hoist_loop_array_lengths(
     }
     func_env.stacks.array_lengths.loads = loads;
     func_env.stacks.array_lengths.loads.clear();
+}
+
+/// Keep one copy of GC metadata loads used across multiple blocks. The egraph
+/// can rematerialize pure loads in sibling branches. Pinning the shared load
+/// at their common dominator removes that duplication without extending its
+/// live range all the way to function entry.
+fn hoist_gc_metadata(func_env: &mut FuncEnvironment<'_>, builder: &mut FunctionBuilder<'_>) {
+    use cranelift_codegen::cursor::Cursor;
+
+    if !func_env.needs_gc_heap && func_env.gc_heap.is_none() {
+        return;
+    }
+    let Some(vmctx) = builder.func.special_param(ir::ArgumentPurpose::VMContext) else {
+        return;
+    };
+
+    let type_ids = func_env
+        .alias_regions
+        .vmctx()
+        .type_ids()
+        .to_deferred_load(builder.func);
+    let store_context = func_env
+        .alias_regions
+        .vmctx()
+        .store_context()
+        .to_deferred_load(builder.func);
+    let memory_tunables =
+        wasmtime_environ::MemoryTunables::new(func_env.tunables, MemoryKind::GcHeap);
+    let stable_base = !func_env.tunables.unikernel_fixed_gc_heap
+        && !func_env
+            .tunables
+            .gc_heap_memory_type()
+            .memory_may_move(&memory_tunables);
+    let heap_base = stable_base.then(|| {
+        func_env.alias_regions.vmstore_context_gc_heap_base_load(
+            builder.func,
+            ir::MemFlagsData::trusted().with_readonly().with_can_move(),
+        )
+    });
+
+    let func = &builder.func;
+    let matches_load = |inst, load: &Load| -> Option<ir::Value> {
+        let ir::InstructionData::Load {
+            opcode: ir::Opcode::Load,
+            arg,
+            offset,
+            flags,
+        } = func.dfg.insts[inst]
+        else {
+            return None;
+        };
+        (i32::from(offset) == i32::try_from(load.offset).unwrap()
+            && func.dfg.mem_flags[flags] == load.flags
+            && func.dfg.value_type(func.dfg.first_result(inst)) == load.ty)
+            .then(|| func.dfg.resolve_aliases(arg))
+    };
+
+    let mut type_id_loads = SmallVec::<[_; 4]>::new();
+    let mut heap_base_loads = SmallVec::<[_; 4]>::new();
+    for block in func.layout.blocks() {
+        for inst in func.layout.block_insts(block) {
+            if matches_load(inst, &type_ids) == Some(vmctx) {
+                type_id_loads.push((block, inst));
+            } else if let Some(base) = &heap_base
+                && let Some(arg) = matches_load(inst, base)
+                && let Some(context_inst) = func.dfg.value_def(arg).inst()
+                && matches_load(context_inst, &store_context) == Some(vmctx)
+            {
+                heap_base_loads.push((block, inst));
+            }
+        }
+    }
+    let across_blocks = |loads: &[(ir::Block, ir::Inst)]| matches!((loads.first(), loads.last()), (Some(first), Some(last)) if first.0 != last.0);
+    if !across_blocks(&type_id_loads) && !across_blocks(&heap_base_loads) {
+        return;
+    }
+
+    let cfg = cranelift_codegen::flowgraph::ControlFlowGraph::with_function(func);
+    let domtree = cranelift_codegen::dominator_tree::DominatorTree::with_function(func, &cfg);
+    let mut loops = cranelift_codegen::loop_analysis::LoopAnalysis::new();
+    loops.compute(func, &cfg, &domtree);
+
+    for (loads, metadata, context) in [
+        (&mut type_id_loads, Some(type_ids), None),
+        (&mut heap_base_loads, heap_base, Some(store_context)),
+    ] {
+        let Some(mut pinned) = metadata else {
+            continue;
+        };
+        loads.retain(|(block, _)| domtree.is_reachable(*block));
+        if !across_blocks(loads) {
+            continue;
+        }
+        let mut common = loads[0].0;
+        for &(block, _) in &loads[1..] {
+            while !domtree.block_dominates(common, block) {
+                common = domtree
+                    .idom(common)
+                    .expect("reachable blocks have a common dominator");
+            }
+        }
+        while let Some(lp) = loops.innermost_loop(common) {
+            let Some(parent) = domtree.idom(loops.loop_header(lp)) else {
+                break;
+            };
+            common = parent;
+        }
+
+        // The first matching load in this block may have users before the
+        // terminator. Insert before it when one exists.
+        let Some(anchor) = loads
+            .iter()
+            .find(|&&(block, _)| block == common)
+            .map(|&(_, inst)| inst)
+            .or_else(|| builder.func.layout.last_inst(common))
+        else {
+            continue;
+        };
+        let srcloc = builder.func.srcloc(anchor);
+        let mut cursor = FuncCursor::new(builder.func).at_inst(anchor);
+        cursor.set_srcloc(srcloc);
+        pinned.flags = ir::MemFlagsData::trusted()
+            .with_readonly()
+            .with_alias_region(pinned.flags.alias_region());
+        let arg = context.map_or(vmctx, |load| load.emit(&mut cursor, vmctx));
+        let value = pinned.emit(&mut cursor, arg);
+        let replacement = cursor.func.dfg.value_def(value).unwrap_inst();
+        for &(_, inst) in loads.iter() {
+            cursor.func.layout.remove_inst(inst);
+            cursor.func.dfg.replace_with_aliases(inst, replacement);
+        }
+    }
 }
 
 /// Offscript: whether `elide_fresh_card_marks` runs
@@ -2296,64 +2490,61 @@ pub fn translate_ref_test(
     }
 
     // Otherwise, in the general case, we need to inspect our given object's
-    // actual type, which also requires null-checking and i31-checking it.
+    // actual type, which may require i31/SMI-checking and null-checking it.
 
     let is_any_hierarchy = test_ty.heap_type.top() == WasmHeapTopType::Any;
+    let small = wasmtime_environ::offscript_small_integers();
+    let val_might_be_null = val_ty.nullable && !func_env.stacks.cast_facts.non_null(val, None);
+    let val_might_be_low_bit = is_any_hierarchy
+        && match val_ty.heap_type {
+            WasmHeapType::Any | WasmHeapType::Eq => true,
+            WasmHeapType::Struct => small,
+            WasmHeapType::ConcreteStruct(ty) => {
+                small && {
+                    let sub = &func_env.types[ty.unwrap_module_type_index()];
+                    !sub.is_final || wasmtime_environ::offscript_is_number_type(sub)
+                }
+            }
+            WasmHeapType::Array | WasmHeapType::ConcreteArray(_) | WasmHeapType::None => false,
+            _ => true,
+        };
 
-    let non_null_block = builder.create_block();
-    let non_null_non_i31_block = builder.create_block();
     let continue_block = builder.create_block();
 
-    // Offscript: a test for the Number type first asks whether the
-    // reference is an immediate Number, which most Numbers are: one mask and
-    // compare, and no load.
-    let number_test = wasmtime_environ::offscript_small_integers()
-        && is_any_hierarchy
-        && matches!(test_ty.heap_type, WasmHeapType::ConcreteStruct(ty)
-            if wasmtime_environ::offscript_is_number_type(&func_env.types[ty.unwrap_module_type_index()]));
-    if number_test {
-        let boxed_block = builder.create_block();
-        let immediate = offscript_is_immediate_number(builder, val);
-        let one = builder.ins().iconst(ir::types::I32, 1);
-        builder.ins().brif(immediate, continue_block, &[one.into()], boxed_block, &[]);
-        builder.switch_to_block(boxed_block);
-        builder.seal_block(boxed_block);
+    // Check if the reference is null (skip when statically known non-null),
+    // then check low-bit immediates (`i31` and, with small integers, immediate
+    // Numbers). Every test in the `any` hierarchy—including `Number`—uses the
+    // same canonical `val == 0` and `(val & mask) != 0` predicates so
+    // `branch_facts` threads chains of type tests (`$Object` -> `$Array` ->
+    // `$Function` -> `$Number` -> `$String` -> ...) into a single header load
+    // and `gc_heap_base` load.
+    if val_might_be_null {
+        let is_null = func_env.translate_ref_is_null(builder.cursor(), val, val_ty)?;
+        let result_when_is_null = builder
+            .ins()
+            .iconst(ir::types::I32, test_ty.nullable as i64);
+        let non_null_block = builder.create_block();
+        builder.ins().brif(
+            is_null,
+            continue_block,
+            &[result_when_is_null.into()],
+            non_null_block,
+            &[],
+        );
+        builder.switch_to_block(non_null_block);
+        builder.seal_block(non_null_block);
     }
 
-    // Current block: check if the reference is null and branch appropriately.
-    let is_null = func_env.translate_ref_is_null(builder.cursor(), val, val_ty)?;
-    let result_when_is_null = builder
-        .ins()
-        .iconst(ir::types::I32, test_ty.nullable as i64);
-    builder.ins().brif(
-        is_null,
-        continue_block,
-        &[result_when_is_null.into()],
-        non_null_block,
-        &[],
-    );
-
-    // Non-null block: We know the GC ref is non-null, but we need to also check
-    // for `i31` references that don't point to GC objects.
-    builder.switch_to_block(non_null_block);
-    log::trace!("translate_ref_test: non-null ref block");
-    if is_any_hierarchy {
-        let i31_mask = builder.ins().iconst(
-            ir::types::I32,
-            i64::from(wasmtime_environ::I31_DISCRIMINANT),
-        );
-        // Offscript: with small integers, neither an `i31` nor an
-        // immediate Number is in the heap.
-        let is_i31 = if wasmtime_environ::offscript_small_integers() {
-            builder.ins().band_imm_u(val, i64::from(wasmtime_environ::SMALL_INTEGER_MASK))
+    if val_might_be_low_bit {
+        let is_low_bit = if small {
+            builder
+                .ins()
+                .band_imm_u(val, i64::from(wasmtime_environ::SMALL_INTEGER_MASK))
         } else {
-            builder.ins().band(val, i31_mask)
+            builder
+                .ins()
+                .band_imm_u(val, i64::from(wasmtime_environ::I31_DISCRIMINANT))
         };
-        // If it is an `i31`, then create the result value based on whether we
-        // want `i31`s to pass the test or not.
-        // Offscript: an immediate Number is a struct, and of the Number
-        // type; an `i31` is neither. Both are `eq` and `any`.
-        let small = wasmtime_environ::offscript_small_integers();
         let number_or_struct = small
             && match test_ty.heap_type {
                 WasmHeapType::Struct => true,
@@ -2362,36 +2553,50 @@ pub fn translate_ref_test(
                 ),
                 _ => false,
             };
-        let low_block = builder.create_block();
-        builder.ins().brif(is_i31, low_block, &[], non_null_non_i31_block, &[]);
-        builder.switch_to_block(low_block);
-        builder.seal_block(low_block);
-        let result_when_is_i31 = if number_or_struct && !number_test {
-            let immediate = offscript_is_immediate_number(builder, val);
-            builder.ins().uextend(ir::types::I32, immediate)
-        } else if small && test_ty.heap_type == WasmHeapType::I31 {
-            builder.ins().band(val, i31_mask)
+        let not_low_bit_block = builder.create_block();
+        if number_or_struct {
+            let low_block = builder.create_block();
+            builder
+                .ins()
+                .brif(is_low_bit, low_block, &[], not_low_bit_block, &[]);
+            builder.switch_to_block(low_block);
+            builder.seal_block(low_block);
+            // Inside `low_block`, `(val & 3) != 0`, so `val` is either an `i31`
+            // (bit 0 = 1) or an immediate Number (bit 1 = 1, bit 0 = 0).
+            let result_when_low_bit = if matches!(
+                val_ty.heap_type,
+                WasmHeapType::Struct | WasmHeapType::ConcreteStruct(_)
+            ) {
+                builder.ins().iconst(ir::types::I32, 1)
+            } else {
+                let is_i31_bit = builder
+                    .ins()
+                    .band_imm_u(val, i64::from(wasmtime_environ::I31_DISCRIMINANT));
+                let is_smi = builder.ins().icmp_imm_u(IntCC::Equal, is_i31_bit, 0);
+                builder.ins().uextend(ir::types::I32, is_smi)
+            };
+            builder
+                .ins()
+                .jump(continue_block, &[result_when_low_bit.into()]);
         } else {
-            builder.ins().iconst(
+            let result_when_low_bit = builder.ins().iconst(
                 ir::types::I32,
-                matches!(
-                    test_ty.heap_type,
-                    WasmHeapType::Any | WasmHeapType::Eq | WasmHeapType::I31
-                ) as i64,
-            )
-        };
-        builder.ins().jump(continue_block, &[result_when_is_i31.into()]);
-    } else {
-        // If we aren't testing the `any` hierarchy, the reference cannot be an
-        // `i31ref`. Jump directly to the non-null and non-i31 block; rely on
-        // branch folding during lowering to clean this up.
-        builder.ins().jump(non_null_non_i31_block, &[]);
+                i64::from(test_ty.heap_type == WasmHeapType::Eq),
+            );
+            builder.ins().brif(
+                is_low_bit,
+                continue_block,
+                &[result_when_low_bit.into()],
+                not_low_bit_block,
+                &[],
+            );
+        }
+        builder.switch_to_block(not_low_bit_block);
+        builder.seal_block(not_low_bit_block);
     }
 
-    // Non-null and non-i31 block: Read the actual `VMGcKind` or
-    // `VMSharedTypeIndex` out of the object's header and check whether it
-    // matches the expected type.
-    builder.switch_to_block(non_null_non_i31_block);
+    // The operand is now a non-null heap reference. The header loads retain
+    // their trap metadata and may not move above these guards.
     log::trace!("translate_ref_test: non-null and non-i31 ref block");
     let check_header_kind = |func_env: &mut FuncEnvironment<'_>,
                              builder: &mut FunctionBuilder,
@@ -2411,14 +2616,12 @@ pub fn translate_ref_test(
             .gc_memflags(&mut builder.func, GcAccess::HeaderKind)
             .with_readonly();
         let actual_kind = builder.ins().load(ir::types::I32, kind_flags, kind_addr, 0);
+        // Match the complete kind mask. The other bits are used by the GC.
         let expected_kind = builder
             .ins()
             .iconst(ir::types::I32, i64::from(expected_kind.as_u32()));
-        // Inline version of `VMGcKind::matches`.
         let and = builder.ins().band(actual_kind, expected_kind);
-        let kind_matches = builder
-            .ins()
-            .icmp(ir::condcodes::IntCC::Equal, and, expected_kind);
+        let kind_matches = builder.ins().icmp(IntCC::Equal, and, expected_kind);
         builder.ins().uextend(ir::types::I32, kind_matches)
     };
     let result = match test_ty.heap_type {
@@ -2539,11 +2742,41 @@ pub fn translate_ref_test(
     let result = builder.append_block_param(continue_block, ir::types::I32);
     log::trace!("translate_ref_test(..) -> {result:?}");
 
-    builder.seal_block(non_null_block);
-    builder.seal_block(non_null_non_i31_block);
     builder.seal_block(continue_block);
 
     Ok(result)
+}
+
+/// Offscript: evaluate a compile-time `u32` constant, folding simple shift/or
+/// expressions such as `ref.i31(i32.const k)` before the egraph pass runs.
+fn constant_u32_eval(func: &ir::Function, value: ir::Value, depth: u8) -> Option<u32> {
+    let value = func.dfg.resolve_aliases(value);
+    if let Some(c) = crate::bounds_checks::constant_u32(func, value) {
+        return Some(c);
+    }
+    if depth == 0 {
+        return None;
+    }
+    let inst = func.dfg.value_def(value).inst()?;
+    match func.dfg.insts[inst] {
+        ir::InstructionData::Binary {
+            opcode: ir::Opcode::Ishl,
+            args,
+        } => {
+            let lhs = constant_u32_eval(func, args[0], depth - 1)?;
+            let rhs = constant_u32_eval(func, args[1], depth - 1)?;
+            Some(lhs.wrapping_shl(rhs))
+        }
+        ir::InstructionData::Binary {
+            opcode: ir::Opcode::Bor,
+            args,
+        } => {
+            let lhs = constant_u32_eval(func, args[0], depth - 1)?;
+            let rhs = constant_u32_eval(func, args[1], depth - 1)?;
+            Some(lhs | rhs)
+        }
+        _ => None,
+    }
 }
 
 /// Offscript: whether a GC array element address in a guard-covered GC heap
@@ -2552,18 +2785,6 @@ pub fn translate_ref_test(
 fn offscript_elide_gc_address_check() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("OFFSCRIPT_GC_ADDRESS_CHECK").as_deref() != Ok("1"))
-}
-
-/// Offscript: whether `val` is an immediate Number (an `i8` condition).
-fn offscript_is_immediate_number(builder: &mut FunctionBuilder<'_>, val: ir::Value) -> ir::Value {
-    let bits = builder
-        .ins()
-        .band_imm_u(val, i64::from(wasmtime_environ::SMALL_INTEGER_MASK));
-    builder.ins().icmp_imm_u(
-        ir::condcodes::IntCC::Equal,
-        bits,
-        i64::from(wasmtime_environ::SMALL_INTEGER_TAG),
-    )
 }
 
 /// Offscript: trap if a struct or array access's reference is null, unless
