@@ -730,6 +730,23 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
                                 .push((defined_index, val))?;
                         }
                         None => {
+                            // A GC allocation in a global initializer already
+                            // requires a heap at startup. Publish this before
+                            // translating individual functions so they can
+                            // rely on its reserved null header.
+                            if !self.result.module.needs_gc_heap {
+                                self.result.module.needs_gc_heap =
+                                    initializer.ops().iter().any(|op| {
+                                        matches!(
+                                            op,
+                                            ConstOp::StructNew { .. }
+                                                | ConstOp::StructNewDefault { .. }
+                                                | ConstOp::ArrayNew { .. }
+                                                | ConstOp::ArrayNewDefault { .. }
+                                                | ConstOp::ArrayNewFixed { .. }
+                                        )
+                                    });
+                            }
                             // "Complicated" global initializers are deferred
                             // to get evaluated in the startup function.
                             self.require_startup_func();

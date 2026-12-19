@@ -939,6 +939,21 @@ impl MarkCompactHeap {
         Ok(Ok(gc_ref.into_arrayref_unchecked()))
     }
 
+    /// Granule zero never holds an object. Let non-nullable `ref.test`
+    /// read its header: no kind matches zero, and the reserved shared type
+    /// index cannot equal a registered type (including type zero). Install
+    /// this after poisoning on attach or growth, even for recycled memory.
+    fn initialize_null_header(&mut self) {
+        const _: () = {
+            assert!(wasmtime_environ::VM_GC_HEADER_KIND_OFFSET == 0);
+            assert!(TYPE_INDEX_OFFSET == 4);
+            assert!(wasmtime_environ::VM_GC_HEADER_SIZE == 8 && ALIGN >= 8);
+        };
+        if let Some(header) = self.heap_slice_mut().get_mut(..8) {
+            header[..4].fill(0);
+            header[4..].copy_from_slice(&VMSharedTypeIndex::default().bits().to_le_bytes());
+        }
+    }
 
     fn new(generational: bool, fixed: bool) -> Result<Self> {
         log::trace!(
@@ -2793,6 +2808,7 @@ unsafe impl GcHeap for MarkCompactHeap {
         if cfg!(gc_zeal) {
             self.heap_slice_mut().fill(POISON);
         }
+        self.initialize_null_header();
     }
 
     fn detach(&mut self) -> crate::vm::Memory {
@@ -3410,6 +3426,7 @@ unsafe impl GcHeap for MarkCompactHeap {
             let delta_bytes_grown = usize::try_from(delta_bytes_grown).unwrap();
             slice[len - delta_bytes_grown..].fill(POISON);
         }
+        self.initialize_null_header();
     }
 
     #[inline]

@@ -426,6 +426,8 @@ pub(crate) fn key(
     let mut h = Sha256::new();
     h.update(engine);
     h.update([types.offscript_author_gc_enabled() as u8]);
+    // ref.test may read the reserved null header only with a mapped heap.
+    h.update([t.module.needs_gc_heap as u8]);
     h.update(t.module_index().as_u32().to_le_bytes());
     h.update(meta.functions.get(func.as_u32() as usize)?);
     let mut scan = Scan { meta, h };

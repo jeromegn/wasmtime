@@ -2511,14 +2511,31 @@ pub fn translate_ref_test(
 
     let continue_block = builder.create_block();
 
-    // Check if the reference is null (skip when statically known non-null),
-    // then check low-bit immediates (`i31` and, with small integers, immediate
-    // Numbers). Every test in the `any` hierarchy—including `Number`—uses the
-    // same canonical `val == 0` and `(val & mask) != 0` predicates so
-    // `branch_facts` threads chains of type tests (`$Object` -> `$Array` ->
-    // `$Function` -> `$Number` -> `$String` -> ...) into a single header load
-    // and `gc_heap_base` load.
-    if val_might_be_null {
+    // MarkCompactHeap::initialize_null_header reserves granule zero with
+    // no matching kind and a type index unequal to every registered type.
+    // Only read it when the heap is already required at instantiation. An
+    // otherwise heap-free module may test a null reference without ever
+    // allocating a heap. Never pass the reserved index to is_subtype: a
+    // non-final type needs the kind check below to reject null first.
+    let check_kind_before_subtype = val_ty.heap_type == WasmHeapType::Any;
+    let null_fails_header_test = !test_ty.nullable
+        && (func_env.needs_gc_heap || func_env.module.needs_gc_heap)
+        && matches!(
+            func_env.tunables.collector,
+            Some(Collector::MarkCompact | Collector::Generational)
+        )
+        && func_env.tunables.gc_heap_initial_size >= u64::from(wasmtime_environ::VM_GC_HEADER_SIZE)
+        && match test_ty.heap_type {
+            WasmHeapType::Eq | WasmHeapType::Struct | WasmHeapType::Array => true,
+            WasmHeapType::ConcreteArray(ty) | WasmHeapType::ConcreteStruct(ty) => {
+                check_kind_before_subtype || func_env.types[ty.unwrap_module_type_index()].is_final
+            }
+            _ => false,
+        };
+
+    // Keep canonical `val == 0` and `(val & mask) != 0` predicates for
+    // branch_facts to thread across chains of tests, including Number.
+    if val_might_be_null && !null_fails_header_test {
         let is_null = func_env.translate_ref_is_null(builder.cursor(), val, val_ty)?;
         let result_when_is_null = builder
             .ins()
@@ -2595,9 +2612,9 @@ pub fn translate_ref_test(
         builder.seal_block(not_low_bit_block);
     }
 
-    // The operand is now a non-null heap reference. The header loads retain
-    // their trap metadata and may not move above these guards.
-    log::trace!("translate_ref_test: non-null and non-i31 ref block");
+    // The operand now addresses an object or the reserved null header.
+    // The loads retain their trap metadata and cannot move above the guards.
+    log::trace!("translate_ref_test: header test");
     let check_header_kind = |func_env: &mut FuncEnvironment<'_>,
                              builder: &mut FunctionBuilder,
                              val: ir::Value,
@@ -2662,7 +2679,7 @@ pub fn translate_ref_test(
             // check below is a comparison with the expected type's index,
             // which is a registered one and never the reserved index.
             let expected_is_final = func_env.types[ty.unwrap_module_type_index()].is_final;
-            if val_ty.heap_type == WasmHeapType::Any && !expected_is_final {
+            if check_kind_before_subtype && !expected_is_final {
                 let expected_kind = match test_ty.heap_type {
                     WasmHeapType::ConcreteArray(_) => VMGcKind::ArrayRef,
                     WasmHeapType::ConcreteStruct(_) => VMGcKind::StructRef,
