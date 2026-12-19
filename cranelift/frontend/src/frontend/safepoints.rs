@@ -145,6 +145,15 @@ fn union_into(dst: &mut LiveSet, src: &[ir::Value], scratch: &mut LiveSet) {
     core::mem::swap(dst, scratch);
 }
 
+/// Intersect two sorted live sets in place.
+fn intersect_with(values: &mut LiveSet, other: &[ir::Value]) {
+    let mut other = other.iter().peekable();
+    values.retain(|value| {
+        while other.next_if(|&other| other < value).is_some() {}
+        other.next_if(|&other| other == value).is_some()
+    });
+}
+
 /// The live set of the block being walked: a bit per value of the function
 /// and the values inserted since the last reset (some of them since
 /// removed).
@@ -795,44 +804,43 @@ impl SafepointSpiller {
         );
     }
 
-    /// Spill this value to a stack slot if it has been declared that it must be
-    /// included in stack maps and is live across any safepoints.
-    ///
-    /// The given cursor must point just after this value's definition.
-    fn rewrite_def(
-        &mut self,
+    /// Emit a `stack_addr` + `store` of `val` into `slot` at `pos`.
+    fn emit_slot_store(
+        &self,
         pos: &mut FuncCursor<'_>,
         val: ir::Value,
+        slot: ir::StackSlot,
         pointer_type: ir::Type,
-    ) -> Option<(ir::StackSlot, Inst)> {
-        debug_assert!(!pos.func.dfg.value_is_alias(val));
-        let slot = self.stack_slots.get(val)?;
-        {
-            let ty = pos.func.dfg.value_type(val);
-
-            let mut flags = ir::MemFlagsData::trusted();
-            flags.set_notrap();
-            if let Some(make_alias_region) = &self.make_alias_region {
-                if let Some(region) =
-                    make_alias_region(&mut pos.func.dfg.alias_regions, ty, slot, 0)
-                {
-                    flags.set_alias_region(Some(region));
-                }
+    ) -> Inst {
+        let ty = pos.func.dfg.value_type(val);
+        let mut flags = ir::MemFlagsData::trusted();
+        flags.set_notrap();
+        if let Some(make_alias_region) = &self.make_alias_region {
+            if let Some(region) = make_alias_region(&mut pos.func.dfg.alias_regions, ty, slot, 0) {
+                flags.set_alias_region(Some(region));
             }
-
-            let addr = pos.ins().stack_addr(pointer_type, slot, 0);
-            let inst = pos.ins().store(flags, val, addr, 0);
-            log::trace!(
-                "rewriting:   spilling {val:?} to {slot:?}: {}",
-                pos.func.dfg.display_inst(inst)
-            );
-
-            // Now that we've defined this value, there cannot be any more uses
-            // of it, and therefore this stack slot is now available for reuse.
-            let size = SlotSize::try_from(ty).unwrap();
-            self.stack_slots.free_stack_slot(size, slot);
-            Some((slot, inst))
         }
+        let addr = pos.ins().stack_addr(pointer_type, slot, 0);
+        pos.ins().store(flags, val, addr, 0)
+    }
+
+    /// Emit a `stack_addr` + `load` of type `ty` from `slot` at `pos`.
+    fn emit_slot_load(
+        &self,
+        pos: &mut FuncCursor<'_>,
+        ty: ir::Type,
+        slot: ir::StackSlot,
+        pointer_type: ir::Type,
+    ) -> ir::Value {
+        let mut flags = ir::MemFlagsData::trusted();
+        flags.set_notrap();
+        if let Some(make_alias_region) = &self.make_alias_region {
+            if let Some(region) = make_alias_region(&mut pos.func.dfg.alias_regions, ty, slot, 0) {
+                flags.set_alias_region(Some(region));
+            }
+        }
+        let addr = pos.ins().stack_addr(pointer_type, slot, 0);
+        pos.ins().load(ty, flags, addr, 0)
     }
 
     /// Offscript: move block parameters' spills onto the edges that change
@@ -857,6 +865,7 @@ impl SafepointSpiller {
         func: &mut Function,
         pointer_type: ir::Type,
         spills: &[(ir::Block, ir::Value, ir::StackSlot, Inst)],
+        param_used_directly: &EntitySet<ir::Value>,
     ) {
         if spills.is_empty() || !sink_param_spills_enabled() {
             return;
@@ -880,6 +889,9 @@ impl SafepointSpiller {
         }
 
         for &(block, param, slot, store) in spills {
+            if param_used_directly.contains(param) {
+                continue;
+            }
             let Some(position) = func.dfg.block_params(block).iter().position(|p| *p == param)
             else {
                 continue;
@@ -918,7 +930,6 @@ impl SafepointSpiller {
                 continue;
             }
 
-            let ty = func.dfg.value_type(param);
             let list_len = list.len();
             for edge in 0..list_len {
                 let (source, terminator, index) = edges[&block][edge];
@@ -926,18 +937,9 @@ impl SafepointSpiller {
                 if same {
                     continue;
                 }
-                let mut flags = ir::MemFlagsData::trusted();
-                flags.set_notrap();
-                if let Some(make_alias_region) = &self.make_alias_region {
-                    if let Some(region) = make_alias_region(&mut func.dfg.alias_regions, ty, slot, 0)
-                    {
-                        flags.set_alias_region(Some(region));
-                    }
-                }
                 if func.dfg.insts[terminator].opcode() == ir::Opcode::Jump {
                     let mut pos = FuncCursor::new(func).at_inst(terminator);
-                    let addr = pos.ins().stack_addr(pointer_type, slot, 0);
-                    pos.ins().store(flags, arg, addr, 0);
+                    self.emit_slot_store(&mut pos, arg, slot, pointer_type);
                 } else {
                     // A conditional branch: the store belongs to this edge only.
                     let call = func.dfg.insts[terminator]
@@ -951,8 +953,7 @@ impl SafepointSpiller {
                         func.layout.set_cold(landing);
                     }
                     let mut pos = FuncCursor::new(func).at_bottom(landing);
-                    let addr = pos.ins().stack_addr(pointer_type, slot, 0);
-                    pos.ins().store(flags, arg, addr, 0);
+                    self.emit_slot_store(&mut pos, arg, slot, pointer_type);
                     let jump = pos.ins().jump(block, &args);
                     let new_call = ir::BlockCall::new(landing, [], &mut func.dfg.value_lists);
                     let dfg = &mut func.dfg;
@@ -1053,8 +1054,7 @@ impl SafepointSpiller {
         for val in live {
             debug_assert!(!func.dfg.value_is_alias(*val));
 
-            // Get or create the stack slot for this live needs-stack-map value.
-            let slot = self.stack_slots.get_or_create_stack_slot(func, *val);
+            let slot = self.stack_slots.get(*val).unwrap();
 
             log::trace!(
                 "rewriting:     adding stack map entry for {val:?} at {slot:?}: {}",
@@ -1070,52 +1070,6 @@ impl SafepointSpiller {
                 },
             );
         }
-    }
-
-    /// If `val` is a needs-stack-map value that has been spilled to a stack
-    /// slot, then rewrite `val` to be a load from its associated stack
-    /// slot.
-    ///
-    /// Returns `true` if `val` was rewritten, `false` if not.
-    ///
-    /// The given cursor must point just before the use of the value that we are
-    /// replacing.
-    fn rewrite_use(
-        &mut self,
-        pos: &mut FuncCursor<'_>,
-        val: &mut ir::Value,
-        pointer_type: ir::Type,
-    ) -> bool {
-        debug_assert!(!pos.func.dfg.value_is_alias(*val));
-        if !self.liveness.live_across_any_safepoint.contains(*val) {
-            return false;
-        }
-
-        let old_val = *val;
-        log::trace!("rewriting:     found use of {old_val:?}");
-
-        let ty = pos.func.dfg.value_type(*val);
-        let slot = self.stack_slots.get_or_create_stack_slot(pos.func, *val);
-
-        let mut flags = ir::MemFlagsData::trusted();
-        flags.set_notrap();
-        if let Some(make_alias_region) = &self.make_alias_region {
-            if let Some(region) = make_alias_region(&mut pos.func.dfg.alias_regions, ty, slot, 0) {
-                flags.set_alias_region(Some(region));
-            }
-        }
-
-        let addr = pos.ins().stack_addr(pointer_type, slot, 0);
-        *val = pos.ins().load(ty, flags, addr, 0);
-
-        log::trace!(
-            "rewriting:     reloading {old_val:?}: {}",
-            pos.func
-                .dfg
-                .display_inst(pos.func.dfg.value_def(*val).unwrap_inst())
-        );
-
-        true
     }
 
     /// Rewrite the outgoing edges of a safepoint instruction that is
@@ -1169,9 +1123,15 @@ impl SafepointSpiller {
             for (j, arg) in args.iter().enumerate() {
                 match *arg {
                     ir::BlockArg::Value(val) => {
-                        let mut val = func.dfg.resolve_aliases(val);
-                        let mut pos = FuncCursor::new(func).at_bottom(landing);
-                        self.rewrite_use(&mut pos, &mut val, pointer_type);
+                        let val = func.dfg.resolve_aliases(val);
+                        let val = if self.liveness.live_across_any_safepoint.contains(val) {
+                            let ty = func.dfg.value_type(val);
+                            let slot = self.stack_slots.get(val).unwrap();
+                            let mut pos = FuncCursor::new(func).at_bottom(landing);
+                            self.emit_slot_load(&mut pos, ty, slot, pointer_type)
+                        } else {
+                            val
+                        };
                         jump_args.push(ir::BlockArg::Value(val));
                     }
                     ir::BlockArg::TryCallRet(_) | ir::BlockArg::TryCallExn(_) => {
@@ -1213,98 +1173,436 @@ impl SafepointSpiller {
             return;
         }
 
-        // Shared temporary storage for operand and result lists.
-        let mut vals: SmallVec<[_; 8]> = Default::default();
-        let mut param_spills: Vec<(ir::Block, ir::Value, ir::StackSlot, Inst)> = Vec::new();
+        let num_blocks = self.liveness.post_order.len();
 
-        // Rewrite the function's instructions in post-order. This ensures that
-        // we rewrite uses before defs, and therefore once we see a def we know
-        // its stack slot will never be used for that value again. Therefore,
-        // the slot can be reappropriated for a new needs-stack-map value with a
-        // non-overlapping live range. See `rewrite_def` and `free_stack_slots`
-        // for more details.
-        for block_index in 0..self.liveness.post_order.len() {
+        // Phase 1: Assign stack slots in post-order, preserving exact live-range
+        // slot reuse before any IR mutation.
+        let mut vals: SmallVec<[ir::Value; 8]> = SmallVec::new();
+        for block_index in 0..num_blocks {
             let block = self.liveness.post_order[block_index];
-            log::trace!("rewriting: processing {block:?}");
-
-            // Eagerly allocate all stack slots for values that are live-out in
-            // this block. This reserves a loop-invariant value's stack slot
-            // across the whole loop, rather than just at the first use site we
-            // see within the loop, which could otherwise lead to incorrect
-            // stack slot reuse.
-            // Offscript: live-out sets are already sorted and unique.
-            // Filtering preserves their order, so neither a scratch copy nor
-            // another sort is needed to keep stack-slot assignment stable.
             for &val in &self.liveness.live_outs[block_index] {
                 if self.liveness.live_across_any_safepoint.contains(val) {
                     self.stack_slots.get_or_create_stack_slot(func, val);
                 }
             }
-
             let mut option_inst = func.layout.last_inst(block);
             while let Some(inst) = option_inst {
-                // Offscript: visit only the original instructions. Reloads
-                // inserted before `inst` contain only a stack address and a
-                // load; their new values cannot need spilling or reloading.
-                // Looking up the predecessor after rewriting would walk both
-                // inserted instructions again for every rewritten use.
                 option_inst = func.layout.prev_inst(inst);
-
-                // If this instruction defines a needs-stack-map value that is
-                // live across a safepoint, then spill the value to its stack
-                // slot.
-                let mut pos = FuncCursor::new(func).after_inst(inst);
-                vals.extend_from_slice(pos.func.dfg.inst_results(inst));
+                for &val in func.dfg.inst_results(inst) {
+                    if let Some(slot) = self.stack_slots.get(val) {
+                        let size = SlotSize::try_from(func.dfg.value_type(val)).unwrap();
+                        self.stack_slots.free_stack_slot(size, slot);
+                    }
+                }
+                if let Some(live) = self.liveness.safepoints.get(&inst) {
+                    for &val in live {
+                        self.stack_slots.get_or_create_stack_slot(func, val);
+                    }
+                }
+                vals.clear();
+                vals.extend(func.dfg.inst_values(inst));
                 for val in vals.drain(..) {
-                    self.rewrite_def(&mut pos, val, pointer_type);
+                    let val = func.dfg.resolve_aliases(val);
+                    if self.liveness.live_across_any_safepoint.contains(val) {
+                        self.stack_slots.get_or_create_stack_slot(func, val);
+                    }
+                }
+            }
+            for &val in func.dfg.block_params(block) {
+                if let Some(slot) = self.stack_slots.get(val) {
+                    let size = SlotSize::try_from(func.dfg.value_type(val)).unwrap();
+                    self.stack_slots.free_stack_slot(size, slot);
+                }
+            }
+        }
+
+        // A hot safepoint uses the spill at the definition. Cold safepoints
+        // can defer their spills if the rewrite proves that no reload can
+        // precede them.
+        let mut needs_def_spill = EntitySet::new();
+        let mut block_safepoint_vals = vec![LiveSet::new(); num_blocks];
+        let mut scratch = LiveSet::new();
+        for (&inst, live) in &self.liveness.safepoints {
+            let block = func.layout.inst_block(inst).unwrap();
+            let index = self.liveness.block_to_index[block] as usize;
+            union_into(&mut block_safepoint_vals[index], live, &mut scratch);
+            if !func.layout.is_cold(block) {
+                needs_def_spill.extend(live.iter().copied());
+            }
+        }
+
+        // Phase 2: Compute which live-in values can have crossed a safepoint
+        // since their definitions, including paths along loop backedges.
+        // Live-ins exclude values defined in the current block. Live-outs
+        // exclude values that die there, including operands of edge jumps.
+        let mut relocated_in = vec![LiveSet::new(); num_blocks];
+        let mut relocated_out = vec![LiveSet::new(); num_blocks];
+        let mut edge_values = LiveSet::new();
+        let mut outgoing = LiveSet::new();
+        loop {
+            let mut changed = false;
+            for index in (0..num_blocks).rev() {
+                let incoming = &mut relocated_in[index];
+                let old_in_len = incoming.len();
+                for &pred in &self.liveness.predecessors[index] {
+                    let values = &relocated_out[pred as usize];
+                    if values.is_empty() {
+                        continue;
+                    }
+                    edge_values.clear();
+                    edge_values.extend_from_slice(values);
+                    intersect_with(&mut edge_values, &self.liveness.live_ins[index]);
+                    union_into(incoming, &edge_values, &mut scratch);
                 }
 
-                // If this instruction is a safepoint, then we must add stack
-                // map entries for the needs-stack-map values that are live
-                // across it.
-                if self.liveness.safepoints.contains_key(&inst) {
-                    self.rewrite_safepoint(func, inst);
+                outgoing.clear();
+                outgoing.extend_from_slice(incoming);
+                union_into(&mut outgoing, &block_safepoint_vals[index], &mut scratch);
+                intersect_with(&mut outgoing, &self.liveness.live_outs[index]);
+                // Each transfer is monotone. A length change is sufficient
+                // to detect new values.
+                changed |=
+                    old_in_len != incoming.len() || outgoing.len() != relocated_out[index].len();
+                core::mem::swap(&mut outgoing, &mut relocated_out[index]);
+            }
+            if !changed {
+                break;
+            }
+        }
 
-                    // If this safepoint is also a branch (i.e. a `try_call`),
-                    // then values it passes along its edges must be reloaded
-                    // *after* the call, on the edge, rather than before it.
+        // Phase 3: Forward RPO rewrite with per-block SSA value caching,
+        // cold-merge phi placement, and deferred cold spill sinking.
+        let mut cached_out: Vec<SmallVec<[(ir::Value, ir::Value); 8]>> =
+            vec![SmallVec::new(); num_blocks];
+        let mut rpo_processed = vec![false; num_blocks];
+        let mut cached: HashMap<ir::Value, ir::Value> = HashMap::default();
+        let mut unique_preds: SmallVec<[u32; 4]> = SmallVec::new();
+        let mut cold_merge_candidates: SmallVec<[(ir::Value, ir::Value, bool, bool); 8]> =
+            SmallVec::new();
+        let mut used_before_safepoint: EntitySet<ir::Value> = EntitySet::new();
+        let mut def_spill_sites: Vec<(ir::Block, Option<ir::Inst>, ir::Value, ir::StackSlot)> =
+            Vec::new();
+        let mut cold_safepoint_spills: Vec<(ir::Inst, ir::Value, ir::StackSlot, ir::Value)> =
+            Vec::new();
+        let mut param_used_directly: EntitySet<ir::Value> = EntitySet::new();
+        const COLD_MERGE_MAX: usize = 4;
+
+        let lookup_cached =
+            |list: &[(ir::Value, ir::Value)], key: ir::Value| -> Option<ir::Value> {
+                list.binary_search_by_key(&key, |&(k, _)| k)
+                    .ok()
+                    .map(|idx| list[idx].1)
+            };
+
+        for po_idx in (0..num_blocks).rev() {
+            let block = self.liveness.post_order[po_idx];
+            let block_is_cold = func.layout.is_cold(block);
+            cached.clear();
+
+            // Deduplicate predecessor post-order indices.
+            unique_preds.clear();
+            for &p in &self.liveness.predecessors[po_idx] {
+                if !unique_preds.contains(&p) {
+                    unique_preds.push(p);
+                }
+            }
+            let all_preds_visited =
+                !unique_preds.is_empty() && unique_preds.iter().all(|&p| rpo_processed[p as usize]);
+
+            // Check if this block is eligible for cold-merge phi placement:
+            // non-cold block with all predecessors visited, all ending in Jump/Brif,
+            // at least one non-cold pred, and at least one cold pred ending in Jump.
+            let can_cold_merge = if !block_is_cold && all_preds_visited {
+                let mut has_hot = false;
+                let mut has_cold = false;
+                let mut terms_ok = true;
+                for &p in &unique_preds {
+                    let pb = self.liveness.post_order[p as usize];
+                    let Some(term) = func.layout.last_inst(pb) else {
+                        terms_ok = false;
+                        break;
+                    };
+                    let op = func.dfg.insts[term].opcode();
+                    if func.layout.is_cold(pb) {
+                        has_cold = true;
+                        if op != ir::Opcode::Jump {
+                            terms_ok = false;
+                            break;
+                        }
+                    } else {
+                        has_hot = true;
+                        if !matches!(op, ir::Opcode::Jump | ir::Opcode::Brif) {
+                            terms_ok = false;
+                            break;
+                        }
+                    }
+                }
+                has_hot && has_cold && terms_ok
+            } else {
+                false
+            };
+
+            cold_merge_candidates.clear();
+            for &v in &self.liveness.live_ins[po_idx] {
+                if !self.liveness.live_across_any_safepoint.contains(v) {
+                    continue;
+                }
+                // Case 1: Never relocated on any path from def(v) to entry(block).
+                if relocated_in[po_idx].binary_search(&v).is_err() {
+                    cached.insert(v, v);
+                    continue;
+                }
+                if !all_preds_visited {
+                    continue;
+                }
+                // Case 2a: All predecessors agree on the exact same cached SSA value.
+                let first_val = lookup_cached(&cached_out[unique_preds[0] as usize], v);
+                if let Some(c) = first_val {
+                    if unique_preds[1..]
+                        .iter()
+                        .all(|&p| lookup_cached(&cached_out[p as usize], v) == Some(c))
+                    {
+                        cached.insert(v, c);
+                        continue;
+                    }
+                }
+                // Case 2b: Cold-only merge (all non-cold preds agree on `Some(c)`).
+                if can_cold_merge {
+                    let mut hot_val: Option<ir::Value> = None;
+                    let mut hot_ok = true;
+                    for &p in &unique_preds {
+                        let pb = self.liveness.post_order[p as usize];
+                        if func.layout.is_cold(pb) {
+                            continue;
+                        }
+                        match lookup_cached(&cached_out[p as usize], v) {
+                            Some(c) => match hot_val {
+                                None => hot_val = Some(c),
+                                Some(prev) if prev == c => {}
+                                Some(_) => {
+                                    hot_ok = false;
+                                    break;
+                                }
+                            },
+                            None => {
+                                hot_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if hot_ok {
+                        if let Some(c) = hot_val {
+                            let cold_only = !needs_def_spill.contains(v);
+                            cold_merge_candidates.push((v, c, cold_only, false));
+                        }
+                    }
+                }
+            }
+
+            // Snapshot original block parameters BEFORE appending any cold-merge phis.
+            vals.clear();
+            vals.extend_from_slice(func.dfg.block_params(block));
+            for &param in &vals {
+                if self.liveness.live_across_any_safepoint.contains(param) {
+                    let slot = self.stack_slots.get(param).unwrap();
+                    if block_is_cold {
+                        needs_def_spill.insert(param);
+                    }
+                    cached.insert(param, param);
+                    def_spill_sites.push((block, None, param, slot));
+                }
+            }
+            vals.clear();
+
+            // Apply bounded cold-merge phis, prioritizing cold-only values (so
+            // their hot def spills can be sunk) and values used directly in
+            // `block` before its first safepoint.
+            if !cold_merge_candidates.is_empty() {
+                if cold_merge_candidates.len() > COLD_MERGE_MAX {
+                    used_before_safepoint.clear();
+                    let mut opt_inst = func.layout.first_inst(block);
+                    while let Some(inst) = opt_inst {
+                        for val in func.dfg.inst_values(inst) {
+                            used_before_safepoint.insert(func.dfg.resolve_aliases(val));
+                        }
+                        if self.liveness.safepoints.contains_key(&inst) {
+                            break;
+                        }
+                        opt_inst = func.layout.next_inst(inst);
+                    }
+                    for entry in &mut cold_merge_candidates {
+                        entry.3 = used_before_safepoint.contains(entry.0);
+                    }
+                    cold_merge_candidates
+                        .sort_by_key(|&(v, _, cold_only, used_here)| (!cold_only, !used_here, v));
+                    cold_merge_candidates.truncate(COLD_MERGE_MAX);
+                }
+
+                for &(v, hot_c, _, _) in &cold_merge_candidates {
+                    let ty = func.dfg.value_type(v);
+                    let slot = self.stack_slots.get(v).unwrap();
+                    let merged_param = func.dfg.append_block_param(block, ty);
+                    if matches!(func.dfg.value_def(hot_c), ir::ValueDef::Param(..)) {
+                        param_used_directly.insert(hot_c);
+                    }
+                    for &p in &unique_preds {
+                        let pb = self.liveness.post_order[p as usize];
+                        let term = func.layout.last_inst(pb).unwrap();
+                        let arg_val = if !func.layout.is_cold(pb) {
+                            hot_c
+                        } else if let Some(cold_c) = lookup_cached(&cached_out[p as usize], v) {
+                            if matches!(func.dfg.value_def(cold_c), ir::ValueDef::Param(..)) {
+                                param_used_directly.insert(cold_c);
+                            }
+                            cold_c
+                        } else {
+                            if block_safepoint_vals[p as usize].binary_search(&v).is_err() {
+                                needs_def_spill.insert(v);
+                            }
+                            let mut pos = FuncCursor::new(func).at_inst(term);
+                            self.emit_slot_load(&mut pos, ty, slot, pointer_type)
+                        };
+                        let num_dests = func.dfg.insts[term]
+                            .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+                            .len();
+                        for d in 0..num_dests {
+                            let mut bc = func.dfg.insts[term].branch_destination(
+                                &func.dfg.jump_tables,
+                                &func.dfg.exception_tables,
+                            )[d];
+                            if bc.block(&func.dfg.value_lists) == block {
+                                bc.append_argument(arg_val, &mut func.dfg.value_lists);
+                                let dfg = &mut func.dfg;
+                                dfg.insts[term].branch_destination_mut(
+                                    &mut dfg.jump_tables,
+                                    &mut dfg.exception_tables,
+                                )[d] = bc;
+                            }
+                        }
+                    }
+                    cached.insert(v, merged_param);
+                }
+            }
+
+            // Walk original instructions in `block` forward.
+            let mut option_inst = func.layout.first_inst(block);
+            while let Some(inst) = option_inst {
+                option_inst = func.layout.next_inst(inst);
+                let is_safepoint = self.liveness.safepoints.contains_key(&inst);
+
+                // For a branching safepoint (`try_call`), split outgoing edges
+                // first so edge args are reloaded *after* the call on the edge,
+                // leaving only pre-call arguments in `inst_values(inst)`.
+                if is_safepoint {
                     self.rewrite_safepoint_edges(func, block, inst, pointer_type);
                 }
 
-                // Replace all uses of needs-stack-map values with loads from
-                // the value's associated stack slot.
-                let mut pos = FuncCursor::new(func).at_inst(inst);
-                vals.extend(pos.func.dfg.inst_values(inst));
+                // Rewrite operands of `inst` using cached SSA values where valid.
+                vals.clear();
+                vals.extend(func.dfg.inst_values(inst));
                 let mut replaced_any = false;
                 for val in &mut vals {
-                    *val = pos.func.dfg.resolve_aliases(*val);
-                    replaced_any |= self.rewrite_use(&mut pos, val, pointer_type);
+                    let orig = func.dfg.resolve_aliases(*val);
+                    if !self.liveness.live_across_any_safepoint.contains(orig) {
+                        continue;
+                    }
+                    let cur = match cached.get(&orig).copied() {
+                        Some(c) => {
+                            if matches!(func.dfg.value_def(c), ir::ValueDef::Param(..)) {
+                                param_used_directly.insert(c);
+                            }
+                            c
+                        }
+                        None => {
+                            needs_def_spill.insert(orig);
+                            let ty = func.dfg.value_type(orig);
+                            let slot = self.stack_slots.get(orig).unwrap();
+                            let mut pos = FuncCursor::new(func).at_inst(inst);
+                            let reloaded = self.emit_slot_load(&mut pos, ty, slot, pointer_type);
+                            cached.insert(orig, reloaded);
+                            reloaded
+                        }
+                    };
+                    if cur != *val {
+                        *val = cur;
+                        replaced_any = true;
+                    }
                 }
                 if replaced_any {
-                    pos.func.dfg.overwrite_inst_values(inst, vals.drain(..));
-                    log::trace!(
-                        "rewriting:     updated {inst:?} operands with reloaded values: {}",
-                        pos.func.dfg.display_inst(inst)
-                    );
+                    func.dfg.overwrite_inst_values(inst, vals.drain(..));
                 } else {
                     vals.clear();
                 }
 
+                // Record stack map entries and invalidate live values at safepoint.
+                if is_safepoint {
+                    self.rewrite_safepoint(func, inst);
+                    let live = &self.liveness.safepoints[&inst];
+                    for &v in live {
+                        if !needs_def_spill.contains(v) {
+                            if let Some(cur_val) = cached.get(&v).copied() {
+                                let slot = self.stack_slots.get(v).unwrap();
+                                cold_safepoint_spills.push((inst, v, slot, cur_val));
+                            } else {
+                                needs_def_spill.insert(v);
+                            }
+                        }
+                        cached.remove(&v);
+                    }
+                }
+
+                // Record defs from this instruction's results.
+                for &res in func.dfg.inst_results(inst) {
+                    if self.liveness.live_across_any_safepoint.contains(res) {
+                        let slot = self.stack_slots.get(res).unwrap();
+                        if block_is_cold {
+                            needs_def_spill.insert(res);
+                        }
+                        cached.insert(res, res);
+                        def_spill_sites.push((block, Some(inst), res, slot));
+                    }
+                }
             }
 
-            // Spill needs-stack-map values defined by block parameters to their
-            // associated stack slots.
-            let mut pos = FuncCursor::new(func).at_position(CursorPosition::Before(block));
-            pos.next_inst(); // Advance to the first instruction in the block.
-            vals.clear();
-            vals.extend_from_slice(pos.func.dfg.block_params(block));
-            for val in vals.drain(..) {
-                if let Some((slot, store)) = self.rewrite_def(&mut pos, val, pointer_type) {
+            // Persist `cached_out[po_idx]` restricted to `live_outs[po_idx]` (sorted).
+            let out = &mut cached_out[po_idx];
+            for &v in &self.liveness.live_outs[po_idx] {
+                if let Some(&c) = cached.get(&v) {
+                    out.push((v, c));
+                }
+            }
+            rpo_processed[po_idx] = true;
+        }
+
+        // Phase 4: Emit def spills for `needs_def_spill` values and sunk cold
+        // spills right before each cold safepoint for cold-only values.
+        let mut param_spills: Vec<(ir::Block, ir::Value, ir::StackSlot, Inst)> = Vec::new();
+        for &(block, opt_inst, val, slot) in &def_spill_sites {
+            if !needs_def_spill.contains(val) {
+                continue;
+            }
+            match opt_inst {
+                Some(inst) => {
+                    let mut pos = FuncCursor::new(func).after_inst(inst);
+                    self.emit_slot_store(&mut pos, val, slot, pointer_type);
+                }
+                None => {
+                    let mut pos = FuncCursor::new(func).at_position(CursorPosition::Before(block));
+                    pos.next_inst();
+                    let store = self.emit_slot_store(&mut pos, val, slot, pointer_type);
                     param_spills.push((block, val, slot, store));
                 }
             }
         }
-        self.sink_param_spills(func, pointer_type, &param_spills);
+        for &(safepoint_inst, val, slot, cur_val) in &cold_safepoint_spills {
+            if needs_def_spill.contains(val) {
+                continue;
+            }
+            let mut pos = FuncCursor::new(func).at_inst(safepoint_inst);
+            self.emit_slot_store(&mut pos, cur_val, slot, pointer_type);
+        }
+
+        self.sink_param_spills(func, pointer_type, &param_spills, &param_used_directly);
     }
 }
 
@@ -1335,6 +1633,87 @@ mod tests {
             pointer_width: target_lexicon::PointerWidth::U64,
             page_size_align_log2: 12,
         }
+    }
+
+    #[test]
+    fn cold_safepoint_spills_and_reloads_only_on_the_cold_edge() {
+        let mut sig = Signature::new(CallConv::SystemV);
+        sig.params.push(AbiParam::new(ir::types::I32));
+        sig.returns.push(AbiParam::new(ir::types::I32));
+        let mut context = FunctionBuilderContext::new();
+        let mut func = Function::with_name_signature(ir::UserFuncName::testcase("cold_gc"), sig);
+        let mut builder = FunctionBuilder::new(&mut func, &mut context);
+
+        let name = builder
+            .func
+            .declare_imported_user_function(ir::UserExternalName {
+                namespace: 0,
+                index: 0,
+            });
+        let signature = builder
+            .func
+            .import_signature(Signature::new(CallConv::SystemV));
+        let collect = builder.import_function(ir::ExtFuncData {
+            name: ir::ExternalName::user(name),
+            signature,
+            colocated: true,
+            patchable: false,
+        });
+
+        let entry = builder.create_block();
+        let cold = builder.create_block();
+        let join = builder.create_block();
+        builder.set_cold_block(cold);
+
+        builder.switch_to_block(entry);
+        builder.append_block_params_for_function_params(entry);
+        let value = builder.block_params(entry)[0];
+        builder.declare_value_needs_stack_map(value);
+        let branch = builder.ins().brif(value, join, &[], cold, &[]);
+
+        builder.switch_to_block(cold);
+        let call = builder.ins().call(collect, &[]);
+        let jump = builder.ins().jump(join, &[]);
+
+        builder.switch_to_block(join);
+        let sum = builder.ins().iadd(value, value);
+        builder.ins().return_(&[sum]);
+        builder.seal_all_blocks();
+        builder.finalize(systemv_frontend_config());
+
+        let opcode = |inst| func.dfg.insts[inst].opcode();
+        assert_eq!(func.layout.block_insts(entry).count(), 1);
+        assert_eq!(func.layout.block_insts(join).count(), 2);
+        let store = func.layout.prev_inst(call).unwrap();
+        assert_eq!(opcode(store), ir::Opcode::Store);
+        assert_eq!(func.dfg.inst_args(store)[0], value);
+        let load = func.layout.prev_inst(jump).unwrap();
+        assert_eq!(opcode(load), ir::Opcode::Load);
+        let stack_map = func.dfg.user_stack_map_entries(call).unwrap();
+        assert_eq!(stack_map.len(), 1);
+        for &(inst, index) in &[(store, 1), (load, 0)] {
+            let address = func.dfg.inst_args(inst)[index];
+            let address = func.dfg.value_def(address).unwrap_inst();
+            assert_eq!(
+                func.dfg.insts[address].stack_slot(),
+                Some(stack_map[0].slot)
+            );
+        }
+
+        let edge_value = |inst| {
+            func.dfg.insts[inst]
+                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)[0]
+                .args(&func.dfg.value_lists)
+                .next()
+                .unwrap()
+                .as_value()
+                .unwrap()
+        };
+        assert_eq!(edge_value(branch), value);
+        assert_eq!(edge_value(jump), func.dfg.first_result(load));
+        let joined = func.dfg.block_params(join)[0];
+        let add = func.dfg.value_def(sum).unwrap_inst();
+        assert_eq!(func.dfg.inst_args(add), &[joined, joined]);
     }
 
     #[test]
@@ -1391,19 +1770,16 @@ function %sample(i32, i32) system_v {
     sig0 = (i32) system_v
     fn0 = colocated u0:0 sig0
 
-block0(v0: i32, v1: i32):
-    v8 = stack_addr.i64 ss0
-    store notrap aligned v0, v8
-    v9 = stack_addr.i64 ss1
-    store notrap aligned v1, v9
+block0(v0: i32):
+    v7 = stack_addr.i64 ss1
     v6 = stack_addr.i64 ss0
-    v7 = load.i32 notrap aligned v6
-    call fn0(v7), stack_map=[i32 @ ss0+0, i32 @ ss1+0]
+    store notrap aligned v0, v6
+    call fn0(v0), stack_map=[i32 @ ss0+0, i32 @ ss1+0]
     v2 = stack_addr.i64 ss0
     v3 = load.i32 notrap aligned v2
     v4 = stack_addr.i64 ss1
     v5 = load.i32 notrap aligned v4
-    jump block0(v3, v5)
+    jump block0(v3)
 }
             "#
         );
@@ -1484,25 +1860,25 @@ function %sample() system_v {
 
 block0:
     v0 = iconst.i32 0
-    v12 = stack_addr.i64 ss2
-    store notrap aligned v0, v12  ; v0 = 0
+    v10 = stack_addr.i64 ss2
+    store notrap aligned v0, v10  ; v0 = 0
     v1 = iconst.i32 1
     v11 = stack_addr.i64 ss1
     store notrap aligned v1, v11  ; v1 = 1
     v2 = iconst.i32 2
-    v10 = stack_addr.i64 ss0
-    store notrap aligned v2, v10  ; v2 = 2
+    v12 = stack_addr.i64 ss0
+    store notrap aligned v2, v12  ; v2 = 2
     v3 = iconst.i32 3
     call fn0(v3), stack_map=[i32 @ ss2+0, i32 @ ss1+0, i32 @ ss0+0]  ; v3 = 3
-    v8 = stack_addr.i64 ss2
-    v9 = load.i32 notrap aligned v8
-    call fn0(v9), stack_map=[i32 @ ss1+0, i32 @ ss0+0]
+    v4 = stack_addr.i64 ss2
+    v5 = load.i32 notrap aligned v4
+    call fn0(v5), stack_map=[i32 @ ss1+0, i32 @ ss0+0]
     v6 = stack_addr.i64 ss1
     v7 = load.i32 notrap aligned v6
     call fn0(v7), stack_map=[i32 @ ss0+0]
-    v4 = stack_addr.i64 ss0
-    v5 = load.i32 notrap aligned v4
-    call fn0(v5)
+    v8 = stack_addr.i64 ss0
+    v9 = load.i32 notrap aligned v8
+    call fn0(v9)
     return
 }
             "#
@@ -2033,11 +2409,11 @@ block0(v0: i32):
 
 block1:
     v1 = iconst.i64 1
-    v16 = stack_addr.i64 ss0
-    store notrap aligned v1, v16  ; v1 = 1
+    v18 = stack_addr.i64 ss0
+    store notrap aligned v1, v18  ; v1 = 1
     v2 = iconst.i64 2
-    v15 = stack_addr.i64 ss1
-    store notrap aligned v2, v15  ; v2 = 2
+    v19 = stack_addr.i64 ss1
+    store notrap aligned v2, v19  ; v2 = 2
     call fn0(), stack_map=[i64 @ ss0+0, i64 @ ss1+0]
     v11 = stack_addr.i64 ss0
     v12 = load.i64 notrap aligned v11
@@ -2047,22 +2423,20 @@ block1:
 
 block2:
     v3 = iconst.i64 3
-    v21 = stack_addr.i64 ss0
-    store notrap aligned v3, v21  ; v3 = 3
+    v17 = stack_addr.i64 ss0
+    store notrap aligned v3, v17  ; v3 = 3
     v4 = iconst.i64 4
     call fn0(), stack_map=[i64 @ ss0+0, i64 @ ss0+0]
-    v17 = stack_addr.i64 ss0
-    v18 = load.i64 notrap aligned v17
-    v19 = stack_addr.i64 ss0
-    v20 = load.i64 notrap aligned v19
-    jump block3(v18, v20)
+    v9 = stack_addr.i64 ss0
+    v10 = load.i64 notrap aligned v9
+    jump block3(v10, v10)
 
 block3(v5: i64, v6: i64):
     call fn0(), stack_map=[i64 @ ss0+0]
     v7 = iconst.i64 0
-    v9 = stack_addr.i64 ss0
-    v10 = load.i64 notrap aligned v9
-    v8 = iadd v10, v7  ; v7 = 0
+    v15 = stack_addr.i64 ss0
+    v16 = load.i64 notrap aligned v15
+    v8 = iadd v16, v7  ; v7 = 0
     return
 }
             "#
@@ -2146,24 +2520,24 @@ function %sample(i8, i16, i32, i64, i128, f32, f64, i8x16, i16x8) -> i8, i16, i3
     fn0 = colocated u0:0 sig0
 
 block0(v0: i8, v1: i16, v2: i32, v3: i64, v4: i128, v5: f32, v6: f64, v7: i8x16, v8: i16x8):
-    v27 = stack_addr.i64 ss0
-    store notrap aligned v0, v27
-    v28 = stack_addr.i64 ss1
-    store notrap aligned v1, v28
-    v29 = stack_addr.i64 ss2
-    store notrap aligned v2, v29
-    v30 = stack_addr.i64 ss3
-    store notrap aligned v3, v30
-    v31 = stack_addr.i64 ss4
-    store notrap aligned v4, v31
-    v32 = stack_addr.i64 ss5
-    store notrap aligned v5, v32
-    v33 = stack_addr.i64 ss6
-    store notrap aligned v6, v33
-    v34 = stack_addr.i64 ss7
-    store notrap aligned v7, v34
     v35 = stack_addr.i64 ss8
     store notrap aligned v8, v35
+    v34 = stack_addr.i64 ss7
+    store notrap aligned v7, v34
+    v33 = stack_addr.i64 ss6
+    store notrap aligned v6, v33
+    v32 = stack_addr.i64 ss5
+    store notrap aligned v5, v32
+    v31 = stack_addr.i64 ss4
+    store notrap aligned v4, v31
+    v30 = stack_addr.i64 ss3
+    store notrap aligned v3, v30
+    v29 = stack_addr.i64 ss2
+    store notrap aligned v2, v29
+    v28 = stack_addr.i64 ss1
+    store notrap aligned v1, v28
+    v27 = stack_addr.i64 ss0
+    store notrap aligned v0, v27
     call fn0(), stack_map=[i8 @ ss0+0, i16 @ ss1+0, i32 @ ss2+0, i64 @ ss3+0, i128 @ ss4+0, f32 @ ss5+0, f64 @ ss6+0, i8x16 @ ss7+0, i16x8 @ ss8+0]
     v9 = stack_addr.i64 ss0
     v10 = load.i8 notrap aligned v9
@@ -2282,33 +2656,33 @@ function %sample() system_v {
 
 block0:
     v0 = iconst.i32 0
-    v15 = stack_addr.i64 ss0
-    store notrap aligned v0, v15  ; v0 = 0
-    call fn0(), stack_map=[i32 @ ss0+0]
-    v13 = stack_addr.i64 ss0
-    v14 = load.i32 notrap aligned v13
-    call fn1(v14)
-    v1 = iconst.i32 1
     v12 = stack_addr.i64 ss0
-    store notrap aligned v1, v12  ; v1 = 1
-    call fn0(), stack_map=[i32 @ ss0+0]
-    v10 = stack_addr.i64 ss0
-    v11 = load.i32 notrap aligned v10
-    call fn1(v11)
-    v2 = iconst.i32 2
-    v9 = stack_addr.i64 ss0
-    store notrap aligned v2, v9  ; v2 = 2
-    call fn0(), stack_map=[i32 @ ss0+0]
-    v7 = stack_addr.i64 ss0
-    v8 = load.i32 notrap aligned v7
-    call fn1(v8)
-    v3 = iconst.i32 3
-    v6 = stack_addr.i64 ss0
-    store notrap aligned v3, v6  ; v3 = 3
+    store notrap aligned v0, v12  ; v0 = 0
     call fn0(), stack_map=[i32 @ ss0+0]
     v4 = stack_addr.i64 ss0
     v5 = load.i32 notrap aligned v4
     call fn1(v5)
+    v1 = iconst.i32 1
+    v13 = stack_addr.i64 ss0
+    store notrap aligned v1, v13  ; v1 = 1
+    call fn0(), stack_map=[i32 @ ss0+0]
+    v6 = stack_addr.i64 ss0
+    v7 = load.i32 notrap aligned v6
+    call fn1(v7)
+    v2 = iconst.i32 2
+    v14 = stack_addr.i64 ss0
+    store notrap aligned v2, v14  ; v2 = 2
+    call fn0(), stack_map=[i32 @ ss0+0]
+    v8 = stack_addr.i64 ss0
+    v9 = load.i32 notrap aligned v8
+    call fn1(v9)
+    v3 = iconst.i32 3
+    v15 = stack_addr.i64 ss0
+    store notrap aligned v3, v15  ; v3 = 3
+    call fn0(), stack_map=[i32 @ ss0+0]
+    v10 = stack_addr.i64 ss0
+    v11 = load.i32 notrap aligned v10
+    call fn1(v11)
     return
 }
             "#
@@ -2435,56 +2809,48 @@ block0(v0: i32):
     v1 = iconst.i32 42
     v2 -> v1
     v4 -> v1
-    v32 = stack_addr.i64 ss0
-    store notrap aligned v1, v32  ; v1 = 42
-    v30 = stack_addr.i64 ss0
-    v31 = load.i32 notrap aligned v30
-    call fn0(v31), stack_map=[i32 @ ss0+0]
+    v21 = stack_addr.i64 ss0
+    store notrap aligned v1, v21  ; v1 = 42
+    call fn0(v1), stack_map=[i32 @ ss0+0]  ; v1 = 42
     brif v0, block1, block2
 
 block1:
-    v19 = stack_addr.i64 ss0
-    v20 = load.i32 notrap aligned v19
-    call fn0(v20), stack_map=[i32 @ ss0+0]
+    v13 = stack_addr.i64 ss0
+    v14 = load.i32 notrap aligned v13
+    call fn0(v14), stack_map=[i32 @ ss0+0]
+    v15 = stack_addr.i64 ss0
+    v16 = load.i32 notrap aligned v15
+    call fn0(v16)
+    v3 = iconst.i32 36
+    v23 = stack_addr.i64 ss0
+    store notrap aligned v3, v23  ; v3 = 36
+    call fn0(v3), stack_map=[i32 @ ss0+0]  ; v3 = 36
     v17 = stack_addr.i64 ss0
     v18 = load.i32 notrap aligned v17
-    call fn0(v18)
-    v3 = iconst.i32 36
-    v16 = stack_addr.i64 ss0
-    store notrap aligned v3, v16  ; v3 = 36
-    v14 = stack_addr.i64 ss0
-    v15 = load.i32 notrap aligned v14
-    call fn0(v15), stack_map=[i32 @ ss0+0]
-    v12 = stack_addr.i64 ss0
-    v13 = load.i32 notrap aligned v12
-    jump block3(v13)
+    jump block3(v18)
 
 block2:
-    v28 = stack_addr.i64 ss0
-    v29 = load.i32 notrap aligned v28
-    call fn0(v29), stack_map=[i32 @ ss0+0]
-    v26 = stack_addr.i64 ss0
-    v27 = load.i32 notrap aligned v26
-    call fn0(v27)
-    v5 = iconst.i32 36
-    v25 = stack_addr.i64 ss1
-    store notrap aligned v5, v25  ; v5 = 36
-    v23 = stack_addr.i64 ss1
-    v24 = load.i32 notrap aligned v23
-    call fn0(v24), stack_map=[i32 @ ss1+0]
-    v21 = stack_addr.i64 ss1
-    v22 = load.i32 notrap aligned v21
-    jump block3(v22)
-
-block3(v6: i32):
-    v11 = stack_addr.i64 ss0
-    store notrap aligned v6, v11
-    v9 = stack_addr.i64 ss0
-    v10 = load.i32 notrap aligned v9
-    call fn0(v10), stack_map=[i32 @ ss0+0]
     v7 = stack_addr.i64 ss0
     v8 = load.i32 notrap aligned v7
-    return v8
+    call fn0(v8), stack_map=[i32 @ ss0+0]
+    v9 = stack_addr.i64 ss0
+    v10 = load.i32 notrap aligned v9
+    call fn0(v10)
+    v5 = iconst.i32 36
+    v22 = stack_addr.i64 ss1
+    store notrap aligned v5, v22  ; v5 = 36
+    call fn0(v5), stack_map=[i32 @ ss1+0]  ; v5 = 36
+    v11 = stack_addr.i64 ss1
+    v12 = load.i32 notrap aligned v11
+    jump block3(v12)
+
+block3(v6: i32):
+    v24 = stack_addr.i64 ss0
+    store notrap aligned v6, v24
+    call fn0(v6), stack_map=[i32 @ ss0+0]
+    v19 = stack_addr.i64 ss0
+    v20 = load.i32 notrap aligned v19
+    return v20
 }
             "#
         );
@@ -2624,11 +2990,11 @@ function %sample(i32) -> i32, i32 system_v {
     fn0 = colocated u0:0 sig0
 
 block0(v0: i32):
-    v7 = stack_addr.i64 ss0
-    store notrap aligned v0, v7
+    v6 = stack_addr.i64 ss0
+    store notrap aligned v0, v6
     v1 = iconst.i32 42
-    v6 = stack_addr.i64 ss1
-    store notrap aligned v1, v6  ; v1 = 42
+    v7 = stack_addr.i64 ss1
+    store notrap aligned v1, v7  ; v1 = 42
     call fn0(), stack_map=[i32 @ ss0+0, i32 @ ss1+0]
     v2 = stack_addr.i64 ss0
     v3 = load.i32 notrap aligned v2
@@ -2867,17 +3233,17 @@ block2:
 
 block3:
     call fn0(), stack_map=[i32 @ ss0+0]
-    v4 = stack_addr.i64 ss0
-    v5 = load.i32 notrap aligned v4
-    call fn1(v5), stack_map=[i32 @ ss0+0]
+    v2 = stack_addr.i64 ss0
+    v3 = load.i32 notrap aligned v2
+    call fn1(v3), stack_map=[i32 @ ss0+0]
     call fn0(), stack_map=[i32 @ ss0+0]
     jump block2
 
 block4:
     call fn0(), stack_map=[i32 @ ss0+0]
-    v2 = stack_addr.i64 ss0
-    v3 = load.i32 notrap aligned v2
-    call fn1(v3), stack_map=[i32 @ ss0+0]
+    v4 = stack_addr.i64 ss0
+    v5 = load.i32 notrap aligned v4
+    call fn1(v5), stack_map=[i32 @ ss0+0]
     call fn0(), stack_map=[i32 @ ss0+0]
     jump block1
 }
@@ -3012,19 +3378,19 @@ function %sample(i32, i32, i32, i32) system_v {
     fn1 = colocated u1:1 sig1
 
 block0(v0: i32, v1: i32, v2: i32, v3: i32):
-    v13 = stack_addr.i64 ss0
-    store notrap aligned v0, v13
-    v14 = stack_addr.i64 ss1
-    store notrap aligned v1, v14
     v15 = stack_addr.i64 ss2
     store notrap aligned v2, v15
+    v14 = stack_addr.i64 ss1
+    store notrap aligned v1, v14
+    v13 = stack_addr.i64 ss0
+    store notrap aligned v0, v13
     jump block1(v3)
 
 block1(v4: i32):
     call fn0(), stack_map=[i32 @ ss0+0, i32 @ ss1+0, i32 @ ss2+0]
-    v11 = stack_addr.i64 ss0
-    v12 = load.i32 notrap aligned v11
-    call fn1(v12), stack_map=[i32 @ ss0+0, i32 @ ss1+0, i32 @ ss2+0]
+    v7 = stack_addr.i64 ss0
+    v8 = load.i32 notrap aligned v7
+    call fn1(v8), stack_map=[i32 @ ss0+0, i32 @ ss1+0, i32 @ ss2+0]
     call fn0(), stack_map=[i32 @ ss0+0, i32 @ ss1+0, i32 @ ss2+0]
     jump block2
 
@@ -3040,9 +3406,9 @@ block2:
 
 block3:
     call fn0(), stack_map=[i32 @ ss0+0, i32 @ ss1+0, i32 @ ss2+0]
-    v7 = stack_addr.i64 ss2
-    v8 = load.i32 notrap aligned v7
-    call fn1(v8), stack_map=[i32 @ ss0+0, i32 @ ss1+0, i32 @ ss2+0]
+    v11 = stack_addr.i64 ss2
+    v12 = load.i32 notrap aligned v11
+    call fn1(v12), stack_map=[i32 @ ss0+0, i32 @ ss1+0, i32 @ ss2+0]
     call fn0(), stack_map=[i32 @ ss0+0, i32 @ ss1+0, i32 @ ss2+0]
     jump block2
 }
@@ -3337,13 +3703,13 @@ block0:
 
 block1(v22: i32):
     v21 -> v22
-    v44 = stack_addr.i64 ss1
-    store notrap aligned v22, v44
+    v38 = stack_addr.i64 ss1
+    store notrap aligned v22, v38
     v1 = call fn1(), stack_map=[i32 @ ss1+0]
     v8 -> v1
     v18 -> v1
-    v43 = stack_addr.i64 ss0
-    store notrap aligned v1, v43
+    v39 = stack_addr.i64 ss0
+    store notrap aligned v1, v39
     v2 = iconst.i32 0
     jump block2(v2)  ; v2 = 0
 
@@ -3353,61 +3719,57 @@ block2(v3: i32):
     brif v5, block3, block4
 
 block3:
-    v24 = stack_addr.i64 ss0
-    v25 = load.i32 notrap aligned v24
-    call fn2(v25, v4), stack_map=[i32 @ ss0+0, i32 @ ss1+0]  ; v4 = 1
+    v36 = stack_addr.i64 ss0
+    v37 = load.i32 notrap aligned v36
+    call fn2(v37, v4), stack_map=[i32 @ ss0+0, i32 @ ss1+0]  ; v4 = 1
     v6 = iconst.i32 1
     v7 = iadd.i32 v4, v6  ; v4 = 1, v6 = 1
     jump block2(v7)
 
 block4:
-    v41 = stack_addr.i64 ss1
-    v42 = load.i32 notrap aligned v41
-    jump block5(v42)
+    v24 = stack_addr.i64 ss1
+    v25 = load.i32 notrap aligned v24
+    v41 = stack_addr.i64 ss2
+    store notrap aligned v25, v41
+    jump block5
 
-block5(v20: i32):
-    v19 -> v20
+block5:
     v40 = stack_addr.i64 ss2
-    store notrap aligned v20, v40
     v9 = iconst.i32 0
-    v38 = stack_addr.i64 ss0
-    v39 = load.i32 notrap aligned v38
-    v10 = icmp eq v39, v9  ; v9 = 0
+    v26 = stack_addr.i64 ss0
+    v27 = load.i32 notrap aligned v26
+    v10 = icmp eq v27, v9  ; v9 = 0
     brif v10, block8(v9), block6  ; v9 = 0
 
 block6:
-    v36 = stack_addr.i64 ss0
-    v37 = load.i32 notrap aligned v36
-    v11 = call fn3(v37), stack_map=[i32 @ ss0+0, i32 @ ss2+0]
+    v11 = call fn3(v27), stack_map=[i32 @ ss0+0, i32 @ ss2+0]
     v12 = iconst.i32 -1091584273
     v13 = icmp eq v11, v12  ; v12 = -1091584273
     v14 = iconst.i32 1
     brif v13, block8(v14), block7  ; v14 = 1
 
 block7:
-    v34 = stack_addr.i64 ss0
-    v35 = load.i32 notrap aligned v34
-    v15 = call fn4(v35, v12), stack_map=[i32 @ ss0+0, i32 @ ss2+0]  ; v12 = -1091584273
+    v28 = stack_addr.i64 ss0
+    v29 = load.i32 notrap aligned v28
+    v15 = call fn4(v29, v12), stack_map=[i32 @ ss0+0, i32 @ ss2+0]  ; v12 = -1091584273
     jump block8(v15)
 
 block8(v16: i32):
     trapz v16, user1
-    v32 = stack_addr.i64 ss0
-    v33 = load.i32 notrap aligned v32
-    call fn5(v33), stack_map=[i32 @ ss0+0, i32 @ ss2+0]
-    v17 = call fn6(), stack_map=[i32 @ ss0+0, i32 @ ss2+0]
-    v30 = stack_addr.i64 ss2
+    v30 = stack_addr.i64 ss0
     v31 = load.i32 notrap aligned v30
-    brif v17, block5(v31), block9
+    call fn5(v31), stack_map=[i32 @ ss0+0, i32 @ ss2+0]
+    v17 = call fn6(), stack_map=[i32 @ ss0+0, i32 @ ss2+0]
+    v32 = stack_addr.i64 ss2
+    v33 = load.i32 notrap aligned v32
+    brif v17, block5, block9
 
 block9:
-    v28 = stack_addr.i64 ss2
-    v29 = load.i32 notrap aligned v28
-    call fn7(v29), stack_map=[i32 @ ss2+0]
+    call fn7(v33), stack_map=[i32 @ ss2+0]
     v23 = call fn8(), stack_map=[i32 @ ss2+0]
-    v26 = stack_addr.i64 ss2
-    v27 = load.i32 notrap aligned v26
-    brif v23, block10, block1(v27)
+    v34 = stack_addr.i64 ss2
+    v35 = load.i32 notrap aligned v34
+    brif v23, block10, block1(v35)
 
 block10:
     return
@@ -3732,17 +4094,15 @@ function %sample(i32) system_v {
 block0(v0: i32):
     v1 = call fn0()
     v2 -> v1
-    v7 = stack_addr.i64 ss0
-    store notrap aligned v1, v7
+    v5 = stack_addr.i64 ss0
+    store notrap aligned v1, v5
     brif v0, block1, block2
 
 block1:
     jump block2
 
 block2:
-    v5 = stack_addr.i64 ss0
-    v6 = load.i32 notrap aligned v5
-    call fn1(v6), stack_map=[i32 @ ss0+0]
+    call fn1(v1), stack_map=[i32 @ ss0+0]
     v3 = stack_addr.i64 ss0
     v4 = load.i32 notrap aligned v3
     call fn1(v4)
@@ -3831,11 +4191,11 @@ function %sample() -> i32, i32 system_v {
 
 block0:
     v0 = iconst.i32 11
-    v7 = stack_addr.i64 ss0
-    store notrap aligned v0, v7  ; v0 = 11
+    v6 = stack_addr.i64 ss0
+    store notrap aligned v0, v6  ; v0 = 11
     v1 = iconst.i32 22
-    v6 = stack_addr.i64 ss1
-    store notrap aligned v1, v6  ; v1 = 22
+    v7 = stack_addr.i64 ss1
+    store notrap aligned v1, v7  ; v1 = 22
     call fn0(), stack_map=[i32 @ ss0+0, i32 @ ss1+0]
     v2 = stack_addr.i64 ss0
     v3 = load.i32 notrap aligned v2
@@ -3936,31 +4296,27 @@ function %sample() system_v {
 
 block0:
     v0 = call fn0()
-    v13 = stack_addr.i64 ss1
-    store notrap aligned v0, v13
+    v8 = stack_addr.i64 ss1
+    store notrap aligned v0, v8
     jump block1
 
 block1:
-    v11 = stack_addr.i64 ss1
-    v12 = load.i32 notrap aligned v11
-    call fn1(v12), stack_map=[i32 @ ss1+0]
+    v2 = stack_addr.i64 ss1
+    v3 = load.i32 notrap aligned v2
+    call fn1(v3), stack_map=[i32 @ ss1+0]
     v1 = call fn0(), stack_map=[i32 @ ss1+0]
-    v10 = stack_addr.i64 ss0
-    store notrap aligned v1, v10
-    v8 = stack_addr.i64 ss0
-    v9 = load.i32 notrap aligned v8
-    call fn1(v9), stack_map=[i32 @ ss1+0, i32 @ ss0+0]
-    v6 = stack_addr.i64 ss0
-    v7 = load.i32 notrap aligned v6
-    brif v7, block2, block1
-
-block2:
+    v9 = stack_addr.i64 ss0
+    store notrap aligned v1, v9
+    call fn1(v1), stack_map=[i32 @ ss1+0, i32 @ ss0+0]
     v4 = stack_addr.i64 ss0
     v5 = load.i32 notrap aligned v4
+    brif v5, block2, block1
+
+block2:
     call fn1(v5), stack_map=[i32 @ ss0+0]
-    v2 = stack_addr.i64 ss0
-    v3 = load.i32 notrap aligned v2
-    call fn1(v3)
+    v6 = stack_addr.i64 ss0
+    v7 = load.i32 notrap aligned v6
+    call fn1(v7)
     return
 }
             "#
@@ -4034,11 +4390,9 @@ function %sample() system_v {
 
 block0:
     v0 = iconst.i32 42
-    v5 = stack_addr.i64 ss0
-    store notrap aligned region0 v0, v5  ; v0 = 42
     v3 = stack_addr.i64 ss0
-    v4 = load.i32 notrap aligned region0 v3
-    call fn0(v4), stack_map=[i32 @ ss0+0]
+    store notrap aligned region0 v0, v3  ; v0 = 42
+    call fn0(v0), stack_map=[i32 @ ss0+0]  ; v0 = 42
     v1 = stack_addr.i64 ss0
     v2 = load.i32 notrap aligned region0 v1
     call fn0(v2)

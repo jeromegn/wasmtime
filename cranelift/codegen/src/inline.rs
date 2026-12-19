@@ -20,14 +20,15 @@
 //! Cranelift the body of the callee that is to be inlined.
 
 use crate::cursor::{Cursor as _, FuncCursor};
+use crate::flowgraph::ControlFlowGraph;
 use crate::ir::{self, DebugTag, ExceptionTableData, ExceptionTableItem, InstBuilder as _};
 use crate::result::CodegenResult;
 use crate::trace;
 use crate::traversals::Dfs;
 use alloc::borrow::Cow;
 use alloc::vec::Vec;
-use cranelift_entity::{SecondaryMap, packed_option::PackedOption};
-use smallvec::SmallVec;
+use cranelift_entity::{EntityRef as _, SecondaryMap, packed_option::PackedOption};
+use smallvec::{SmallVec, smallvec};
 
 type SmallValueVec = SmallVec<[ir::Value; 8]>;
 type SmallBlockArgVec = SmallVec<[ir::BlockArg; 8]>;
@@ -117,6 +118,7 @@ pub(crate) fn do_inlining(
 
     let mut inlined_any = false;
     let mut allocs = InliningAllocs::default();
+
 
     let mut cursor = FuncCursor::new(func);
     'block_loop: while let Some(block) = cursor.next_block() {
@@ -255,6 +257,30 @@ pub(crate) fn do_inlining(
     Ok(inlined_any)
 }
 
+/// Metadata for an inlined `ExplicitSlot` that can be safely reused across
+/// non-overlapping (disjoint inlining-tree) inlined call frames.
+struct InlinedSlot {
+    slot: ir::StackSlot,
+    size: u32,
+    align_shift: u8,
+    /// The `AliasRegionData::user_id` shared by all loads/stores of this slot
+    /// (or `None` if all accesses have no alias region). Requiring an exact
+    /// match guarantees Cranelift's alias analysis sees identical regions for
+    /// all accesses sharing the coalesced slot.
+    region_user_id: Option<u32>,
+    stack_map_type: Option<ir::Type>,
+    /// Strictly increasing list of inlined frame IDs that use this slot.
+    /// A new frame can reuse this slot iff none of its ancestors appear here.
+    frames: SmallVec<[u32; 4]>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlotRegionState {
+    Unseen,
+    Region(Option<u32>),
+    Ineligible,
+}
+
 #[derive(Default)]
 struct InliningAllocs {
     /// Map from callee value to inlined caller value.
@@ -289,15 +315,75 @@ struct InliningAllocs {
     /// do not require set-membership testing, so a hash set is not a good
     /// choice either.
     calls_needing_exception_table_fixup: Vec<ir::Inst>,
+
+    /// Maps each block in the caller to its inlining-tree frame ID (0 = root caller).
+    block_frame: SecondaryMap<ir::Block, u32>,
+
+    /// Parent frame ID for each frame (`frame_parents[0] == None`).
+    frame_parents: Vec<Option<u32>>,
+
+    /// Pool of reusable inlined stack slots allocated in the caller.
+    inlined_slots: Vec<InlinedSlot>,
+
+    /// Reusable scratch for ancestor chain of the frame currently being inlined.
+    ancestors: SmallVec<[u32; 8]>,
+
+    /// Reusable scratch for per-callee-slot alias region eligibility scan.
+    slot_regions: SmallVec<[SlotRegionState; 8]>,
+
+    /// Scratch for checking that every callee initializes its own slots.
+    slot_stack_map_types: SmallVec<[Option<ir::Type>; 8]>,
+    slot_init_out: SecondaryMap<ir::Block, u64>,
+    slot_init_cfg: Option<ControlFlowGraph>,
+    slot_init_dfs: Dfs,
+    slot_init_postorder: SmallVec<[ir::Block; 16]>,
+
+    /// Reusable scratch for `inlined_slots` indices already claimed by the
+    /// current callee frame.
+    used_inlined_slots: SmallVec<[usize; 8]>,
 }
 
 impl InliningAllocs {
+    fn block_frame_of(&self, block: ir::Block) -> u32 {
+        self.block_frame.get(block).copied().unwrap_or(0)
+    }
+
+    fn set_block_frame(&mut self, block: ir::Block, frame: u32) {
+        self.block_frame[block] = frame;
+    }
+
+    fn begin_frame(&mut self, parent_frame: u32) -> u32 {
+        if self.frame_parents.is_empty() {
+            self.frame_parents.push(None);
+        }
+        let new_frame = u32::try_from(self.frame_parents.len()).unwrap();
+        self.frame_parents.push(Some(parent_frame));
+        self.ancestors.clear();
+        let mut cur = Some(parent_frame);
+        while let Some(f) = cur {
+            self.ancestors.push(f);
+            cur = self.frame_parents[f as usize];
+        }
+        new_frame
+    }
+
     fn reset(&mut self, callee: &ir::Function) {
         let InliningAllocs {
             values,
             constants,
             user_external_name_refs,
             calls_needing_exception_table_fixup,
+            block_frame: _,
+            frame_parents: _,
+            inlined_slots: _,
+            ancestors: _,
+            slot_regions: _,
+            slot_stack_map_types: _,
+            slot_init_out: _,
+            slot_init_cfg: _,
+            slot_init_dfs: _,
+            slot_init_postorder: _,
+            used_inlined_slots: _,
         } = self;
 
         values.clear();
@@ -359,14 +445,17 @@ fn inline_one(
     assert_eq!(expected_callee_sig, &callee.signature);
 
     allocs.reset(callee);
+    let parent_frame = allocs.block_frame_of(call_block);
+    let new_frame = allocs.begin_frame(parent_frame);
 
     // First, append various callee entity arenas to the end of the caller's
     // entity arenas.
-    let entity_map = create_entities(allocs, func, callee)?;
+    let entity_map = create_entities(allocs, func, callee, new_frame)?;
 
     // Inlined prologue: split the call instruction's block at the point of the
     // call and replace the call with a jump.
-    let return_block = split_off_return_block(func, call_inst, call_opcode, callee);
+    let return_block =
+        split_off_return_block(allocs, func, call_inst, call_opcode, callee, parent_frame);
     let call_stack_map = replace_call_with_jump(allocs, func, call_inst, callee, &entity_map);
 
     // Prepare for translating the actual instructions by inserting the inlined
@@ -630,9 +719,15 @@ fn fixup_inlined_call_exception_tables(
 ) {
     // Split a block at a `call[_indirect]` instruction, detach the
     // instruction's results, and alias them to the new block's parameters.
-    let split_block_for_new_try_call = |func: &mut ir::Function, inst: ir::Inst| -> ir::Block {
+    let split_block_for_new_try_call = |block_frame: &mut SecondaryMap<ir::Block, u32>,
+                                        func: &mut ir::Function,
+                                        inst: ir::Inst|
+     -> ir::Block {
         debug_assert!(func.dfg.insts[inst].opcode().is_call());
         debug_assert!(!func.dfg.insts[inst].opcode().is_terminator());
+
+        let inst_block = func.layout.inst_block(inst).unwrap();
+        let frame = block_frame.get(inst_block).copied().unwrap_or(0);
 
         // Split the block.
         let next_inst = func
@@ -641,6 +736,7 @@ fn fixup_inlined_call_exception_tables(
             .expect("inst is not a terminator, should have a successor");
         let new_block = func.dfg.blocks.add();
         func.layout.split_block(new_block, next_inst);
+        block_frame[new_block] = frame;
 
         // `try_call[_indirect]` instructions do not define values themselves;
         // the normal-return block has parameters for the results. So remove
@@ -701,7 +797,7 @@ fn fixup_inlined_call_exception_tables(
                 args,
                 func_ref,
             } => {
-                let new_block = split_block_for_new_try_call(func, inst);
+                let new_block = split_block_for_new_try_call(&mut allocs.block_frame, func, inst);
                 let signature = func.dfg.ext_funcs[func_ref].signature;
                 let exception = clone_exception_table_for_this_call(func, signature, new_block);
                 func.dfg.insts[inst] = ir::InstructionData::TryCall {
@@ -729,7 +825,7 @@ fn fixup_inlined_call_exception_tables(
                 args,
                 sig_ref,
             } => {
-                let new_block = split_block_for_new_try_call(func, inst);
+                let new_block = split_block_for_new_try_call(&mut allocs.block_frame, func, inst);
                 let exception = clone_exception_table_for_this_call(func, sig_ref, new_block);
                 func.dfg.insts[inst] = ir::InstructionData::TryCallIndirect {
                     opcode: ir::Opcode::TryCallIndirect,
@@ -1086,16 +1182,19 @@ fn inline_block_layout(
 /// Note that tail calls do not return to the caller and therefore do not have a
 /// control-flow join point.
 fn split_off_return_block(
+    allocs: &mut InliningAllocs,
     func: &mut ir::Function,
     call_inst: ir::Inst,
     opcode: ir::Opcode,
     callee: &ir::Function,
+    parent_frame: u32,
 ) -> Option<ir::Block> {
     // When the `call_inst` is not a block terminator, we need to split the
     // block.
     let return_block = func.layout.next_inst(call_inst).map(|next_inst| {
         let return_block = func.dfg.blocks.add();
         func.layout.split_block(return_block, next_inst);
+        allocs.set_block_frame(return_block, parent_frame);
 
         // Add block parameters for each return value and alias the call
         // instruction's results to them.
@@ -1174,6 +1273,7 @@ fn split_off_return_block(
             // the normal-return block.
             let return_block = func.dfg.blocks.add();
             func.layout.insert_block(return_block, normal_return_block);
+            allocs.set_block_frame(return_block, parent_frame);
 
             let return_block_params = callee
                 .signature
@@ -1286,7 +1386,7 @@ struct EntityMap {
     global_value_offset: Option<u32>,
     sig_ref_offset: Option<u32>,
     func_ref_offset: Option<u32>,
-    stack_slot_offset: Option<u32>,
+    stack_slots: SmallVec<[ir::StackSlot; 8]>,
     dynamic_type_offset: Option<u32>,
     dynamic_stack_slot_offset: Option<u32>,
     immediate_offset: Option<u32>,
@@ -1333,10 +1433,7 @@ impl EntityMap {
     }
 
     fn inlined_stack_slot(&self, callee_stack_slot: ir::StackSlot) -> ir::StackSlot {
-        let offset = self.stack_slot_offset.expect(
-            "must create inlined `ir::StackSlot`s before calling `EntityMap::inlined_stack_slot`",
-        );
-        ir::StackSlot::from_u32(offset + callee_stack_slot.as_u32())
+        self.stack_slots[callee_stack_slot.index()]
     }
 
     fn inlined_dynamic_type(&self, callee_dynamic_type: ir::DynamicType) -> ir::DynamicType {
@@ -1371,15 +1468,16 @@ fn create_entities(
     allocs: &mut InliningAllocs,
     func: &mut ir::Function,
     callee: &ir::Function,
+    new_frame: u32,
 ) -> CodegenResult<EntityMap> {
     let mut entity_map = EntityMap::default();
 
-    entity_map.block_offset = Some(create_blocks(allocs, func, callee));
+    entity_map.block_offset = Some(create_blocks(allocs, func, callee, new_frame));
     entity_map.global_value_offset = Some(create_global_values(func, callee)?);
     entity_map.sig_ref_offset = Some(create_sig_refs(func, callee));
     create_user_external_name_refs(allocs, func, callee);
     entity_map.func_ref_offset = Some(create_func_refs(allocs, func, callee, &entity_map));
-    entity_map.stack_slot_offset = Some(create_stack_slots(func, callee));
+    entity_map.stack_slots = create_stack_slots(allocs, func, callee, new_frame);
     entity_map.dynamic_type_offset = Some(create_dynamic_types(func, callee, &entity_map));
     entity_map.dynamic_stack_slot_offset =
         Some(create_dynamic_stack_slots(func, callee, &entity_map));
@@ -1398,6 +1496,7 @@ fn create_blocks(
     allocs: &mut InliningAllocs,
     func: &mut ir::Function,
     callee: &ir::Function,
+    new_frame: u32,
 ) -> u32 {
     let offset = func.dfg.blocks.len();
     let offset = u32::try_from(offset).unwrap();
@@ -1405,6 +1504,7 @@ fn create_blocks(
     func.dfg.blocks.reserve(callee.dfg.blocks.len());
     for callee_block in callee.dfg.blocks.iter() {
         let caller_block = func.dfg.blocks.add();
+        allocs.set_block_frame(caller_block, new_frame);
         trace!("Callee {callee_block:?} = inlined {caller_block:?}");
 
         if callee.layout.is_cold(callee_block) {
@@ -1552,18 +1652,236 @@ fn create_func_refs(
     offset
 }
 
-/// Copy stack slots from the callee into the caller.
-fn create_stack_slots(func: &mut ir::Function, callee: &ir::Function) -> u32 {
-    let offset = func.sized_stack_slots.len();
-    let offset = u32::try_from(offset).unwrap();
+/// If `val` is directly defined by a `stack_addr` instruction in `callee`,
+/// return the referenced `ir::StackSlot`.
+fn stack_slot_of(
+    callee: &ir::Function,
+    val: ir::Value,
+) -> Option<(ir::StackSlot, ir::immediates::Offset32)> {
+    let val = callee.dfg.resolve_aliases(val);
+    let ir::ValueDef::Result(def_inst, 0) = callee.dfg.value_def(val) else {
+        return None;
+    };
+    match callee.dfg.insts[def_inst] {
+        ir::InstructionData::StackAddr {
+            stack_slot, offset, ..
+        } => Some((stack_slot, offset)),
+        _ => None,
+    }
+}
 
-    func.sized_stack_slots
-        .reserve(callee.sized_stack_slots.len());
-    for slot in callee.sized_stack_slots.values() {
-        func.sized_stack_slots.push(slot.clone());
+/// Copy or coalesce stack slots from the callee into the caller.
+///
+/// Sequential (non-nested) inlined callees have disjoint dynamic lifetimes, so
+/// an `ExplicitSlot` with no `StackSlotKey` whose accesses all share the same
+/// `AliasRegionData::user_id` can reuse an existing inlined caller slot owned
+/// only by non-ancestor frames.
+fn create_stack_slots(
+    allocs: &mut InliningAllocs,
+    func: &mut ir::Function,
+    callee: &ir::Function,
+    new_frame: u32,
+) -> SmallVec<[ir::StackSlot; 8]> {
+    let mut mapped = SmallVec::with_capacity(callee.sized_stack_slots.len());
+    if callee.sized_stack_slots.is_empty() {
+        return mapped;
     }
 
-    offset
+    // One bit per slot keeps the dataflow state compact. Large callees retain
+    // distinct slots and skip the additional CFG pass.
+    if callee.sized_stack_slots.len() > u64::BITS as usize {
+        mapped.extend(
+            callee
+                .sized_stack_slots
+                .values()
+                .cloned()
+                .map(|slot| func.sized_stack_slots.push(slot)),
+        );
+        return mapped;
+    }
+    find_reusable_stack_slots(allocs, callee);
+
+    allocs.used_inlined_slots.clear();
+    for (callee_slot, slot_data) in callee.sized_stack_slots.iter() {
+        let eligible_region =
+            if slot_data.kind == ir::StackSlotKind::ExplicitSlot && slot_data.key.is_none() {
+                match allocs.slot_regions[callee_slot.index()] {
+                    SlotRegionState::Region(uid) => Some(uid),
+                    SlotRegionState::Unseen | SlotRegionState::Ineligible => None,
+                }
+            } else {
+                None
+            };
+
+        let caller_slot = if let Some(region_user_id) = eligible_region {
+            let stack_map_type = allocs.slot_stack_map_types[callee_slot.index()];
+            let mut reused = None;
+            for (idx, entry) in allocs.inlined_slots.iter_mut().enumerate() {
+                if entry.size == slot_data.size
+                    && entry.align_shift == slot_data.align_shift
+                    && entry.region_user_id == region_user_id
+                    && entry.stack_map_type == stack_map_type
+                    && !allocs.used_inlined_slots.contains(&idx)
+                    && allocs
+                        .ancestors
+                        .iter()
+                        .all(|a| entry.frames.binary_search(a).is_err())
+                {
+                    entry.frames.push(new_frame);
+                    allocs.used_inlined_slots.push(idx);
+                    reused = Some(entry.slot);
+                    break;
+                }
+            }
+            match reused {
+                Some(slot) => slot,
+                None => {
+                    let slot = func.sized_stack_slots.push(slot_data.clone());
+                    let idx = allocs.inlined_slots.len();
+                    allocs.inlined_slots.push(InlinedSlot {
+                        slot,
+                        size: slot_data.size,
+                        align_shift: slot_data.align_shift,
+                        region_user_id,
+                        stack_map_type,
+                        frames: smallvec![new_frame],
+                    });
+                    allocs.used_inlined_slots.push(idx);
+                    slot
+                }
+            }
+        } else {
+            func.sized_stack_slots.push(slot_data.clone())
+        };
+        mapped.push(caller_slot);
+    }
+
+    mapped
+}
+
+/// Reject address escapes and require each full-slot load or stack-map entry
+/// to see a full-width store from this invocation. A reverse-postorder pass
+/// intersects predecessor state. Unvisited predecessors contribute zero,
+/// conservatively rejecting some slots accessed across loop backedges.
+fn find_reusable_stack_slots(allocs: &mut InliningAllocs, callee: &ir::Function) {
+    let count = callee.sized_stack_slots.len();
+    allocs.slot_regions.clear();
+    allocs.slot_regions.resize(count, SlotRegionState::Unseen);
+    allocs.slot_stack_map_types.clear();
+    allocs.slot_stack_map_types.resize(count, None);
+    allocs.slot_init_out.clear();
+    let cfg = allocs
+        .slot_init_cfg
+        .get_or_insert_with(ControlFlowGraph::new);
+    cfg.compute(callee);
+    allocs.slot_init_postorder.clear();
+    allocs
+        .slot_init_postorder
+        .extend(allocs.slot_init_dfs.post_order_iter(callee));
+
+    let entry = callee.layout.entry_block();
+    for &block in allocs.slot_init_postorder.iter().rev() {
+        let mut initialized = 0;
+        if Some(block) != entry {
+            initialized = cfg
+                .pred_iter(block)
+                .map(|pred| allocs.slot_init_out[pred.block])
+                .reduce(|a, b| a & b)
+                .unwrap_or(0);
+        }
+
+        for inst in callee.layout.block_insts(block) {
+            for tag in callee.debug_tags.get(inst) {
+                if let DebugTag::StackSlot(slot) = *tag {
+                    allocs.slot_regions[slot.index()] = SlotRegionState::Ineligible;
+                }
+            }
+            for entry in callee
+                .dfg
+                .user_stack_map_entries(inst)
+                .into_iter()
+                .flatten()
+            {
+                let index = entry.slot.index();
+                let map_type = &mut allocs.slot_stack_map_types[index];
+                if initialized & (1 << index) == 0
+                    || entry.offset != 0
+                    || entry.ty.bytes() != callee.sized_stack_slots[entry.slot].size
+                    || map_type.is_some_and(|ty| ty != entry.ty)
+                {
+                    allocs.slot_regions[index] = SlotRegionState::Ineligible;
+                }
+                *map_type = Some(entry.ty);
+            }
+
+            let data = &callee.dfg.insts[inst];
+            if let Some(table) = data.exception_table() {
+                for item in callee.dfg.exception_tables[table].items() {
+                    if let ExceptionTableItem::Context(value) = item {
+                        if let Some((slot, _)) = stack_slot_of(callee, value) {
+                            allocs.slot_regions[slot.index()] = SlotRegionState::Ineligible;
+                        }
+                    }
+                }
+            }
+            let (address, ty, is_store) = match *data {
+                ir::InstructionData::Load {
+                    opcode: ir::Opcode::Load,
+                    arg,
+                    ..
+                } => (
+                    arg,
+                    callee.dfg.value_type(callee.dfg.first_result(inst)),
+                    false,
+                ),
+                ir::InstructionData::Store {
+                    opcode: ir::Opcode::Store,
+                    args: [value, addr],
+                    ..
+                } => {
+                    if let Some((slot, _)) = stack_slot_of(callee, value) {
+                        allocs.slot_regions[slot.index()] = SlotRegionState::Ineligible;
+                    }
+                    (addr, callee.dfg.value_type(value), true)
+                }
+                _ => {
+                    for arg in callee.dfg.inst_values(inst) {
+                        if let Some((slot, _)) = stack_slot_of(callee, arg) {
+                            allocs.slot_regions[slot.index()] = SlotRegionState::Ineligible;
+                        }
+                    }
+                    continue;
+                }
+            };
+            let Some((slot, offset)) = stack_slot_of(callee, address) else {
+                continue;
+            };
+            let index = slot.index();
+            let flags = data.memflags_data(&callee.dfg).unwrap();
+            let region = flags
+                .alias_region()
+                .map(|r| callee.dfg.alias_regions[r].user_id);
+            let state = &mut allocs.slot_regions[index];
+            if offset != 0.into()
+                || data.load_store_offset() != Some(0)
+                || flags.readonly()
+                || ty.bytes() != callee.sized_stack_slots[slot].size
+                || (!is_store && initialized & (1 << index) == 0)
+            {
+                *state = SlotRegionState::Ineligible;
+                continue;
+            }
+            *state = match *state {
+                SlotRegionState::Unseen => SlotRegionState::Region(region),
+                SlotRegionState::Region(prev) if prev == region => *state,
+                _ => SlotRegionState::Ineligible,
+            };
+            if is_store {
+                initialized |= 1 << index;
+            }
+        }
+        allocs.slot_init_out[block] = initialized;
+    }
 }
 
 /// Copy dynamic types from the callee into the caller.
