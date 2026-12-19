@@ -521,6 +521,7 @@ impl<'a> Elaborator<'a> {
     /// `arg` and rewrite `arg` to refer to it, if needed. Returns
     /// `true` if a rewrite occurred.
     fn maybe_remat_arg(
+        value_to_best_value: &SecondaryMap<Value, BestEntry>,
         remat_values: &FxHashSet<Value>,
         func: &mut Function,
         remat_copies: &mut FxHashMap<(Block, Value), Value>,
@@ -535,7 +536,13 @@ impl<'a> Elaborator<'a> {
         // would affect, e.g., adds-with-one-constant-arg, which are
         // currently rematerialized. Right now we don't do this, to
         // avoid the need for another fixpoint loop here.
-        if arg.in_block != insert_block && remat_values.contains(&arg.value) {
+
+        // A pure instruction cloned into another dominator subtree has a
+        // fresh SSA result. Use the original selected instruction's hint,
+        // which the clone inherits via its BestEntry. Clone the placed
+        // instruction itself so its operands still dominate this use.
+        if arg.in_block != insert_block && remat_values.contains(&value_to_best_value[arg.value].1)
+        {
             let new_value = match remat_copies.entry((insert_block, arg.value)) {
                 HashEntry::Occupied(o) => *o.get(),
                 HashEntry::Vacant(v) => {
@@ -750,6 +757,7 @@ impl<'a> Elaborator<'a> {
                     let mut remat_arg = false;
                     for arg_value in arg_values.iter_mut() {
                         if Self::maybe_remat_arg(
+                            &self.value_to_best_value,
                             &self.remat_values,
                             &mut self.func,
                             &mut self.remat_copies,
@@ -897,6 +905,7 @@ impl<'a> Elaborator<'a> {
                 // be different than the original.
                 let mut new_arg = self.elaborate_eclass_use(*arg, before);
                 Self::maybe_remat_arg(
+                    &self.value_to_best_value,
                     &self.remat_values,
                     &mut self.func,
                     &mut self.remat_copies,

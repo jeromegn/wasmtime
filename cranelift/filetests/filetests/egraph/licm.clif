@@ -142,3 +142,31 @@ block1:
 ; check: iadd
 ; check: store
 ; check: brif
+
+;; Neither arm dominates the other. The second arm visited needs its own
+;; copy of the constant, which should still rematerialize in its child.
+function %clone(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    brif v0, block1, block2
+block1:
+    v2 = iconst.i32 37
+    v3 = icmp eq v1, v2
+    trapnz v3, user1
+    jump block3
+block2:
+    v4 = iconst.i32 37
+    v5 = icmp eq v1, v4
+    trapnz v5, user1
+    jump block4
+block3:
+    return v2
+block4:
+    return v4
+}
+
+; check: block3:
+; nextln: iconst.i32 37
+; nextln: return
+; check: block4:
+; nextln: iconst.i32 37
+; nextln: return
