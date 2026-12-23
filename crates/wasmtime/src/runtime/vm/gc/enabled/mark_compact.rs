@@ -992,8 +992,7 @@ impl MarkCompactHeap {
     /// quarter of a smaller heap, and never over the old space (where the
     /// old space has grown into its place, the nursery is smaller, down to
     /// nothing, and allocation fails until the heap grows).
-    fn place_nursery(&mut self) {
-        let capacity = self.capacity();
+    fn place_nursery(&mut self, capacity: u32) {
         let n = self.nursery.as_deref_mut().unwrap();
         let size = match n.size_override {
             Some(override_bytes) => override_bytes.min(capacity) & !(CARD_SIZE - 1),
@@ -1064,7 +1063,7 @@ impl MarkCompactHeap {
             // needs no collection first), and the next collection, minor if
             // the old space has room for it, puts it back at the top.
             if self.vmctx_data.bump_ptr() == n.start {
-                self.place_nursery();
+                self.place_nursery(capacity);
             } else if n.high_survival
                 && !n.full_requested
                 && capacity - n.start > n.start - n.old_end
@@ -1124,22 +1123,39 @@ impl MarkCompactHeap {
         }
     }
 
-    /// Allocate `size` bytes at the end of a generational heap's old space,
-    /// if they fit below the nursery.
-    fn allocate_old(&mut self, size: u32) -> Result<Option<u32>> {
-        let n = self.nursery.as_deref_mut().unwrap();
+    /// Prefer the old space for large objects on a dense generational heap.
+    fn allocate_large(&mut self, size: u32) -> Result<Option<u32>> {
+        debug_assert!(self.holes.is_none());
+        let n = self.nursery.as_deref().unwrap();
         let at = n.old_end;
-        match at.checked_add(size) {
-            Some(end) if end <= n.start => {
-                n.old_end = end;
-                note_old_object(&mut n.crossing, at, size)?;
-                // Compiled code initializes a new object without barriers,
-                // and its references may be young: its cards start marked.
-                n.cards.mark_range(at, end);
-                Ok(Some(at))
+        let Some(end) = at.checked_add(size) else {
+            return Ok(None);
+        };
+        let crosses_boundary = end > n.start;
+        if crosses_boundary {
+            // Growth with live young objects extends only the nursery.
+            if let Some(index) = self.allocate(size) {
+                return Ok(Some(index));
             }
-            _ => Ok(None),
+            // After compaction or growth the free tail may be split into
+            // two regions, neither large enough on its own. Only an empty
+            // nursery lets us treat the whole tail as contiguous old space.
+            if self.nursery_used() != 0 || end > self.space_end() {
+                return Ok(None);
+            }
         }
+
+        let n = self.nursery.as_deref_mut().unwrap();
+        note_old_object(&mut n.crossing, at, size)?;
+        // Compiled code initializes a new object without barriers,
+        // and its references may be young: its cards start marked.
+        n.cards.mark_range(at, end);
+        n.old_end = end;
+        if crosses_boundary {
+            // Restore a card-aligned nursery and its JIT bump pointer.
+            self.place_nursery(self.space_end());
+        }
+        Ok(Some(at))
     }
 
     /// A swept heap grew: its top run extends to the new capacity.
@@ -1662,7 +1678,7 @@ impl MarkCompactHeap {
             self.heap_slice_mut()[young_start as usize..young_end as usize].fill(POISON);
         }
         self.set_bump_ptr(young_start);
-        self.place_nursery();
+        self.place_nursery(capacity);
         if self.nursery.as_deref().unwrap().pretenure && self.sweep_policy.incremental_min_live != u32::MAX {
             self.stop_nursery_in_place();
         }
@@ -3003,15 +3019,9 @@ unsafe impl GcHeap for MarkCompactHeap {
                 None => self.allocate_swept(size)?,
             },
             None => self.allocate(size),
-            // Generational: large objects (and every object while the heap
-            // has no room for a nursery) go to the old space, or where it has
-            // no room, to the nursery: a heap that grew while its nursery held
-            // objects extended the nursery, not the old space.
+            // Large objects, or every object while there is no nursery.
             Some(n) if size > (self.space_end() - n.start) / LARGE_OBJECT_NURSERY_FRACTION => {
-                match self.allocate_old(size)? {
-                    Some(index) => Some(index),
-                    None => self.allocate(size),
-                }
+                self.allocate_large(size)?
             }
             Some(_) => self.allocate(size),
         };
@@ -3236,7 +3246,7 @@ unsafe impl GcHeap for MarkCompactHeap {
             && self.holes.is_none()
             && self.bump_ptr() == start
         {
-            self.place_nursery();
+            self.place_nursery(self.capacity());
         }
     }
 
@@ -4286,7 +4296,7 @@ impl MarkCompactCollection<'_, '_> {
         if self.heap.nursery.is_some() {
             // The nursery is empty: `place_nursery` puts it at the top.
             self.heap.set_bump_ptr(self.end);
-            self.heap.place_nursery();
+            self.heap.place_nursery(capacity);
         } else {
             self.heap.vmctx_data.set_active_space_end(capacity);
             self.heap.set_bump_ptr(new_end.max(ALIGN));
@@ -4450,6 +4460,70 @@ mod tests {
                 .unwrap();
             assert_eq!(crossing_start(&crossing, card).unwrap(), start, "card {card}");
         }
+    }
+
+    // Exercise the allocator's metadata without attaching object storage.
+    // Just under four cards are free in old space, followed by a four-card
+    // nursery. The first object extends one granule into card 8.
+    fn split_heap() -> MarkCompactHeap {
+        let mut heap = MarkCompactHeap::new(true, false).unwrap();
+        heap.place_nursery(16 * CARD_SIZE);
+        assert_eq!(heap.allocate_large(8 * CARD_SIZE).unwrap(), Some(ALIGN));
+        let n = heap.nursery.as_deref_mut().unwrap();
+        assert_eq!(n.start, 12 * CARD_SIZE);
+        n.cards.clear_range(0, n.old_end);
+        heap
+    }
+
+    #[test]
+    fn large_object_spans_empty_nursery_boundary() {
+        let mut heap = split_heap();
+        let at = 8 * CARD_SIZE + ALIGN;
+        let size = 4 * CARD_SIZE + ALIGN;
+        assert_eq!(heap.allocate_large(size).unwrap(), Some(at));
+        let n = heap.nursery.as_deref_mut().unwrap();
+        assert_eq!(n.old_end, at + size);
+        assert_eq!(n.start, 13 * CARD_SIZE);
+        assert_eq!(crossing_start(&n.crossing, 8).unwrap(), ALIGN);
+        for card in 9..=12 {
+            assert_eq!(crossing_start(&n.crossing, card).unwrap(), at);
+        }
+        assert_eq!(n.cards.cards(7, 14), &[0, 1, 1, 1, 1, 1, 0]);
+        assert_eq!(heap.nursery_used(), 0);
+        assert_eq!(heap.allocate(3 * CARD_SIZE), Some(13 * CARD_SIZE));
+    }
+
+    #[test]
+    fn large_object_preserves_live_nursery() {
+        let mut heap = split_heap();
+        // A normal nursery allocation still wins when it fits.
+        assert_eq!(heap.allocate_large(4 * CARD_SIZE).unwrap(), Some(12 * CARD_SIZE));
+        assert_eq!(heap.allocate_large(4 * CARD_SIZE + ALIGN).unwrap(), None);
+        assert_eq!(heap.nursery_used(), 4 * CARD_SIZE);
+        let n = heap.nursery.as_deref_mut().unwrap();
+        assert_eq!(n.old_end, 8 * CARD_SIZE + ALIGN);
+        assert_eq!(n.start, 12 * CARD_SIZE);
+        assert_eq!(n.cards.cards(8, 16), &[0; 8]);
+    }
+
+    #[test]
+    fn large_object_respects_heap_limit() {
+        let mut heap = split_heap();
+        let at = 8 * CARD_SIZE + ALIGN;
+        let remaining = heap.space_end() - at;
+        for size in [remaining + ALIGN, u32::MAX & !(ALIGN - 1)] {
+            assert_eq!(heap.allocate_large(size).unwrap(), None);
+            assert_eq!(heap.bump_ptr(), 12 * CARD_SIZE);
+            let n = heap.nursery.as_deref_mut().unwrap();
+            assert_eq!(n.old_end, at);
+            assert_eq!(n.start, 12 * CARD_SIZE);
+            assert_eq!(n.cards.cards(8, 16), &[0; 8]);
+        }
+        // An exact fit leaves no nursery and no room for a bump allocation.
+        assert_eq!(heap.allocate_large(remaining).unwrap(), Some(at));
+        assert_eq!(heap.bump_ptr(), heap.space_end());
+        assert_eq!(heap.nursery_used(), 0);
+        assert_eq!(heap.allocate(ALIGN), None);
     }
 
     #[test]
