@@ -55,6 +55,10 @@ features = [
 [features]
 all-arch = ["cranelift-codegen/all-arch"]
 host-arch = ["cranelift-codegen/host-arch"]
+x86 = ["cranelift-codegen/x86"]
+arm64 = ["cranelift-codegen/arm64"]
+riscv64 = ["cranelift-codegen/riscv64"]
+s390x = ["cranelift-codegen/s390x"]
 pulley = ["cranelift-codegen/pulley", "dep:pulley-interpreter"]
 trace-log = ["cranelift-codegen/trace-log"]
 # Offscript: pass clocks/boxed timing tokens are diagnostic, not production work.

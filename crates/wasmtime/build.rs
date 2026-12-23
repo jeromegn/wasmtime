@@ -66,9 +66,8 @@ fn main() {
     // will be used by default. That means that the pulley feature is "enabled"
     // here and the default target is pulley. Note that by enabling the feature
     // here it doesn't actually enable the Cargo feature, it just passes a cfg
-    // to rustc. That means that conditional dependencies enabled in
-    // `Cargo.toml` (or other features) by `pulley` aren't activated, which is
-    // why the `pulley` feature of this crate depends on nothing else.
+    // to rustc. The matching target dependency table in Cargo.toml must
+    // enable the same Pulley dependencies for these hosts.
     let default_target_pulley = !has_host_compiler_backend || miri;
     custom_cfg("default_target_pulley", default_target_pulley);
     if default_target_pulley {

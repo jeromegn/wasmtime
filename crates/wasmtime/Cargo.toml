@@ -21,7 +21,7 @@ wasmtime-jit-debug = { workspace = true, optional = true }
 wasmtime-jit-icache-coherence = { workspace = true, optional = true }
 wasmtime-cache = { workspace = true, optional = true }
 wasmtime-fiber = { workspace = true, optional = true }
-wasmtime-cranelift = { workspace = true, optional = true, features = ['pulley'] }
+wasmtime-cranelift = { workspace = true, optional = true }
 wasmtime-unwinder = { workspace = true, optional = true }
 wasmtime-winch = { workspace = true, optional = true }
 wasmtime-component-macro = { workspace = true, optional = true }
@@ -61,6 +61,12 @@ bytes = { workspace = true, optional = true }
 # Offscript: fast non-cryptographic hashing and byte searching for runtime paths.
 foldhash = { version = "0.2", default-features = false }
 memchr = { version = "2.7", default-features = false }
+
+# Keep this in sync with default_target_pulley in build.rs. Cargo has to
+# select the fallback dependencies before the build script sets its cfg.
+[target.'cfg(any(miri, not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "s390x", target_arch = "riscv64"))))'.dependencies]
+wasmtime-cranelift = { workspace = true, optional = true, features = ["pulley"] }
+pulley-interpreter = { workspace = true, features = ["interp"] }
 
 [target.'cfg(target_os = "windows")'.dependencies.windows-sys]
 workspace = true
@@ -143,6 +149,8 @@ default = [
   'profiling',
   'parallel-compilation',
   'cranelift',
+  'wasmtime-cranelift/pulley',
+  'pulley-interpreter/interp',
   'pooling-allocator',
   'demangle',
   'addr2line',
@@ -183,12 +191,7 @@ winch = ["dep:wasmtime-winch", "std"]
 # targets will be available. When paired with the `runtime` feature, the Pulley
 # interpreter will be built into the runtime and you can interpret WebAssembly
 # modules that have been compiled to Pulley bytecode.
-pulley = [
-  # Note that this is intentionally empty. This feature is dynamically activated
-  # in `build.rs` as well when the host platform does not have Cranelift support
-  # for example. That means that dependencies for pulley need to be already
-  # activated anyway.
-]
+pulley = ["wasmtime-cranelift?/pulley", "pulley-interpreter/interp"]
 
 # Enables support for incremental compilation cache to be enabled in `Config`.
 incremental-cache = ["std"]
@@ -223,6 +226,13 @@ pooling-allocator = [
   "runtime",
   "std",                 # not ported to no_std yet
 ]
+
+# Add individual cross-compilation targets alongside the host backend.
+# Embedders using default-features = false can select just the ISAs they ship.
+cranelift-x86 = ["cranelift", "wasmtime-cranelift/x86"]
+cranelift-arm64 = ["cranelift", "wasmtime-cranelift/arm64"]
+cranelift-riscv64 = ["cranelift", "wasmtime-cranelift/riscv64"]
+cranelift-s390x = ["cranelift", "wasmtime-cranelift/s390x"]
 
 # Enables support for all architectures in Cranelift, allowing
 # cross-compilation using the `wasmtime` crate's API, notably the
@@ -270,7 +280,6 @@ runtime = [
   "dep:memfd",
   "dep:wasmtime-versioned-export-macros",
   "dep:windows-sys",
-  "pulley-interpreter/interp",
   "dep:wasmtime-unwinder",
   "dep:async-trait",
 ]
