@@ -621,11 +621,7 @@ impl Component {
     /// [`Module::serialize`]: crate::Module::serialize
     /// [`Module`]: crate::Module
     pub fn serialize(&self) -> Result<Vec<u8>> {
-        let image = self.engine_code().image();
-        let mut v = TryVec::new();
-        v.reserve(image.len())?;
-        v.try_extend(image.iter().copied())?;
-        Ok(v.into())
+        Ok(self.engine_code().pristine_image()?)
     }
 
     /// Creates a new `VMFuncRef` with all fields filled out for the destructor
@@ -745,7 +741,7 @@ impl Component {
     /// For more information see
     /// [`Module::image_range`](crate::Module::image_range).
     pub fn image_range(&self) -> Range<*const u8> {
-        self.inner.code.image().as_ptr_range()
+        self.inner.code.image_range()
     }
 
     /// Force initialization of copy-on-write images to happen here-and-now

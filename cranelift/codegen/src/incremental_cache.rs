@@ -42,6 +42,12 @@ impl Context {
         cache_store: &mut dyn CacheKvStore,
         ctrl_plane: &mut ControlPlane,
     ) -> CompileResult<'_, (&CompiledCode, bool)> {
+        // Offscript: the key does not cover the profile. A hit would ignore
+        // it, and an insertion would give its layout to other compilations.
+        if self.func.params.block_profile.is_some() {
+            return Ok((self.compile(isa, ctrl_plane)?, false));
+        }
+
         let cache_key_hash = {
             let _tt = timing::try_incremental_cache();
 
@@ -237,5 +243,51 @@ pub fn try_finish_recompile(func: &Function, bytes: &[u8]) -> Result<CompiledCod
             }
         }
         Err(err) => Err(RecompileError::Deserialize(err)),
+    }
+}
+
+#[cfg(all(test, feature = "x86"))]
+mod tests {
+    use super::*;
+    use crate::cursor::{Cursor, FuncCursor};
+    use crate::ir::InstBuilder;
+    use crate::{isa, settings};
+
+    #[derive(Default)]
+    struct Store(std::collections::HashMap<Vec<u8>, Vec<u8>>);
+
+    impl CacheKvStore for Store {
+        fn get(&self, key: &[u8]) -> Option<Cow<'_, [u8]>> {
+            self.0.get(key).map(|value| Cow::Borrowed(&value[..]))
+        }
+        fn insert(&mut self, key: &[u8], val: Vec<u8>) {
+            self.0.insert(key.to_vec(), val);
+        }
+    }
+
+    #[test]
+    fn functions_with_a_block_profile_do_not_use_the_cache() {
+        let isa = isa::lookup("x86_64".parse().unwrap())
+            .unwrap()
+            .finish(settings::Flags::new(settings::builder()))
+            .unwrap();
+        let mut store = Store::default();
+        let mut hit = |profile| {
+            let mut func = Function::new();
+            func.params.block_profile = profile;
+            let block = func.dfg.make_block();
+            let mut pos = FuncCursor::new(&mut func);
+            pos.insert_block(block);
+            pos.ins().return_(&[]);
+            let mut context = Context::for_function(func);
+            let result = context.compile_with_cache(&*isa, &mut store, &mut Default::default());
+            let hit = result.ok().unwrap().1;
+            (hit, store.0.len())
+        };
+        let profile = || Some(crate::BlockProfile::new(0, alloc::sync::Arc::from([1_u32]), 0..1));
+        assert_eq!(hit(profile()), (false, 0));
+        assert_eq!(hit(None), (false, 1));
+        assert_eq!(hit(profile()), (false, 1));
+        assert_eq!(hit(None), (true, 1));
     }
 }

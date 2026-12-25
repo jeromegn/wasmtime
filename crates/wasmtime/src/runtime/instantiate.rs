@@ -68,7 +68,11 @@ impl CompiledModule {
         // TODO-Bug?: "code_memory" is not exclusive for this module in the case of components,
         // so we may be registering the same code range multiple times here.
 
-        profiler.register_module(self.engine_code.image(), &|addr| {
+        // SAFETY: this code cannot run yet. The `Module` being built, and any
+        // component containing it, is not available to instantiate until every
+        // module that shares the image is registered.
+        let image = unsafe { self.engine_code.image_before_execution() };
+        profiler.register_module(image, &|addr| {
             let idx = self.func_by_text_offset(addr)?;
             let idx = self.module.func_index(idx);
             let name = self.func_name(idx)?;

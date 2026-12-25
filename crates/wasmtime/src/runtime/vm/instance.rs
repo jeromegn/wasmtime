@@ -99,6 +99,9 @@ pub struct Instance {
     /// Wasm module entities, the compiled JIT code, metadata about
     /// functions, lazy initialization state, etc.
     //
+    // Offscript: the one exception is `offscript_replace_module`, whose caller
+    // excludes the borrows described next.
+    //
     // SAFETY: this field cannot be overwritten after an instance is created. It
     // must contain this exact same value for the entire lifetime of this
     // instance. This enables borrowing the info's `Module` and this instance at
@@ -459,6 +462,84 @@ impl Instance {
     pub(crate) fn vmctx_range(&self) -> core::ops::Range<usize> {
         let start = self.vmctx().as_ptr() as usize;
         start..start + self.offsets().size_of_vmctx() as usize
+    }
+
+    /// Offscript: does this instance import a function that `vmctx` defines, or
+    /// one whose code address is in `text`? An import is a copy of the target's
+    /// `VMFuncRef`. For a host function its `wasm_call` is a trampoline in some
+    /// module, and the `vmctx` says nothing about which one. `InstancePre`
+    /// takes it from the module it instantiates, and importing a re-export of
+    /// that function copies the same address again.
+    #[cfg(feature = "gc")]
+    pub(crate) fn offscript_imports_code(
+        &self,
+        vmctx: &core::ops::Range<usize>,
+        text: &core::ops::Range<usize>,
+    ) -> bool {
+        (0..self.env_module().num_imported_funcs).any(|index| {
+            let import = self.imported_function(FuncIndex::from_u32(index as u32));
+            vmctx.contains(&(import.vmctx.as_ptr() as usize))
+                || text.contains(&(import.wasm_call.as_ptr() as usize))
+                || text.contains(&(import.array_call.as_ptr() as usize))
+        })
+    }
+
+    /// Offscript: run `module`'s code in this instance from the next call on.
+    /// Globals, imports, evaluated element segments, dropped data segments and
+    /// every `VMFuncRef` address stay.
+    /// Returns the previous module, whose code the caller may still need.
+    ///
+    /// # Safety
+    ///
+    /// `registry` must hold `module`, compiled from the same Wasm with the
+    /// same engine as the current one, and it must stay registered as long as
+    /// this instance. Both must have the same `VMContext` layout and
+    /// `runtime_data` ranges. No borrow of this instance's module may be live, and no
+    /// Wasm frame may have read a code address from this instance.
+    #[cfg(feature = "gc")]
+    pub(crate) unsafe fn offscript_replace_module(
+        mut self: Pin<&mut Self>,
+        registry: &ModuleRegistry,
+        module: &crate::Module,
+    ) -> ModuleRuntimeInfo {
+        // SAFETY: nothing pinned moves, and the caller has excluded the
+        // borrows that `runtime_info` otherwise stays unchanged for.
+        let old = mem::replace(
+            &mut unsafe { self.as_mut().get_unchecked_mut() }.runtime_info,
+            ModuleRuntimeInfo::Module(module.clone()),
+        );
+        // The old module owns the type array that the vmctx points to.
+        // SAFETY: the field is valid and typed as in `initialize_vmctx`.
+        unsafe {
+            let types = NonNull::from(self.runtime_info.type_ids());
+            self.type_ids_array().write(types.cast().into());
+        }
+        // Data segments point into the old module's image. Keep the lengths:
+        // `data.drop` stores a zero there. A null base is a segment that
+        // `initialize_vmctx` retired, so it stays null.
+        for index in module.env_module().runtime_data.keys() {
+            let offset = self.offsets().runtime_data_bases().at(index);
+            // SAFETY: the field is in this vmctx, and is a null or valid
+            // pointer as `initialize_vmctx` wrote it.
+            unsafe {
+                let base = self.vmctx_plus_offset_raw::<usize>(offset);
+                if base.read() != 0 {
+                    let data = NonNull::from(self.runtime_data(index)).cast::<u8>();
+                    base.cast::<VmPtr<u8>>().write(VmPtr::from(data));
+                }
+            }
+        }
+        // Rewrite each `VMFuncRef` where it is. Tables, GC objects and host
+        // `Func`s keep pointing at it.
+        for index in 0..module.env_module().num_defined_funcs() {
+            let index = DefinedFuncIndex::from_u32(index as u32);
+            let env = module.env_module();
+            if env.functions[env.func_index(index)].is_escaping() {
+                self.as_mut().initialize_defined_funcref(registry, index);
+            }
+        }
+        self.as_mut().get_start_func_ref(registry);
+        old
     }
 
     pub(crate) fn offscript_allocation_bytes(&self) -> usize {

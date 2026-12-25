@@ -12,6 +12,8 @@ pub enum KnownSymbol {
     /// TLS index symbol for the current thread.
     /// Used in COFF/PE file formats.
     CoffTlsIndex,
+    /// Offscript: this function's first machine-block counter.
+    BlockCounters,
 }
 
 impl fmt::Display for KnownSymbol {
@@ -27,6 +29,7 @@ impl FromStr for KnownSymbol {
         match s {
             "ElfGlobalOffsetTable" => Ok(Self::ElfGlobalOffsetTable),
             "CoffTlsIndex" => Ok(Self::CoffTlsIndex),
+            "BlockCounters" => Ok(Self::BlockCounters),
             _ => Err(()),
         }
     }

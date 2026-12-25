@@ -21,6 +21,7 @@ pub mod graphs;
 pub mod prelude;
 
 mod address_map;
+mod block_counters;
 mod frame_table;
 #[macro_use]
 mod builtin;
@@ -54,6 +55,7 @@ mod wasm_error;
 
 pub use self::ext::*;
 pub use crate::address_map::*;
+pub use crate::block_counters::*;
 pub use crate::builtin::*;
 pub use crate::demangling::*;
 pub use crate::frame_table::*;

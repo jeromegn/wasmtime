@@ -36,6 +36,7 @@ mod bug;
 #[macro_use]
 pub(crate) mod func;
 
+mod block_counters;
 pub(crate) mod code;
 pub(crate) mod code_memory;
 #[cfg(feature = "debug")]
@@ -92,6 +93,7 @@ cfg_select! {
 
 #[cfg(feature = "gc")]
 pub mod offscript;
+pub use block_counters::{BlockCounters, FunctionBlockCounters};
 pub use bug::WasmtimeBug;
 pub(crate) use bug::{bail_bug, bug};
 pub use code_memory::CodeMemory;

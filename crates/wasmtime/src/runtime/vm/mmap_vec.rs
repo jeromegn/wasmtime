@@ -257,6 +257,55 @@ impl MmapVec {
         }
     }
 
+    /// Returns the address of the first byte.
+    ///
+    /// Unlike the slice method of the same name this never forms a reference
+    /// to the contents, so the pointer may be used to access bytes that change.
+    #[inline]
+    pub fn as_ptr(&self) -> *const u8 {
+        match self {
+            #[cfg(not(has_virtual_memory))]
+            MmapVec::Alloc { base, .. } => base.as_ptr(),
+            MmapVec::ExternallyOwned { memory } => memory.as_ptr().cast::<u8>(),
+            #[cfg(has_virtual_memory)]
+            MmapVec::Mmap { mmap, .. } => mmap.as_ptr(),
+        }
+    }
+
+    /// Returns the length in bytes, without forming a reference to the
+    /// contents.
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            #[cfg(not(has_virtual_memory))]
+            MmapVec::Alloc { layout, .. } => layout.size(),
+            MmapVec::ExternallyOwned { memory } => memory.len(),
+            #[cfg(has_virtual_memory)]
+            MmapVec::Mmap { len, .. } => *len,
+        }
+    }
+
+    /// Views only `range`. Dereferencing instead asserts that the whole image
+    /// is immutable, even if the result is narrowed afterwards.
+    ///
+    /// # Safety
+    ///
+    /// Nothing may write to `range` while the slice is alive.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `range` is out of bounds.
+    #[inline]
+    pub unsafe fn slice(&self, range: Range<usize>) -> &[u8] {
+        assert!(range.start <= range.end);
+        assert!(range.end <= self.len());
+        // SAFETY: in bounds of memory that is initialized and readable for as
+        // long as `self`; the caller rules out writes.
+        unsafe {
+            core::slice::from_raw_parts(self.as_ptr().add(range.start), range.end - range.start)
+        }
+    }
+
     /// Returns the bounds, in host memory, of where this mmap
     /// image resides.
     pub fn image_range(&self) -> Range<*const u8> {
@@ -375,6 +424,23 @@ mod tests {
         assert!(mmap.get(10).is_none());
         assert_eq!(mmap[0], 1);
         assert_eq!(mmap[2], 3);
+    }
+
+    /// Run under Miri to check aliasing.
+    #[test]
+    fn slices_allow_writes_elsewhere() {
+        use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+        let mmap = MmapVec::with_capacity_and_alignment(16, 4).unwrap();
+        let before = unsafe { mmap.slice(0..4) };
+        let after = unsafe { mmap.slice(8..16) };
+        // SAFETY: aligned, in bounds and outside both slices.
+        let counter = unsafe { &*mmap.as_ptr().add(4).cast::<AtomicU32>() };
+        counter.fetch_add(7, Relaxed);
+        assert_eq!(mmap.image_range().start, before.as_ptr());
+        assert_eq!(before, &[0; 4]);
+        assert_eq!(after, &[0; 8]);
+        assert_eq!(counter.load(Relaxed), 7);
     }
 
     #[test]

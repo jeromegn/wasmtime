@@ -30,7 +30,7 @@ use crate::{Instance, Result, StorageType, StructType, Table, ValType};
 use alloc::vec::Vec;
 use core::ops::{ControlFlow, Range};
 use smallvec::SmallVec;
-use wasmtime_environ::VMSharedTypeIndex;
+use wasmtime_environ::{FuncKey, VMSharedTypeIndex};
 
 struct Candidate {
     id: crate::store::InstanceId,
@@ -406,5 +406,155 @@ impl StoreOpaque {
             if !still_instantiated {self.modules.unregister_module(module);}
         }
         Ok(candidates.iter().map(|c| !c.keep).collect())
+    }
+
+    /// See `crate::offscript::replace_instance_module`.
+    pub(crate) unsafe fn offscript_replace_instance_module(
+        &mut self,
+        instance: Instance,
+        module: &crate::Module,
+    ) -> Result<bool> {
+        instance.id.assert_belongs_to(self.id());
+        ensure!(
+            crate::Engine::same(self.engine(), module.engine()),
+            "replacement module from another engine"
+        );
+        #[cfg(feature = "stack-switching")]
+        self.trim_owned_continuations();
+        let id = instance.id.instance();
+        let StoreInstanceKind::Real { module_id: old_id } = self.instances[id].kind else {
+            bail!("instance has no module");
+        };
+        let old = self
+            .modules
+            .module_by_id(old_id)
+            .context("instance without a registered module")?
+            .clone();
+        if old.id() == module.id() {
+            return Ok(true);
+        }
+
+        // Catch a wrong module. Equal Wasm is still the caller's promise.
+        let (a, b) = (old.env_module(), module.env_module());
+        let same = a.module_index == b.module_index
+            && old.offsets().size_of_vmctx() == module.offsets().size_of_vmctx()
+            && old.signatures().as_module_map().values().as_slice()
+                == module.signatures().as_module_map().values().as_slice()
+            && old.types().offscript_author_gc == module.types().offscript_author_gc
+            // Data segments are ranges of `wasm_data`.
+            && old.engine_code().wasm_data() == module.engine_code().wasm_data()
+            && a.runtime_data.values().eq(b.runtime_data.values())
+            && a.passive_elements.values().eq(b.passive_elements.values())
+            && core::mem::discriminant(&a.startup) == core::mem::discriminant(&b.startup)
+            && a.num_imported_funcs == b.num_imported_funcs
+            && a.num_imported_tables == b.num_imported_tables
+            && a.num_imported_memories == b.num_imported_memories
+            && a.num_imported_globals == b.num_imported_globals
+            && a.num_imported_tags == b.num_imported_tags
+            && a.tables.len() == b.tables.len()
+            && a.memories.len() == b.memories.len()
+            && a.tags.len() == b.tags.len()
+            && a.globals.values().eq(b.globals.values())
+            && a.functions.len() == b.functions.len()
+            && a.functions.values().zip(b.functions.values()).all(|(a, b)| {
+                a.signature.unwrap_engine_type_index() == b.signature.unwrap_engine_type_index()
+                    && a.func_ref == b.func_ref
+                    && a.non_collecting == b.non_collecting
+                    && a.bounded_entry == b.bounded_entry
+            })
+            // The host can call the same functions.
+            && a.defined_func_indices().all(|index| {
+                let key = FuncKey::ArrayToWasmTrampoline(a.module_index, index);
+                old.compiled_module().try_function_range(key).is_some()
+                    == module.compiled_module().try_function_range(key).is_some()
+            });
+        ensure!(same, "replacement module does not match its instance");
+        // As for release: what else a memory, table or tag needs is unproven.
+        if a.num_defined_memories() > 0 || a.num_defined_tables() > 0 || a.num_defined_tags() > 0 {
+            return Ok(false);
+        }
+        // A component keeps addresses into its image in places not checked
+        // here, and an adapter's identity is its code.
+        if [&old, module]
+            .iter()
+            .any(|module| module.engine_code().offscript_is_component())
+        {
+            return Ok(false);
+        }
+        #[cfg(feature = "stack-switching")]
+        if [&old, module]
+            .iter()
+            .any(|module| module.is_private_continuation_adapter())
+        {
+            return Ok(false);
+        }
+
+        // Compiled code treats `VMFuncRef::wasm_call` as read-only, so any
+        // frame, in any module, may hold an address across a call. Require an
+        // empty stack and no suspended one.
+        let mut busy = false;
+        Backtrace::trace(self, |_| {
+            busy = true;
+            ControlFlow::Break(())
+        });
+        #[cfg(feature = "stack-switching")]
+        {
+            busy |= self.continuations.iter().any(|continuation| {
+                continuation.common_stack_information.state == crate::vm::VMStackState::Suspended
+            });
+        }
+        let Some(code) = self.modules.store_code(old.engine_code()) else {
+            bail!("instance without registered code");
+        };
+        let text = code.text().as_ptr() as usize..code.text().as_ptr() as usize + code.text().len();
+        // Guest debugging runs a private copy of the code, while trampolines
+        // stay in the original, and it keys breakpoints by module.
+        if old.engine_code().text().as_ptr() as usize != text.start {
+            return Ok(false);
+        }
+        // These marks are set on a module's code after it is compiled.
+        busy |= old.engine_code().offscript_has_trap_marks()
+            || module.engine_code().offscript_has_trap_marks();
+        // Imports are copies of a function's code addresses. Look at every
+        // instance: this one's own imports can use its own trampolines.
+        let vmctx = self.instance(id).vmctx_range();
+        busy |= self
+            .instances
+            .iter()
+            .any(|(_, instance)| instance.handle.get().offscript_imports_code(&vmctx, &text));
+        // Host functions can borrow a trampoline from the old code.
+        busy |= self.func_refs.uses_code(text.clone());
+        #[cfg(feature = "stack-switching")]
+        {
+            busy |= self.owned_continuation_keeps_code(&text);
+        }
+        if busy {
+            return Ok(false);
+        }
+        if let Some(gc) = self.optional_gc_store_mut() {
+            if !gc.gc_heap.forget_trace_infos() {
+                return Ok(false);
+            }
+        }
+
+        let (modules, engine, breakpoints) = self.modules_and_engine_and_breakpoints_mut();
+        let new_id = modules.register_module(module, engine, breakpoints)?;
+        // Nothing below fails.
+        // SAFETY: the module matches, is registered, and nothing runs.
+        let previous = unsafe {
+            self.instances[id]
+                .handle
+                .get_mut()
+                .offscript_replace_module(&self.modules, module)
+        };
+        self.instances[id].kind = StoreInstanceKind::Real { module_id: new_id };
+        drop(previous);
+        let still_used = self.instances.iter().any(|(_, instance)| {
+            matches!(instance.kind, StoreInstanceKind::Real { module_id } if module_id == old_id)
+        });
+        if !still_used {
+            self.modules.unregister_module(old_id);
+        }
+        Ok(true)
     }
 }

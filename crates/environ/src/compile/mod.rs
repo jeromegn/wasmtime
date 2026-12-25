@@ -16,6 +16,7 @@ use std::path;
 use std::sync::Arc;
 
 mod address_map;
+mod block_profiles;
 mod frame_table;
 mod module_artifacts;
 mod module_environ;
@@ -24,6 +25,7 @@ mod stack_maps;
 mod trap_encoding;
 
 pub use self::address_map::*;
+pub use self::block_profiles::*;
 pub use self::frame_table::*;
 pub use self::module_artifacts::*;
 pub use self::module_environ::*;
@@ -367,12 +369,15 @@ pub trait Compiler: Send + Sync {
     ///
     /// The return value is an index within `funcs` that the relocation points
     /// to.
+    ///
+    /// The second result is the size of the linked native text, including
+    /// veneers and alignment, before any counter pages are appended.
     fn append_code(
         &self,
         obj: &mut Object<'static>,
         funcs: &[(String, FuncKey, Box<dyn Any + Send + Sync>)],
         resolve_reloc: &dyn Fn(usize, FuncKey) -> usize,
-    ) -> Result<Vec<(Option<SymbolId>, FunctionLoc)>>;
+    ) -> Result<(Vec<(Option<SymbolId>, FunctionLoc)>, usize)>;
 
     /// Creates a new `Object` file which is used to build the results of a
     /// compilation into.

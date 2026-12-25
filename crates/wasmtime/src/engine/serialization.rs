@@ -212,9 +212,16 @@ impl Metadata<'_> {
     #[cfg(any(feature = "cranelift", feature = "winch"))]
     pub fn new(engine: &Engine) -> Result<Metadata<'static>> {
         let compiler = engine.compiler_metadata().ok_or_else(|| format_err!("Engine was not configured with a compiler"))?;
+        // Offscript: leave the counter setting out while it is off, as in
+        // artifacts from before it existed. Older runtimes reject any setting
+        // they do not know, whatever its value.
+        let mut shared_flags = compiler.flags().to_vec();
+        shared_flags.retain(|(name, value)| {
+            *name != "enable_block_counters" || *value != FlagValue::Bool(false)
+        });
         Ok(Metadata {
             target: compiler.triple().to_string().into(),
-            shared_flags: compiler.flags().to_vec().into(),
+            shared_flags: shared_flags.into(),
             isa_flags: compiler.isa_flags().to_vec().into(),
             tunables: engine.tunables().clone(),
             features: engine.features().bits(),

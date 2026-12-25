@@ -744,6 +744,20 @@ impl EmitInfo {
 }
 
 impl MachInstEmit for Inst {
+    fn emit_block_counter(sink: &mut MachBuffer<Inst>, slot: u32) -> bool {
+        // x16 and x17 are never allocated, and only live within one `Inst`.
+        let name = ir::ExternalName::KnownSymbol(ir::KnownSymbol::BlockCounters);
+        let addend = i64::from(slot) * 4;
+        sink.add_reloc(Reloc::Aarch64AdrPrelPgHi21, &name, addend);
+        sink.put4(0x9000_0010); // adrp x16, counter
+        sink.add_reloc(Reloc::Aarch64AddAbsLo12Nc, &name, addend);
+        sink.put4(0x9100_0210); // add x16, x16, :lo12:counter
+        sink.put4(0xb940_0211); // ldr w17, [x16]
+        sink.put4(0x1100_0631); // add w17, w17, #1
+        sink.put4(0xb900_0211); // str w17, [x16]
+        true
+    }
+
     type State = EmitState;
     type Info = EmitInfo;
 

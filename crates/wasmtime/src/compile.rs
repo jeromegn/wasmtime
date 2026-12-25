@@ -65,6 +65,7 @@ pub(crate) fn build_module_artifacts<T: FinishedObject>(
     quick: bool,
     code_limit:Option<(usize,usize)>,
     author_gc: bool,
+    block_profiles: Option<std::sync::Arc<wasmtime_environ::BlockProfiles>>,
     #[cfg(feature = "stack-switching")]
     owned_continuations: bool,
 ) -> Result<(
@@ -183,6 +184,7 @@ pub(crate) fn build_module_artifacts<T: FinishedObject>(
     }
     prepare_translation(engine, compiler, &mut translation, &mut types);
     translation.pretranslation_inlining = code_limit.is_none() && !quick && tunables.inlining != Inlining::No;
+    translation.block_profiles = block_profiles;
     let functions = mem::take(&mut translation.function_body_inputs);
 
     let host_entries = engine.config().host_entries_for_exports_only;
@@ -1640,7 +1642,7 @@ impl FunctionIndices {
         // `symbol_ids_and_locs[i]` is the symbol ID and function location of
         // `compiled_funcs[i]`.
         let tunables = engine.tunables();
-        let symbol_ids_and_locs = compiler.append_code(
+        let (symbol_ids_and_locs, native_len) = compiler.append_code(
             &mut obj,
             &compiled_funcs,
             &|_caller_index: usize, callee: FuncKey| {
@@ -1650,9 +1652,8 @@ impl FunctionIndices {
             },
         )?;
 
-        if let Some(limit)=code_limit {
-            let text=obj.section_id(object::write::StandardSection::Text);
-            ensure!(obj.section(text).data().len()<=limit,"WebAssembly native text limit exceeded");
+        if let Some(limit) = code_limit {
+            ensure!(native_len <= limit, "WebAssembly native text limit exceeded");
         }
         // If requested, generate and add DWARF information.
         if tunables.debug_native {

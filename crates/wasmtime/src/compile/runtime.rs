@@ -5,9 +5,73 @@ use crate::runtime::vm::MmapVec;
 use crate::{CodeBuilder, CodeMemory, Engine, Module};
 use object::write::WritableBuffer;
 use std::sync::Arc;
-use wasmtime_environ::{FinishedObject, ObjectBuilder};
+use wasmtime_environ::{
+    BlockProfiles, DefinedFuncIndex, FinishedObject, FuncKey, ObjectBuilder,
+};
 
 impl<'a> CodeBuilder<'a> {
+    /// Offscript: order the machine blocks of each function by how often they
+    /// ran in `measured`, a module compiled from the same Wasm with the
+    /// Cranelift setting `enable_block_counters`.
+    ///
+    /// This copies the counters now, and the compilation drops the copy.
+    /// Nothing but the order of blocks depends on them: a function that did
+    /// not run, or whose machine-block graph differs from the measured one,
+    /// keeps the ordinary order. For counts to apply, all other settings that
+    /// affect code must match, including [`CodeBuilder::offscript_quick`] and
+    /// [`CodeBuilder::offscript_code_limit`], which disable inlining.
+    ///
+    /// Compiling with a layout does not use the module cache. Components are
+    /// not supported.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `measured` has no block counters.
+    pub fn offscript_block_layout(&mut self, measured: &Module) -> Result<&mut Self> {
+        let counters = measured
+            .offscript_block_counters()
+            .ok_or_else(|| format_err!("the measured module has no block counters"))?;
+        // The counters can cover a whole component; find this module's.
+        let module = measured.env_module().module_index;
+        let (namespace, _) =
+            FuncKey::DefinedWasmFunction(module, DefinedFuncIndex::from_u32(0)).into_raw_parts();
+        let functions = counters
+            .functions()
+            .filter(|function| function.key.0 == namespace)
+            .map(|function| {
+                let index = DefinedFuncIndex::from_u32(function.key.1);
+                (index, function.fingerprint, function.counts())
+            });
+        self.block_profiles = Some(Arc::new(BlockProfiles::new(functions)));
+        Ok(self)
+    }
+
+    /// Seed a shared runtime from counts collected at build time: for each
+    /// function its defined index, graph fingerprint and counters in slot
+    /// order, as `FunctionBlockCounters` gives them for the namespace
+    /// `Module::offscript_wasm_namespace`. Functions whose control-flow graphs
+    /// differ keep their ordinary layout. This replaces an earlier layout.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an index is reserved or occurs twice.
+    pub fn offscript_seed_layout(
+        &mut self,
+        mut feedback: Vec<(u32, u64, Vec<u32>)>,
+    ) -> Result<&mut Self> {
+        feedback.sort_unstable_by_key(|(index, ..)| *index);
+        ensure!(
+            feedback.last().is_none_or(|(index, ..)| *index != u32::MAX)
+                && feedback.windows(2).all(|pair| pair[0].0 != pair[1].0),
+            "malformed block layout feedback"
+        );
+        let functions = feedback.into_iter().map(|(index, fingerprint, counts)| {
+            (DefinedFuncIndex::from_u32(index), fingerprint, counts)
+        });
+        self.block_profiles = Some(Arc::new(BlockProfiles::new(functions)));
+        Ok(self)
+    }
+
     fn compile_cached<T, S>(
         &self,
         build_artifacts: fn(
@@ -70,7 +134,7 @@ impl<'a> CodeBuilder<'a> {
                         },
                         // Implementation of how to serialize artifacts
                         |(_engine, _, _wasm, _, _, _, _), (code, _info_and_types)| {
-                            Some(code.mmap().to_vec())
+                            code.pristine_image().ok()
                         },
                         // Cache hit, deserialize the provided artifacts
                         |(engine, _, wasm, _, _, _, _), serialized_bytes| {
@@ -124,28 +188,72 @@ impl<'a> CodeBuilder<'a> {
         );
 
         let custom_alignment = self.custom_alignment();
-        if let Some(limit)=self.code_limit {
-            let wasm=self.get_wasm()?;
-            let dwarf=self.get_dwarf_package();
-            let (mmap,info)=super::build_module_artifacts::<MmapVecWrapper>(self.engine,&wasm,dwarf.as_deref(),&custom_alignment,self.quick,Some(limit),self.author_gc,#[cfg(feature = "stack-switching")] self.owned_continuations)?;
-            let code=publish_mmap(self.engine,mmap.0)?;
-            let module = Module::from_parts(self.engine,code,info)?;
+        ensure!(
+            !self.author_gc || self.code_limit.is_some(),
+            "author GC requires bounded compilation"
+        );
+        // Neither an explicit code limit nor a block profile forms part of
+        // the normal module cache key. Both require a fresh compilation.
+        if self.code_limit.is_some() || self.block_profiles.is_some() {
+            self.engine
+                .check_compatible_with_native_host()
+                .context("compilation settings are not compatible with the native host")?;
+            let wasm = self.get_wasm()?;
+            let (mmap, info) = super::build_module_artifacts::<MmapVecWrapper>(
+                self.engine,
+                &wasm,
+                self.get_dwarf_package(),
+                &custom_alignment,
+                self.quick,
+                self.code_limit,
+                self.author_gc,
+                self.block_profiles.clone(),
+                #[cfg(feature = "stack-switching")]
+                self.owned_continuations,
+            )?;
+            let code = publish_mmap(self.engine, mmap.0)?;
+            let module = Module::from_parts(self.engine, code, info)?;
             #[cfg(feature = "stack-switching")]
-            let module = if self.owned_continuations { module.private_continuation_adapter()? } else { module };
+            let module = if self.owned_continuations {
+                module.private_continuation_adapter()?
+            } else {
+                module
+            };
             return Ok(module);
         }
-        ensure!(!self.author_gc,"author GC requires bounded compilation");
         // Offscript: `CodeBuilder::offscript_quick`, through the build
         // function, which cannot capture it.
         let build: fn(&Engine, &[u8], Option<&[u8]>, Option<&str>, &_) -> _ = if self.quick {
             |engine, wasm, dwarf, unsafe_intrinsics_import, state| {
                 assert!(unsafe_intrinsics_import.is_none());
-                super::build_module_artifacts(engine, wasm, dwarf, state, true, None, false, #[cfg(feature = "stack-switching")] false)
+                super::build_module_artifacts(
+                    engine,
+                    wasm,
+                    dwarf,
+                    state,
+                    true,
+                    None,
+                    false,
+                    None,
+                    #[cfg(feature = "stack-switching")]
+                    false,
+                )
             }
         } else {
             |engine, wasm, dwarf, unsafe_intrinsics_import, state| {
                 assert!(unsafe_intrinsics_import.is_none());
-                super::build_module_artifacts(engine, wasm, dwarf, state, false, None, false, #[cfg(feature = "stack-switching")] false)
+                super::build_module_artifacts(
+                    engine,
+                    wasm,
+                    dwarf,
+                    state,
+                    false,
+                    None,
+                    false,
+                    None,
+                    #[cfg(feature = "stack-switching")]
+                    false,
+                )
             }
         };
         let (code, info_and_types) = self.compile_cached(build, &custom_alignment)?;
@@ -156,6 +264,7 @@ impl<'a> CodeBuilder<'a> {
     /// [`Component`] instead of a module.
     #[cfg(feature = "component-model")]
     pub fn compile_component(&self) -> Result<Component> {
+        ensure!(self.block_profiles.is_none(), "only modules support a block layout");
         let custom_alignment = self.custom_alignment();
         let (code, artifacts) = self.compile_cached(
             |engine, wasm, dwarf, unsafe_intrinsics_import, state| {

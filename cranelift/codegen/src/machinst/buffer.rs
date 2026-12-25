@@ -437,6 +437,8 @@ pub struct MachBufferInner {
     /// containing a function body, this allows interpretation of
     /// runtime state given a view of an active stack frame.
     pub(crate) frame_layout: Option<MachBufferFrameLayout>,
+    /// Offscript: this function's block counters, if it was compiled with any.
+    pub(crate) block_counters: Option<crate::BlockCounterInfo>,
     /// Any source location mappings referring to this code.
     pub(crate) srclocs: SmallVec<[MachSrcLoc; 64]>,
     /// The required alignment of this buffer.
@@ -569,6 +571,7 @@ impl<I: VCodeInst> MachBuffer<I> {
             user_stack_maps: SmallVec::new(),
             unwind_info: SmallVec::new(),
             frame_layout: None,
+            block_counters: None,
             srclocs: SmallVec::new(),
             min_alignment: I::function_alignment().minimum,
         });
@@ -2158,6 +2161,11 @@ impl MachBufferFinalized {
                 exception_handlers: &self.exception_handlers[handler_range],
             }
         })
+    }
+
+    /// Offscript: this function's block counters, if it was compiled with any.
+    pub fn block_counters(&self) -> Option<crate::BlockCounterInfo> {
+        self.block_counters
     }
 
     /// Get the frame layout, if known.

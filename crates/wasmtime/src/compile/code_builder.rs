@@ -54,6 +54,8 @@ pub struct CodeBuilder<'a> {
     #[cfg(feature = "stack-switching")]
     pub(super) owned_continuations: bool,
     pub(super) code_limit: Option<(usize,usize)>,
+    /// Offscript: see [`CodeBuilder::offscript_block_layout`].
+    pub(super) block_profiles: Option<std::sync::Arc<wasmtime_environ::BlockProfiles>>,
 
     /// A map from import name to the Wasm bytes of the associated compile-time
     /// builtin and its file path, if any.
@@ -91,6 +93,7 @@ impl<'a> CodeBuilder<'a> {
             #[cfg(feature = "stack-switching")]
             owned_continuations: false,
             code_limit:None,
+            block_profiles: None,
             #[cfg(feature = "compile-time-builtins")]
             compile_time_builtins: HashMap::default(),
         }
@@ -878,6 +881,7 @@ impl<'a> CodeBuilder<'a> {
             self.quick,
             self.code_limit,
             self.author_gc,
+            self.block_profiles.clone(),
             #[cfg(feature = "stack-switching")]
             self.owned_continuations,
         )?;
@@ -889,6 +893,7 @@ impl<'a> CodeBuilder<'a> {
     /// instead of a module.
     #[cfg(feature = "component-model")]
     pub fn compile_component_serialized(&self) -> Result<Vec<u8>> {
+        ensure!(self.block_profiles.is_none(), "only modules support a block layout");
         let wasm = self.get_wasm()?;
         let (v, _) = super::build_component_artifacts(
             self.engine,

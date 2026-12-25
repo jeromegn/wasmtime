@@ -259,6 +259,8 @@ pub mod blockorder;
 pub use blockorder::*;
 pub mod abi;
 pub use abi::*;
+pub mod block_counters;
+pub mod block_layout;
 pub mod buffer;
 pub use buffer::*;
 pub mod helpers;
@@ -561,6 +563,14 @@ pub trait MachInstEmit: MachInst {
 
     /// Emit the instruction.
     fn emit(&self, code: &mut MachBuffer<Self>, info: &Self::Info, state: &mut Self::State);
+
+    /// Offscript: emit an increment of the function's `slot`th block counter,
+    /// for the start of a block. It may change flags, which are never live
+    /// there, but no register the allocator can assign. It must be no longer
+    /// than `worst_case_size`. Returns false if the target has none.
+    fn emit_block_counter(_code: &mut MachBuffer<Self>, _slot: u32) -> bool {
+        false
+    }
 
     /// Pretty-print the instruction.
     fn pretty_print_inst(&self, state: &mut Self::State) -> String;

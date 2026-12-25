@@ -52,6 +52,7 @@ mod pooling_allocator;
 mod profiling;
 mod pulley;
 mod relocs;
+mod replace_module;
 mod stack_creator;
 mod stack_overflow;
 #[cfg(all(

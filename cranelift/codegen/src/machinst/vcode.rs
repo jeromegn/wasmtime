@@ -204,6 +204,9 @@ pub struct VCode<I: VCodeInst> {
     pub(crate) sigs: SigSet,
 
     log2_min_function_alignment: u8,
+
+    /// Offscript: counts from an earlier compilation, to order the blocks by.
+    pub(crate) block_profile: Option<crate::BlockProfile>,
 }
 
 /// The result of `VCode::emit`. Contains all information computed
@@ -651,6 +654,7 @@ impl<I: VCodeInst> VCode<I> {
             constants,
             debug_value_labels: vec![],
             log2_min_function_alignment,
+            block_profile: None,
         }
     }
 
@@ -1009,6 +1013,31 @@ impl<I: VCodeInst> VCode<I> {
             function_calls,
         )?;
 
+        // Value-label ranges and the CFG info assume today's order, so leave
+        // functions compiled with those alone.
+        let block_profile = self.block_profile.take().filter(|_| {
+            self.debug_value_labels.is_empty() && !flags.machine_code_cfg_info()
+        });
+        let block_plan = (flags.enable_block_counters() || block_profile.is_some()).then(|| {
+            crate::BlockCounterPlan::new(self.entry, self.num_blocks(), |block| {
+                self.block_succs(block)
+            })
+        });
+        if let (Some(profile), Some(plan)) = (block_profile, &block_plan) {
+            let succs = |block| self.block_succs(block);
+            let order = plan
+                .expand(profile.fingerprint(), profile.counts(), succs)
+                .and_then(|weights| {
+                    crate::machinst::block_layout::order(&final_order, self.entry, &weights, succs)
+                });
+            match order {
+                Some(order) => final_order = SmallVec::from_vec(order),
+                None => log::debug!("block profile does not apply; keeping the default order"),
+            }
+        }
+        let block_counters = block_plan.filter(|_| flags.enable_block_counters());
+        buffer.block_counters = block_counters.as_ref().map(|plan| plan.info());
+
         // Emit blocks.
         let mut cur_srcloc = None;
         let mut last_offset = None;
@@ -1122,6 +1151,28 @@ impl<I: VCodeInst> VCode<I> {
                 is_forward_edge_cfi_enabled,
             ) {
                 do_emit(&block_start, &mut disasm, &mut buffer, &mut state)?;
+            }
+
+            if let Some(slot) = block_counters.as_ref().and_then(|plan| plan.slot(block)) {
+                if want_disasm {
+                    writeln!(&mut disasm, "  ; block counter {slot}").unwrap();
+                }
+                if !I::emit_block_counter(&mut buffer, slot) {
+                    return Err(CodegenError::Unsupported(
+                        "block counters on this target".into(),
+                    ));
+                }
+                if BOUNDED && buffer.cur_offset() > code_limit {
+                    return Err(CodegenError::CodeTooLarge);
+                }
+                // As in `do_emit`.
+                let lookahead = I::worst_case_size() + I::worst_case_island_growth();
+                if buffer.island_needed(lookahead) {
+                    let jump_around = buffer.get_label();
+                    I::gen_jump(jump_around).emit(&mut buffer, &self.emit_info, &mut state);
+                    buffer.emit_island(0, state.ctrl_plane_mut());
+                    buffer.bind_label(jump_around, state.ctrl_plane_mut());
+                }
             }
 
             for inst_or_edit in regalloc.block_insts_and_edits(&self, block) {

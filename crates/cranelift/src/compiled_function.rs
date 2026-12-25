@@ -2,13 +2,23 @@ use std::ops::Range;
 
 use crate::{Relocation, mach_reloc_to_reloc, mach_trap_to_trap};
 use cranelift_codegen::{
-    MachBufferFinalized, MachBufferFrameLayout, MachSrcLoc, ValueLabelsRanges, ir,
+    MachBufferFinalized, MachBufferFrameLayout, MachReloc, MachSrcLoc, RelocTarget,
+    ValueLabelsRanges, ir,
     isa::unwind::CfaUnwindInfo, isa::unwind::UnwindInfo,
 };
 use wasmtime_environ::{
     FilePos, FrameStateSlotBuilder, InstructionAddressMap, ModulePC, PrimaryMap, TrapInformation,
     Tunables,
 };
+
+fn is_block_counter(reloc: &MachReloc) -> bool {
+    matches!(
+        reloc.target,
+        RelocTarget::ExternalName(ir::ExternalName::KnownSymbol(
+            ir::KnownSymbol::BlockCounters
+        ))
+    )
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 /// Metadata to translate from binary offsets back to the original
@@ -164,7 +174,14 @@ impl CompiledFunction {
         self.buffer
             .relocs()
             .iter()
+            .filter(|r| !is_block_counter(r))
             .map(|r| mach_reloc_to_reloc(r, &self.name_map))
+    }
+
+    /// The relocations that `relocations` leaves out: references to this
+    /// function's block counters.
+    pub fn block_counter_relocations(&self) -> impl Iterator<Item = &MachReloc> + '_ {
+        self.buffer.relocs().iter().filter(|r| is_block_counter(r))
     }
 
     /// Returns an iterator to the function's trap information.

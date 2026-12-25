@@ -30,7 +30,7 @@ pub fn compile<B: LowerBackend + TargetIsa>(
         crate::machinst::Lower::new(f, abi, emit_info, block_order, sigs, b.flags().clone())?;
 
     // Lower the IR.
-    let vcode = {
+    let mut vcode = {
         log::debug!(
             "Number of CLIF instructions to lower: {}",
             f.dfg.num_insts()
@@ -40,6 +40,7 @@ pub fn compile<B: LowerBackend + TargetIsa>(
         let _tt = timing::vcode_lower();
         lower.lower(b, ctrl_plane)?
     };
+    vcode.block_profile = f.params.block_profile.clone();
 
     log::debug!(
         "Number of lowered vcode instructions: {}",

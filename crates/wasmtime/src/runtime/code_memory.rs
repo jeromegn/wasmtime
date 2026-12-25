@@ -1,10 +1,12 @@
 //! Memory management for executable code.
 
 use crate::Engine;
+use crate::error::OutOfMemory;
 use crate::prelude::*;
 use crate::runtime::vm::MmapVec;
 use alloc::sync::Arc;
 use core::ops::Range;
+use core::sync::atomic::AtomicU32;
 use object::read::elf::SectionTable;
 use object::{LittleEndian, SectionIndex, U32};
 use object::{
@@ -12,7 +14,7 @@ use object::{
     endian::Endianness,
     read::elf::{FileHeader as _, SectionHeader as _},
 };
-use wasmtime_environ::StaticModuleIndex;
+use wasmtime_environ::{BlockCounterIndex, StaticModuleIndex};
 use wasmtime_environ::{CompiledTrap, lookup_trap_code, obj};
 use wasmtime_unwinder::ExceptionTable;
 
@@ -53,6 +55,9 @@ pub struct CodeMemory {
     wasm_dwarf: Range<usize>,
     wasm_bytecode: Range<usize>,
     wasm_bytecode_ends: Range<usize>,
+    /// Offscript: the index section, and the writable pages after `text`.
+    block_counter_index: Range<usize>,
+    block_counters: Range<usize>,
 }
 
 impl Drop for CodeMemory {
@@ -165,6 +170,7 @@ impl CodeMemory {
         let mut wasm_dwarf = 0..0;
         let mut wasm_bytecode = 0..0;
         let mut wasm_bytecode_ends = 0..0;
+        let mut block_counter_index = 0..0;
         for section_header in sections.iter() {
             let data = section_header
                 .data(endian, mmap_data)
@@ -231,6 +237,7 @@ impl CodeMemory {
                 obj::ELF_WASMTIME_DWARF => wasm_dwarf = range,
                 obj::ELF_WASMTIME_WASM_BYTECODE => wasm_bytecode = range,
                 obj::ELF_WASMTIME_WASM_BYTECODE_ENDS => wasm_bytecode_ends = range,
+                obj::ELF_WASMTIME_BLOCK_COUNTERS => block_counter_index = range,
 
                 #[cfg(feature = "debug-builtins")]
                 ".debug_info" => has_native_debug_info = true,
@@ -246,6 +253,20 @@ impl CodeMemory {
 
                 _ => bail!("unexpected section {name:?} in Wasm compilation artifact"),
             }
+        }
+
+        // From here on `text` is only the code: the counters that end the
+        // section are never executable.
+        let mut block_counters = 0..0;
+        if !block_counter_index.is_empty() {
+            block_counters = block_counter_pages(
+                engine,
+                &mmap,
+                &text,
+                &mmap[block_counter_index.clone()],
+                needs_executable,
+            )?;
+            text.end = block_counters.start;
         }
 
         // Silence unused `mut` warning.
@@ -294,32 +315,97 @@ impl CodeMemory {
             wasm_data,
             wasm_bytecode,
             wasm_bytecode_ends,
+            block_counter_index,
+            block_counters,
         })
     }
 
-    /// Returns a reference to the underlying `MmapVec` this memory owns.
+    /// Returns the underlying `MmapVec`, for its address, length and file.
+    ///
+    /// Do not dereference it to a slice: block counters may be changing.
     #[inline]
-    pub fn mmap(&self) -> &MmapVec {
+    pub(crate) fn mmap(&self) -> &MmapVec {
         &self.mmap
+    }
+
+    /// Returns one of the ranges found by `new`.
+    #[inline]
+    fn section(&self, range: &Range<usize>) -> &[u8] {
+        // SAFETY: once published, only the block counters are ever written
+        // while shared. They are not part of `text`, and other sections of an
+        // artifact are disjoint from it.
+        unsafe { self.mmap.slice(range.clone()) }
+    }
+
+    /// Returns the address range of the whole image. With block counters, do
+    /// not turn it into a slice.
+    pub(crate) fn image_range(&self) -> Range<*const u8> {
+        self.mmap.image_range()
+    }
+
+    /// Returns the whole image, block counters included.
+    ///
+    /// # Safety
+    ///
+    /// None of this code may run while the slice is alive.
+    pub(crate) unsafe fn image_before_execution(&self) -> &[u8] {
+        // SAFETY: only the code itself writes to a published image.
+        unsafe { self.mmap.slice(0..self.mmap.len()) }
+    }
+
+    /// Copies the image as it was compiled. Use this to store it: block
+    /// counters change while code runs, and are zero in every artifact.
+    pub fn pristine_image(&self) -> Result<Vec<u8>, OutOfMemory> {
+        let counters = &self.block_counters;
+        let len = self.mmap.len();
+        let mut image = Vec::new();
+        image
+            .try_reserve_exact(len)
+            .map_err(|_| OutOfMemory::new(len))?;
+        image.extend_from_slice(self.section(&(0..counters.start)));
+        image.resize(counters.end, 0);
+        image.extend_from_slice(self.section(&(counters.end..len)));
+        Ok(image)
+    }
+
+    /// Offscript: the live block counters, if this code has any.
+    pub fn block_counters(&self) -> Option<crate::BlockCounters<'_>> {
+        if self.block_counter_index.is_empty() {
+            return None;
+        }
+        let index = BlockCounterIndex::parse(self.section(&self.block_counter_index))
+            .expect("checked when loaded");
+        let len = index.text_range().expect("checked when loaded").len();
+        // SAFETY: `block_counter_pages` checked that these pages are inside
+        // the image and aligned, and they stay mapped as long as `self`. The
+        // pointer comes from the mapping, not from a shared slice, and no
+        // slice covers these pages while code can run. Compiled code only
+        // uses aligned 32-bit loads and stores here, which are indivisible on
+        // x86-64 and AArch64 and so equal to relaxed atomic ones.
+        let counts = unsafe {
+            let base = self.mmap.as_ptr().add(self.block_counters.start);
+            core::slice::from_raw_parts(base.cast::<AtomicU32>(), len / 4)
+        };
+        Some(crate::BlockCounters::new(index, counts))
     }
 
     /// Returns the contents of the text section of the ELF executable this
     /// represents.
     #[inline]
     pub fn text(&self) -> &[u8] {
-        &self.mmap[self.text.clone()]
+        self.section(&self.text)
     }
 
     /// Returns the contents of the `ELF_WASMTIME_DWARF` section.
     #[inline]
     pub fn wasm_dwarf(&self) -> &[u8] {
-        &self.mmap[self.wasm_dwarf.clone()]
+        self.section(&self.wasm_dwarf)
     }
 
     /// Returns the data in the `ELF_NAME_DATA` section.
     #[inline]
     pub fn func_name_data(&self) -> &[u8] {
-        &self.mmap[self.func_name_data.clone()]
+        self.section(&self.func_name_data)
     }
 
     /// Returns the concatenated list of all data associated with this wasm
@@ -329,55 +415,55 @@ impl CodeMemory {
     /// in a `Module` are relative to the slice returned here.
     #[inline]
     pub fn wasm_data(&self) -> &[u8] {
-        &self.mmap[self.wasm_data.clone()]
+        self.section(&self.wasm_data)
     }
 
     /// Returns the encoded address map section used to pass to
     /// `wasmtime_environ::lookup_file_pos`.
     #[inline]
     pub fn address_map_data(&self) -> &[u8] {
-        &self.mmap[self.address_map_data.clone()]
+        self.section(&self.address_map_data)
     }
 
     /// Returns the encoded stack map section used to pass to
     /// `wasmtime_environ::StackMap::lookup`.
     pub fn stack_map_data(&self) -> &[u8] {
-        &self.mmap[self.stack_map_data.clone()]
+        self.section(&self.stack_map_data)
     }
 
     /// Returns the encoded exception-tables section to pass to
     /// `wasmtime_unwinder::ExceptionTable::parse`.
     pub fn exception_tables(&self) -> &[u8] {
-        &self.mmap[self.exception_data.clone()]
+        self.section(&self.exception_data)
     }
 
     /// Returns the encoded frame-tables section to pass to
     /// `wasmtime_environ::FrameTable::parse`.
     pub fn frame_tables(&self) -> &[u8] {
-        &self.mmap[self.frame_tables_data.clone()]
+        self.section(&self.frame_tables_data)
     }
 
     /// Returns the concatenated Wasm bytecode section, or an empty slice if
     /// the artifact was not compiled with `guest-debug` enabled.
     pub fn wasm_bytecode(&self) -> &[u8] {
-        &self.mmap[self.wasm_bytecode.clone()]
+        self.section(&self.wasm_bytecode)
     }
 
     /// Returns the Wasm bytecode section end-offset array.
     pub fn wasm_bytecode_ends(&self) -> &[u8] {
-        &self.mmap[self.wasm_bytecode_ends.clone()]
+        self.section(&self.wasm_bytecode_ends)
     }
 
     /// Returns the contents of the `ELF_WASMTIME_INFO` section, or an empty
     /// slice if it wasn't found.
     #[inline]
     pub fn wasmtime_info(&self) -> &[u8] {
-        &self.mmap[self.info_data.clone()]
+        self.section(&self.info_data)
     }
 
     /// Packed module names, if emitted by this artifact version.
     pub fn module_names(&self) -> Option<&[u8]> {
-        (!self.module_names.is_empty()).then(|| &self.mmap[self.module_names.clone()])
+        (!self.module_names.is_empty()).then(|| self.section(&self.module_names))
     }
 
     /// Aligned fixed-width function locations, if emitted by this artifact version.
@@ -385,7 +471,7 @@ impl CodeMemory {
         if self.func_locs.is_empty() {
             return Ok(None);
         }
-        let bytes = &self.mmap[self.func_locs.clone()];
+        let bytes = self.section(&self.func_locs);
         ensure!(bytes.len() % 8 == 0, "invalid function location section size");
         ensure!(bytes.as_ptr().align_offset(4) == 0, "unaligned function location section");
         // FunctionLoc is repr(C), containing exactly two u32s. Every bit pattern is valid.
@@ -402,7 +488,7 @@ impl CodeMemory {
     /// slice if it wasn't found.
     #[inline]
     pub fn trap_data(&self) -> &[u8] {
-        &self.mmap[self.trap_data.clone()]
+        self.section(&self.trap_data)
     }
 
     /// Returns the Wasm bytecode section end-offset for a given core
@@ -495,6 +581,12 @@ impl CodeMemory {
                         .make_executable(self.text.clone(), self.enable_branch_protection)
                         .context("unable to make memory executable")?;
                 }
+            }
+
+            // Disjoint from the code, so nothing is writable and executable.
+            #[cfg(has_virtual_memory)]
+            if !self.block_counters.is_empty() {
+                self.mmap.make_readwrite(self.block_counters.clone())?;
             }
 
             if !self.registered {
@@ -615,7 +707,7 @@ impl CodeMemory {
         #[cfg(has_host_compiler_backend)]
         {
             let text = self.text();
-            let unwind_info = &self.mmap[self.unwind.clone()];
+            let unwind_info = self.section(&self.unwind);
             let registration = unsafe {
                 crate::runtime::vm::UnwindRegistration::new(
                     text.as_ptr(),
@@ -642,7 +734,7 @@ impl CodeMemory {
         // TODO-DebugInfo: we're copying the whole image here, which is pretty wasteful.
         // Use the existing memory by teaching code here about relocations in DWARF sections
         // and anything else necessary that is done in "create_gdbjit_image" right now.
-        let image = self.mmap().to_vec();
+        let image = self.pristine_image()?;
         let text: &[u8] = self.text();
         let bytes = crate::native_debug::create_gdbjit_image(image, (text.as_ptr(), text.len()))?;
         let reg = crate::runtime::vm::GdbJitImageRegistration::register(bytes);
@@ -669,6 +761,10 @@ impl CodeMemory {
     /// global module registry and used for trap metadata lookups.
     #[cfg(feature = "debug")]
     pub(crate) fn deep_clone(self: &Arc<Self>, engine: &Engine) -> Result<CodeMemory> {
+        ensure!(
+            self.block_counters.is_empty(),
+            "code with block counters cannot be copied for debugging"
+        );
         let mmap = self.mmap.deep_clone()?;
         let copy = Self::new(engine, mmap)?;
         use core::sync::atomic::Ordering::Relaxed;
@@ -692,6 +788,45 @@ impl CodeMemory {
             )
         }
     }
+}
+
+/// The pages of block counters at the end of `text`, once it is certain that
+/// making them writable affects nothing else.
+fn block_counter_pages(
+    engine: &Engine,
+    mmap: &MmapVec,
+    text: &Range<usize>,
+    index: &[u8],
+    needs_executable: bool,
+) -> Result<Range<usize>> {
+    ensure!(
+        engine.config().accept_block_counters,
+        "module has block counters, which this engine does not accept"
+    );
+    ensure!(
+        cfg!(has_virtual_memory)
+            && needs_executable
+            && mmap.supports_virtual_memory()
+            && engine.custom_code_memory().is_none(),
+        "block counters need native code in memory that Wasmtime manages"
+    );
+    let counters = BlockCounterIndex::parse(index)
+        .and_then(|index| index.text_range())
+        .ok_or_else(|| format_err!("malformed block counter index"))?;
+    #[cfg(has_virtual_memory)]
+    let page = crate::runtime::vm::host_page_size();
+    #[cfg(not(has_virtual_memory))]
+    let page = 1; // Refused above.
+    let start = text.start.saturating_add(counters.start);
+    ensure!(
+        !counters.is_empty()
+            && counters.start > 0
+            && counters.end <= text.len()
+            && start % page == 0
+            && text.end % page == 0,
+        "block counters are not on their own pages"
+    );
+    Ok(start..text.end)
 }
 
 fn section_name<'a>(

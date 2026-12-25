@@ -15,6 +15,7 @@
 
 use crate::{CompiledFunction, Compiler};
 use cranelift_codegen::TextSectionBuilder;
+use cranelift_codegen::binemit::Reloc;
 use cranelift_codegen::isa::unwind::{UnwindInfo, systemv};
 use cranelift_control::ControlPlane;
 use gimli::RunTimeEndian;
@@ -22,8 +23,10 @@ use gimli::write::{Address, EhFrame, EndianVec, FrameTable, Writer};
 use object::write::{Object, SectionId, StandardSegment, Symbol, SymbolId, SymbolSection};
 use object::{Architecture, SectionFlags, SectionKind, SymbolFlags, SymbolKind, SymbolScope};
 use std::ops::Range;
-use wasmtime_environ::error::Result;
-use wasmtime_environ::{Compiler as _, FuncKey, TripleExt, obj};
+use wasmtime_environ::error::{Result, bail, format_err};
+use wasmtime_environ::{
+    BlockCounterFunction, Compiler as _, FuncKey, TripleExt, encode_block_counters, obj,
+};
 
 const TEXT_SECTION_NAME: &[u8] = b".text";
 
@@ -61,6 +64,57 @@ pub struct ModuleTextBuilder<'a> {
     text: Box<dyn TextSectionBuilder>,
 
     ctrl_plane: ControlPlane,
+
+    block_counters: BlockCounterBuilder,
+}
+
+/// Offscript: the counters that will follow the code.
+#[derive(Default)]
+struct BlockCounterBuilder {
+    functions: Vec<BlockCounterFunction>,
+    counters: u32,
+    /// Offset in the text section, kind, and addend from the first counter.
+    relocs: Vec<(u64, Reloc, i64)>,
+}
+
+impl BlockCounterBuilder {
+    /// Append zeroed counters to `text` on pages of their own, and make the
+    /// code refer to them. Returns the contents of the index section.
+    fn finish(&self, text: &mut Vec<u8>, page: u64) -> Result<Vec<u8>> {
+        let page = usize::try_from(page)?;
+        let start = text.len().next_multiple_of(page);
+        let len = usize::try_from(self.counters)? * 4;
+        text.resize(start + len.next_multiple_of(page), 0);
+        for &(at, kind, addend) in &self.relocs {
+            let field = usize::try_from(at)?;
+            let field = &mut text[field..field + 4];
+            let old = u32::from_le_bytes((&*field).try_into().unwrap());
+            let target = i64::try_from(start)? + addend;
+            let new = relocate(old, kind, i64::try_from(at)?, target)?;
+            field.copy_from_slice(&new.to_le_bytes());
+        }
+        let start = u32::try_from(start)?;
+        Ok(encode_block_counters(start, self.counters, &self.functions))
+    }
+}
+
+/// Resolve one reference from `at` to `target`, both offsets in the text
+/// section, whose start is page-aligned.
+fn relocate(old: u32, kind: Reloc, at: i64, target: i64) -> Result<u32> {
+    let far = || format_err!("block counters are too far from their code");
+    Ok(match kind {
+        Reloc::X86PCRel4 => i32::try_from(target - at).map_err(|_| far())?.cast_unsigned(),
+        Reloc::Aarch64AdrPrelPgHi21 => {
+            let pages = (target >> 12) - (at >> 12);
+            if !(-(1 << 20)..1 << 20).contains(&pages) {
+                return Err(far());
+            }
+            let pages = u32::try_from(pages & 0x1f_ffff)?;
+            old | (pages & 3) << 29 | (pages >> 2) << 5
+        }
+        Reloc::Aarch64AddAbsLo12Nc => old | u32::try_from(target & 0xfff)? << 10,
+        _ => bail!("unexpected block counter relocation {kind:?}"),
+    })
 }
 
 impl<'a> ModuleTextBuilder<'a> {
@@ -101,6 +155,7 @@ impl<'a> ModuleTextBuilder<'a> {
             unwind_info: Default::default(),
             text,
             ctrl_plane: ControlPlane::default(),
+            block_counters: Default::default(),
         }
     }
 
@@ -194,6 +249,36 @@ impl<'a> ModuleTextBuilder<'a> {
         (symbol_id, off..off + body_len)
     }
 
+    /// Offscript: reserve the block counters of the function just appended at
+    /// `start`, if it has any.
+    pub fn append_block_counters(
+        &mut self,
+        key: FuncKey,
+        start: u64,
+        func: &CompiledFunction,
+    ) -> Result<()> {
+        let Some(info) = func.buffer.block_counters() else {
+            return Ok(());
+        };
+        let builder = &mut self.block_counters;
+        let first = builder.counters;
+        builder.counters = first
+            .checked_add(info.counters)
+            .ok_or_else(|| format_err!("too many block counters"))?;
+        builder.functions.push(BlockCounterFunction {
+            key: key.into_raw_parts(),
+            fingerprint: info.fingerprint,
+            first,
+            counters: info.counters,
+        });
+        for reloc in func.block_counter_relocations() {
+            let at = start + u64::from(reloc.offset);
+            let addend = i64::from(first) * 4 + reloc.addend;
+            builder.relocs.push((at, reloc.kind, addend));
+        }
+        Ok(())
+    }
+
     /// Forces "veneers" to be used for inter-function calls in the text
     /// section which means that in-bounds optimized addresses are never used.
     ///
@@ -220,11 +305,18 @@ impl<'a> ModuleTextBuilder<'a> {
     ///
     /// Note that this will also write out the unwind information sections if
     /// necessary.
-    pub fn finish(mut self, postprocess_text: impl FnOnce(&mut [u8])) {
+    pub fn finish(mut self, postprocess_text: impl FnOnce(&mut [u8])) -> Result<()> {
         // Finish up the text section now that we're done adding functions.
         let mut text = self.text.finish(&mut self.ctrl_plane);
 
         postprocess_text(&mut text[..]);
+
+        let block_counters = if self.block_counters.counters > 0 {
+            let page = text_align(self.compiler);
+            Some(self.block_counters.finish(&mut text, page)?)
+        } else {
+            None
+        };
 
         self.obj
             .section_mut(self.text_section)
@@ -233,6 +325,16 @@ impl<'a> ModuleTextBuilder<'a> {
         // Append the unwind information for all our functions, if necessary.
         self.unwind_info
             .append_section(self.compiler, self.obj, self.text_section);
+
+        if let Some(index) = block_counters {
+            let section = self.obj.add_section(
+                self.obj.segment_name(StandardSegment::Data).to_vec(),
+                obj::ELF_WASMTIME_BLOCK_COUNTERS.as_bytes().to_vec(),
+                SectionKind::ReadOnlyData,
+            );
+            self.obj.append_section_data(section, &index, 1);
+        }
+        Ok(())
     }
 }
 
@@ -591,5 +693,23 @@ impl<'a> UnwindInfoBuilder<'a> {
                 self.write_eh_pointer_data(val, eh_pe.format(), size)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod block_counter_tests {
+    use super::*;
+
+    #[test]
+    fn relocations() {
+        // The field at 0x1002 ends its instruction; the target is 0x3008.
+        let disp = relocate(0, Reloc::X86PCRel4, 0x1002, 0x3008 - 4).unwrap();
+        assert_eq!(0x1002 + 4 + disp, 0x3008);
+        assert!(relocate(0, Reloc::X86PCRel4, 0, 1 << 31).is_err());
+        // adrp x16, five pages on; add x16, x16, #8
+        let adrp = relocate(0x9000_0010, Reloc::Aarch64AdrPrelPgHi21, 0x1ffc, 0x6008).unwrap();
+        assert_eq!(adrp, 0xb000_0030);
+        let add = relocate(0x9100_0210, Reloc::Aarch64AddAbsLo12Nc, 0x2000, 0x6008).unwrap();
+        assert_eq!(add, 0x9100_2210);
     }
 }

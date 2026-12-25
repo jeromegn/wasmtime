@@ -79,6 +79,12 @@ pub struct FunctionParameters {
 
     /// Inverted mapping of `user_named_funcs`, to deduplicate internally.
     user_ext_name_to_ref: HashMap<UserExternalName, UserExternalNameRef>,
+
+    /// Offscript: block counts to lay the function out by. They are not part
+    /// of the incremental cache's key, so `Context::compile_with_cache` does
+    /// not use the cache for a function that has them.
+    #[cfg_attr(feature = "enable-serde", serde(skip))]
+    pub block_profile: Option<crate::BlockProfile>,
 }
 
 impl FunctionParameters {
@@ -88,6 +94,7 @@ impl FunctionParameters {
             base_srcloc: None,
             user_named_funcs: Default::default(),
             user_ext_name_to_ref: Default::default(),
+            block_profile: None,
         }
     }
 
@@ -142,6 +149,7 @@ impl FunctionParameters {
         self.base_srcloc = None;
         self.user_named_funcs.clear();
         self.user_ext_name_to_ref.clear();
+        self.block_profile = None;
     }
 }
 

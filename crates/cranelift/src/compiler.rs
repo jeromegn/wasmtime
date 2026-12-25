@@ -197,6 +197,13 @@ impl Compiler {
         context.func.signature = wasm_call_signature(isa, wasm_func_ty, &self.tunables);
         let (namespace, index) = key.into_raw_parts();
         context.func.name = UserFuncName::User(UserExternalName { namespace, index });
+        context.func.params.block_profile = translation
+            .block_profiles
+            .as_ref()
+            .and_then(|profiles| profiles.get(def_func_index))
+            .map(|(fingerprint, counts, range)| {
+                cranelift_codegen::BlockProfile::new(fingerprint, counts.clone(), range)
+            });
 
         if self.tunables.debug_native {
             context.func.collect_debug_info();
@@ -314,8 +321,10 @@ impl Compiler {
         // exact-module key and requires a complete native hit before inlining
         // can be skipped. Partial hits are retranslated by the caller.
         // Debug source/value labels, branch hints and instrumentation need a
-        // wider audit and retain ordinary translation.
+        // wider audit and retain ordinary translation. So do block profiles:
+        // a hit would return code without the layout.
         let Some(store) = self.cache_store.as_ref().filter(|_| self.pretranslation_enabled
+            && translation.block_profiles.is_none()
             && !self.tunables.debug_native && !self.tunables.debug_guest
             && !self.tunables.branch_hinting && !self.wmemcheck && self.clif_dir.is_none()) else {
             return self.translate_function(translation, key, input, types, symbol);
@@ -859,7 +868,7 @@ impl wasmtime_environ::Compiler for Compiler {
         obj: &mut Object<'static>,
         funcs: &[(String, FuncKey, Box<dyn Any + Send + Sync>)],
         resolve_reloc: &dyn Fn(usize, FuncKey) -> usize,
-    ) -> Result<Vec<(Option<SymbolId>, FunctionLoc)>> {
+    ) -> Result<(Vec<(Option<SymbolId>, FunctionLoc)>, usize)> {
         let _timer = Timer::new(self.profile_cache, &stats::LINK_NS);
         log::trace!(
             "appending functions to object file: {:#?}",
@@ -904,9 +913,10 @@ impl wasmtime_environ::Compiler for Compiler {
         let mut nop_units = None;
 
         let mut ret = Vec::with_capacity(funcs.len());
-        for (i, (sym, _key, func)) in funcs.iter().enumerate() {
+        for (i, (sym, key, func)) in funcs.iter().enumerate() {
             let (sym_id, range) = builder.append_func(&sym, func, |idx| resolve_reloc(i, idx));
             log::trace!("symbol id {sym_id:?} = {sym:?}");
+            builder.append_block_counters(*key, range.start, func)?;
 
             if self.tunables.generate_address_map {
                 let addr = func.address_map();
@@ -962,7 +972,9 @@ impl wasmtime_environ::Compiler for Compiler {
         // together for breakpoint metadata indexed by that PC.
         breakpoint_table.sort_by_key(|(wasm_pc, _text_range)| *wasm_pc);
 
+        let mut native_len = 0;
         builder.finish(|text| {
+            native_len = text.len();
             if !breakpoint_table.is_empty() {
                 let nop_units = nop_units.as_ref().unwrap();
                 let fill_with_nops = |mut slice: &mut [u8]| {
@@ -986,7 +998,7 @@ impl wasmtime_environ::Compiler for Compiler {
                     fill_with_nops(text);
                 }
             }
-        });
+        })?;
 
         if self.tunables.generate_address_map {
             addrs.append_to(obj);
@@ -1014,7 +1026,7 @@ impl wasmtime_environ::Compiler for Compiler {
             });
         }
 
-        Ok(ret)
+        Ok((ret, native_len))
     }
 
     fn triple(&self) -> &target_lexicon::Triple {
@@ -2095,6 +2107,8 @@ impl FunctionCompiler<'_> {
         let slow_probe_started = std::time::Instant::now();
         let compilation_result =
             compile_maybe_cached(context, isa, self.cx.incremental_cache_ctx.as_mut(), &mut compiled_key, self.compiler.profile_cache);
+        // The counts belong to this request, not to the pool of contexts.
+        context.func.params.block_profile = None;
         // Offscript: `OFFSCRIPT_SLOW_COMPILE_MS=N` reports each function
         // whose compile takes at least N ms (and writes its optimized CLIF
         // under `OFFSCRIPT_SLOW_COMPILE_DIR`), to find compile-time cliffs.

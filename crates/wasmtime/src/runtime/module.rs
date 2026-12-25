@@ -279,6 +279,25 @@ impl Module {
             .compile_module()
     }
 
+    /// Offscript: like [`Module::new`], but places the machine blocks that ran
+    /// most in `measured` so that they fall through to each other.
+    ///
+    /// `measured` must come from the same Wasm, compiled with the Cranelift
+    /// setting `enable_block_counters`. `engine` needs neither that setting
+    /// nor to be the engine of `measured`. See
+    /// [`CodeBuilder::offscript_block_layout`](crate::CodeBuilder::offscript_block_layout).
+    #[cfg(any(feature = "cranelift", feature = "winch"))]
+    pub fn new_with_block_layout(
+        engine: &Engine,
+        bytes: impl AsRef<[u8]>,
+        measured: &Module,
+    ) -> Result<Module> {
+        crate::CodeBuilder::new(engine)
+            .wasm_binary_or_text(bytes.as_ref(), None)?
+            .offscript_block_layout(measured)?
+            .compile_module()
+    }
+
     /// Creates a new WebAssembly `Module` from the contents of the given
     /// `file` on disk.
     ///
@@ -701,7 +720,7 @@ impl Module {
             }
             bail!("cannot serialize a module exported from a component");
         }
-        Ok(self.engine_code().image().to_vec())
+        Ok(self.engine_code().pristine_image()?)
     }
 
     pub(crate) fn compiled_module(&self) -> &CompiledModule {
@@ -1103,8 +1122,12 @@ impl Module {
     ///
     /// Note that depending on the engine configuration, this image
     /// range may not actually be the code that is directly executed.
+    ///
+    /// Offscript: a module with block counters changes part of this range as
+    /// it runs. Do not view the range as a slice then; copy the image with
+    /// [`Module::serialize`].
     pub fn image_range(&self) -> Range<*const u8> {
-        self.engine_code().image().as_ptr_range()
+        self.engine_code().image_range()
     }
 
     /// Force initialization of copy-on-write images to happen here-and-now
@@ -1186,6 +1209,25 @@ impl Module {
     /// This permission is not serialized.
     pub fn offscript_translate_language_traps(&self) {
         self.engine_code().offscript_trap_source();
+    }
+
+    /// The namespace used for this module's defined functions in block profiles.
+    pub fn offscript_wasm_namespace(&self) -> u32 {
+        wasmtime_environ::FuncKey::DefinedWasmFunction(
+            self.env_module().module_index,
+            wasmtime_environ::DefinedFuncIndex::from_u32(0),
+        )
+        .into_raw_parts()
+        .0
+    }
+
+    /// Offscript: this module's live block counters, or `None` unless it was
+    /// compiled with the Cranelift setting `enable_block_counters`. Each
+    /// deserialization of an artifact has its own, starting at zero; clones
+    /// of a `Module` share them. For a module inside a component they cover
+    /// the whole component.
+    pub fn offscript_block_counters(&self) -> Option<crate::BlockCounters<'_>> {
+        self.engine_code().block_counters()
     }
 
     /// This module's compiled executable code.

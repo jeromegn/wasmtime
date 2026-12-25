@@ -802,6 +802,9 @@ impl ObjectModule {
                             section: SymbolSection::Undefined,
                             flags: SymbolFlags::None,
                         },
+                        ir::KnownSymbol::BlockCounters => {
+                            panic!("block counters are not supported in object files")
+                        }
                         ir::KnownSymbol::CoffTlsIndex => Symbol {
                             name: b"_tls_index".to_vec(),
                             value: 0,

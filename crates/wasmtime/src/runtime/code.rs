@@ -7,6 +7,8 @@ use crate::{code_memory::CodeMemory, type_registry::TypeCollection};
 #[cfg(feature = "debug")]
 use alloc::boxed::Box;
 use alloc::sync::Arc;
+#[cfg(any(feature = "cranelift", feature = "winch", feature = "component-model"))]
+use alloc::vec::Vec;
 use core::ops::{Add, Range, Sub};
 use wasmtime_core::error::OutOfMemory;
 #[cfg(feature = "component-model")]
@@ -132,6 +134,14 @@ impl EngineCode {
         self.original_code.offscript_trap_boundary.store(tag, core::sync::atomic::Ordering::Release);
     }
 
+    /// Offscript: was either of the marks above set?
+    #[cfg(feature = "gc")]
+    pub(crate) fn offscript_has_trap_marks(&self) -> bool {
+        use core::sync::atomic::Ordering::Acquire;
+        self.original_code.offscript_trap_source.load(Acquire)
+            || self.original_code.offscript_trap_boundary.load(Acquire) != u32::MAX
+    }
+
     pub fn new(
         mmap: Arc<CodeMemory>,
         signatures: TypeCollection,
@@ -155,6 +165,17 @@ impl EngineCode {
 
     pub fn module_types(&self) -> &ModuleTypes {
         self.types.module_types()
+    }
+
+    /// Offscript: is this a component's image? Its modules and the component's
+    /// own trampolines share the text.
+    #[cfg(feature = "gc")]
+    pub(crate) fn offscript_is_component(&self) -> bool {
+        match &self.types {
+            Types::Module(_) => false,
+            #[cfg(feature = "component-model")]
+            Types::Component(_) => true,
+        }
     }
 
     pub fn signatures(&self) -> &TypeCollection {
@@ -239,9 +260,30 @@ impl EngineCode {
         self.original_code.wasm_bytecode_for_module(module)
     }
 
+    /// See [`CodeMemory::pristine_image`].
+    #[cfg(any(feature = "cranelift", feature = "winch", feature = "component-model"))]
+    pub fn pristine_image(&self) -> Result<Vec<u8>, OutOfMemory> {
+        self.original_code.pristine_image()
+    }
+
+    /// See [`CodeMemory::block_counters`].
+    pub fn block_counters(&self) -> Option<crate::BlockCounters<'_>> {
+        self.original_code.block_counters()
+    }
+
+    /// See [`CodeMemory::image_range`].
+    pub fn image_range(&self) -> Range<*const u8> {
+        self.original_code.image_range()
+    }
+
     /// Returns the raw image as bytes (in our internal image format).
-    pub fn image(&self) -> &[u8] {
-        &self.original_code.mmap()[..]
+    ///
+    /// # Safety
+    ///
+    /// See [`CodeMemory::image_before_execution`].
+    pub unsafe fn image_before_execution(&self) -> &[u8] {
+        // SAFETY: forwarded to the caller.
+        unsafe { self.original_code.image_before_execution() }
     }
 
     pub fn text(&self) -> &[u8] {

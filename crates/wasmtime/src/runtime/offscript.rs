@@ -79,6 +79,41 @@ pub unsafe fn release_instances(
     unsafe { store.as_context_mut().0.offscript_release_instances(instances, clear) }
 }
 
+/// Run `module`'s code in `instance` instead of its current code. The instance
+/// keeps its identity, globals, imports and function references. No Wasm runs,
+/// and nothing is instantiated. The old code is freed once no other instance
+/// or store uses it.
+///
+/// Returns `false`, leaving the instance as it was, when:
+///
+/// - any Wasm frame or suspended stack exists in the store;
+/// - an instance imports a function from this one;
+/// - a host function, or a function import of any instance including this one,
+///   uses a trampoline in the old code. Instantiating through a `Linker` takes
+///   the trampolines of its host functions from the new instance's own module,
+///   so such an instance is never replaced;
+/// - the instance defines a memory, table or tag;
+/// - either module belongs to a component, is a continuation adapter or has
+///   language trap marks, or the engine compiles for guest debugging;
+/// - the collector cannot forget where it found the old module's type data.
+///
+/// Fails when the modules visibly differ. A `ModuleExport` of the old module no
+/// longer resolves in the instance; an `ExportKey` still does.
+///
+/// # Safety
+///
+/// `module` must be compiled from exactly the Wasm binary of the current
+/// module, by the same engine, differing only in native code. The checks here
+/// catch mistakes; they do not prove it. The embedder must forget everything it
+/// keyed by a native code address.
+pub unsafe fn replace_instance_module(
+    mut store: impl AsContextMut,
+    instance: Instance,
+    module: &crate::Module,
+) -> Result<bool> {
+    unsafe { store.as_context_mut().0.offscript_replace_instance_module(instance, module) }
+}
+
 /// For each of `instances`, whether a frame of its module's code is on this
 /// store's Wasm stack.
 pub fn instances_on_stack(store: impl AsContext, instances: &[Instance]) -> Vec<bool> {

@@ -1,0 +1,239 @@
+//! Offscript: laying out a module from the counts of an earlier compilation.
+#![cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+
+use wasmtime::*;
+
+/// Each function increments one of two memory cells per iteration. Returns
+/// both, and traps for a negative argument.
+fn wat() -> String {
+    let mut wat = String::from("(module (memory 1)\n");
+    for index in 0..40 {
+        wat.push_str(&format!(
+            r#"(func (export "f{index}") (param $n i32) (param $mask i32) (result i32 i32)
+                (if (i32.lt_s (local.get $n) (i32.const 0)) (then unreachable))
+                (loop $next
+                    (if (i32.and (local.get $n) (local.get $mask))
+                        (then (i32.store (i32.const {a})
+                            (i32.add (i32.load (i32.const {a})) (i32.const 1))))
+                        (else (i32.store (i32.const {b})
+                            (i32.add (i32.load (i32.const {b})) (i32.const 3)))))
+                    (br_if $next (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+                (i32.load (i32.const {a})) (i32.load (i32.const {b})))
+            "#,
+            a = index * 8,
+            b = index * 8 + 4,
+        ));
+    }
+    wat.push(')');
+    wat
+}
+
+fn config() -> Config {
+    let mut config = Config::new();
+    config.offscript_accept_block_counters(true);
+    config
+}
+
+/// Run every function 1000 times around its loop and check the results.
+fn run(module: &Module, mask: i32) -> Result<()> {
+    let mut store = Store::new(module.engine(), ());
+    let instance = Instance::new(&mut store, module, &[])?;
+    let set = (1..=1000).filter(|n| n & mask != 0).count() as i32;
+    for index in 0..40 {
+        let f =
+            instance.get_typed_func::<(i32, i32), (i32, i32)>(&mut store, &format!("f{index}"))?;
+        assert_eq!(f.call(&mut store, (1000, mask))?, (set, 3 * (1000 - set)));
+        let trap = f.call(&mut store, (-1, mask)).unwrap_err();
+        assert_eq!(trap.downcast::<Trap>()?, Trap::UnreachableCodeReached);
+    }
+    Ok(())
+}
+
+fn measure(engine: &Engine, wat: &str, mask: Option<i32>) -> Result<Module> {
+    let mut collecting = config();
+    unsafe { collecting.cranelift_flag_enable("enable_block_counters") };
+    let bytes = Engine::new(&collecting)?.precompile_module(wat.as_bytes())?;
+    let module = unsafe { Module::deserialize(engine, bytes)? };
+    if let Some(mask) = mask {
+        run(&module, mask)?;
+    }
+    Ok(module)
+}
+
+#[test]
+fn counts_choose_the_order_and_nothing_else() -> Result<()> {
+    let wat = wat();
+    let engine = Engine::new(&config())?;
+    let plain = Module::new(&engine, &wat)?;
+    // A mask of zero always takes one side, and of all ones the other.
+    let mut laid_out = Vec::new();
+    for mask in [0, -1] {
+        let measured = measure(&engine, &wat, Some(mask))?;
+        let module = Module::new_with_block_layout(&engine, &wat, &measured)?;
+        assert!(module.offscript_block_counters().is_none());
+        for mask in [0, 1, 512, -1] {
+            run(&module, mask)?;
+        }
+        // An ordinary artifact: no opt-in is needed to load it.
+        let copy = unsafe { Module::deserialize(&Engine::default(), module.serialize()?)? };
+        assert_eq!(copy.text(), module.text());
+        run(&copy, 1)?;
+        laid_out.push(module);
+    }
+    // The same Wasm, so only the counts can explain a difference.
+    assert_ne!(laid_out[0].text(), laid_out[1].text());
+    // The engine keeps nothing from those compilations.
+    assert_eq!(Module::new(&engine, &wat)?.text(), plain.text());
+    Ok(())
+}
+
+#[test]
+fn threads_do_not_change_the_result() -> Result<()> {
+    let wat = wat();
+    let engine = Engine::new(&config())?;
+    let measured = [
+        measure(&engine, &wat, Some(0))?,
+        measure(&engine, &wat, Some(-1))?,
+    ];
+    let mut serial = config();
+    serial.parallel_compilation(false);
+    let serial = Engine::new(&serial)?;
+    let expected = [
+        Module::new_with_block_layout(&serial, &wat, &measured[0])?,
+        Module::new_with_block_layout(&serial, &wat, &measured[1])?,
+    ];
+    // Different profiles for the same functions at once, on one engine.
+    std::thread::scope(|scope| {
+        for index in [0, 1, 0, 1] {
+            let (engine, wat, measured, expected) = (&engine, &wat, &measured, &expected);
+            scope.spawn(move || {
+                let module = Module::new_with_block_layout(engine, wat, &measured[index]).unwrap();
+                assert_eq!(module.text(), expected[index].text());
+            });
+        }
+    });
+    Ok(())
+}
+
+#[test]
+fn unusable_counts_leave_the_ordinary_order() -> Result<()> {
+    let wat = wat();
+    let engine = Engine::new(&config())?;
+    let plain = Module::new(&engine, &wat)?;
+    // Nothing ran.
+    let idle = measure(&engine, &wat, None)?;
+    let module = Module::new_with_block_layout(&engine, &wat, &idle)?;
+    assert_eq!(module.text(), plain.text());
+    // Counts of another module whose functions have the same indices.
+    let other = r#"(module (func (export "f") (param i32) (result i32)
+        (block (block (block (br_table 0 1 2 (local.get 0))) (return (i32.const 5)))
+            (return (i32.const 6)))
+        (i32.const 7)))"#;
+    let other = {
+        let module = measure(&engine, other, None)?;
+        let mut store = Store::new(&engine, ());
+        let instance = Instance::new(&mut store, &module, &[])?;
+        let f = instance.get_typed_func::<i32, i32>(&mut store, "f")?;
+        assert_eq!(f.call(&mut store, 1)?, 6);
+        module
+    };
+    let module = Module::new_with_block_layout(&engine, &wat, &other)?;
+    assert_eq!(module.text(), plain.text());
+    // A module without counters is a mistake by the caller.
+    assert!(Module::new_with_block_layout(&engine, &wat, &plain).is_err());
+    Ok(())
+}
+
+fn bounded(
+    engine: &Engine,
+    wat: &str,
+    limits: (usize, usize),
+    measured: Option<&Module>,
+) -> Result<Module> {
+    let mut builder = CodeBuilder::new(engine);
+    builder.wasm_binary_or_text(wat.as_bytes(), None)?;
+    builder.offscript_code_limit(limits.0, limits.1);
+    if let Some(measured) = measured {
+        builder.offscript_block_layout(measured)?;
+    }
+    builder.compile_module()
+}
+
+/// The two reasons to skip the module cache, together.
+#[test]
+fn bounded_compilation_takes_a_layout_and_keeps_its_limits() -> Result<()> {
+    const ROOMY: (usize, usize) = (1 << 20, 4 << 20);
+    let wat = wat();
+    let engine = Engine::new(&config())?;
+    let mut collecting = config();
+    unsafe { collecting.cranelift_flag_enable("enable_block_counters") };
+    let collecting = Engine::new(&collecting)?;
+
+    let mut laid_out = Vec::new();
+    for mask in [0, -1] {
+        let measured = bounded(&collecting, &wat, ROOMY, None)?;
+        run(&measured, mask)?;
+        let module = bounded(&engine, &wat, ROOMY, Some(&measured))?;
+        assert!(module.offscript_block_counters().is_none());
+        run(&module, mask)?;
+        assert!(bounded(&engine, &wat, (1, 4 << 20), Some(&measured)).is_err());
+        assert!(bounded(&engine, &wat, (1 << 20, 1), Some(&measured)).is_err());
+        laid_out.push(module);
+    }
+    assert_ne!(laid_out[0].text(), laid_out[1].text());
+    Ok(())
+}
+
+#[test]
+fn counter_pages_do_not_use_up_the_text_limit() -> Result<()> {
+    let mut collecting = config();
+    unsafe { collecting.cranelift_flag_enable("enable_block_counters") };
+    let collecting = Engine::new(&collecting)?;
+    let wat = wat();
+    let code = bounded(&collecting, &wat, (1 << 20, 4 << 20), None)?
+        .text()
+        .len();
+    bounded(&collecting, &wat, (1 << 20, code), None)?;
+    Ok(())
+}
+
+#[test]
+fn seeded_counts_equal_measured_ones() -> Result<()> {
+    let wat = wat();
+    let engine = Engine::new(&config())?;
+    let plain = Module::new(&engine, &wat)?;
+    let measured = measure(&engine, &wat, Some(-1))?;
+    let expected = Module::new_with_block_layout(&engine, &wat, &measured)?;
+    let feedback = |salt: u64| -> Vec<(u32, u64, Vec<u32>)> {
+        measured
+            .offscript_block_counters()
+            .unwrap()
+            .functions()
+            .filter(|function| function.key.0 == measured.offscript_wasm_namespace())
+            .map(|function| {
+                let counts = function.counts().collect();
+                (function.key.1, function.fingerprint ^ salt, counts)
+            })
+            .collect()
+    };
+    let compile = |feedback| -> Result<Module> {
+        let mut builder = CodeBuilder::new(&engine);
+        builder.wasm_binary_or_text(wat.as_bytes(), None)?;
+        builder.offscript_seed_layout(feedback)?;
+        // The path that precompiles a shared runtime.
+        let bytes = builder.compile_module_serialized()?;
+        unsafe { Module::deserialize(&engine, bytes) }
+    };
+    assert_eq!(compile(feedback(0))?.text(), expected.text());
+    assert_eq!(compile(feedback(1))?.text(), plain.text());
+    let mut short = feedback(0);
+    for (_, _, counts) in &mut short {
+        counts.pop();
+    }
+    assert_eq!(compile(short)?.text(), plain.text());
+    let mut twice = feedback(0);
+    twice.push(twice[0].clone());
+    assert!(compile(twice).is_err());
+    assert!(compile(vec![(u32::MAX, 0, vec![])]).is_err());
+    Ok(())
+}

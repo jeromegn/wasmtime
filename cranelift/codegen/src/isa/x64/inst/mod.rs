@@ -1613,6 +1613,20 @@ impl asm::AvailableFeatures for &EmitInfo {
 }
 
 impl MachInstEmit for Inst {
+    fn emit_block_counter(sink: &mut MachBuffer<Inst>, slot: u32) -> bool {
+        // inc dword ptr [rip + counter]. The displacement ends the
+        // instruction, hence the usual -4.
+        sink.put1(0xff);
+        sink.put1(0x05);
+        sink.add_reloc(
+            Reloc::X86PCRel4,
+            &ExternalName::KnownSymbol(crate::ir::KnownSymbol::BlockCounters),
+            i64::from(slot) * 4 - 4,
+        );
+        sink.put4(0);
+        true
+    }
+
     type State = EmitState;
     type Info = EmitInfo;
 

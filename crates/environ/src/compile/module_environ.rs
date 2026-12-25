@@ -101,6 +101,8 @@ pub enum KnownGlobal {
 pub struct ModuleTranslation<'data> {
     /// Standalone full-tier compilation may use an exact-module cache key.
     pub pretranslation_inlining: bool,
+    /// Offscript: block counts to lay this module's functions out by.
+    pub block_profiles: Option<std::sync::Arc<crate::BlockProfiles>>,
     /// Compiler-owned immutable per-module metadata. Lives only for this compile;
     /// never retained by the Engine or the host's incremental store.
     pub pretranslation_metadata: std::sync::OnceLock<Box<dyn std::any::Any + Send + Sync>>,
@@ -330,6 +332,7 @@ impl<'data> ModuleTranslation<'data> {
             module: Module::new(module_index),
             pretranslation_metadata: Default::default(),
             pretranslation_inlining: false,
+            block_profiles: None,
             wasm: &[],
             wasm_module_offset: 0,
             function_body_inputs: PrimaryMap::default(),

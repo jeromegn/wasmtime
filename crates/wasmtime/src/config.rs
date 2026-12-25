@@ -195,6 +195,7 @@ pub struct Config {
     pub(crate) force_memory_init_memfd: bool,
     pub(crate) wmemcheck: bool,
     pub(crate) host_entries_for_exports_only: bool,
+    pub(crate) accept_block_counters: bool,
     pub(crate) quick_compiler: Option<(OptLevel, RegallocAlgorithm)>,
     #[cfg(feature = "coredump")]
     pub(crate) coredump_on_trap: bool,
@@ -310,6 +311,7 @@ impl Config {
             force_memory_init_memfd: false,
             wmemcheck: false,
             host_entries_for_exports_only: false,
+            accept_block_counters: false,
             quick_compiler: None,
             #[cfg(feature = "coredump")]
             coredump_on_trap: false,
@@ -2304,6 +2306,19 @@ impl Config {
     /// has no such stub. The default is `false`.
     pub fn offscript_host_entries_for_exports_only(&mut self, enable: bool) -> &mut Self {
         self.host_entries_for_exports_only = enable;
+        self
+    }
+
+    /// Offscript: allow modules compiled with the Cranelift setting
+    /// `enable_block_counters` in this engine. Such code counts how often its
+    /// machine blocks run
+    /// ([`Module::offscript_block_counters`](crate::Module::offscript_block_counters)).
+    ///
+    /// Counts reveal which paths ran, so only accept trusted artifacts and
+    /// keep the counts in the host. This is not recorded in artifacts and is
+    /// not part of the engine's compatibility hash. The default is `false`.
+    pub fn offscript_accept_block_counters(&mut self, accept: bool) -> &mut Self {
+        self.accept_block_counters = accept;
         self
     }
 

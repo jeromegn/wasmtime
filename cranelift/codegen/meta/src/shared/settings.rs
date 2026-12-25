@@ -250,6 +250,18 @@ pub(crate) fn define() -> SettingGroup {
         false,
     );
 
+    settings.add_bool(
+        "enable_block_counters",
+        "Offscript: count executions of machine blocks.",
+        r#"
+            Adds an unsynchronized 32-bit increment to blocks after register
+            allocation. The embedder must resolve the relocations against
+            `KnownSymbol::BlockCounters` to zeroed, writable memory. Supported
+            on x86-64 and AArch64; compilation fails elsewhere.
+        "#,
+        false,
+    );
+
     // Stack probing options.
 
     settings.add_bool(

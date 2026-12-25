@@ -512,6 +512,11 @@ information about this check\
             "probestack_strategy" => *value == FlagValue::Enum("inline"),
             "enable_multi_ret_implicit_sret" => *value == FlagValue::Bool(true),
 
+            // Needs writable pages, which only consenting engines set up.
+            "enable_block_counters" => {
+                *value == FlagValue::Bool(false) || self.config().accept_block_counters
+            }
+
             // Features wasmtime doesn't use should all be disabled, since
             // otherwise if they are enabled it could change the behavior of
             // generated code.
@@ -800,6 +805,25 @@ impl Engine {
     /// get the quick compiler (`Config::offscript_quick_compiler`).
     pub fn offscript_has_quick_compiler(&self) -> bool {
         self.inner.quick_compiler.is_some()
+    }
+
+    /// Offscript: whether this engine can load and run modules compiled for its
+    /// target with the Cranelift setting `enable_block_counters`. Check this
+    /// before compiling one: on other targets that fails, and only after
+    /// register allocation. Without counters there is no profile either, so
+    /// the embedder should keep the ordinary module.
+    #[cfg(feature = "runtime")]
+    pub fn offscript_supports_block_counters(&self) -> bool {
+        use target_lexicon::Architecture;
+        cfg!(has_virtual_memory)
+            && self.config().accept_block_counters
+            && self.custom_code_memory().is_none()
+            // Guest debugging runs private copies of the code.
+            && !self.tunables().debug_guest
+            && matches!(
+                self.target().architecture,
+                Architecture::X86_64 | Architecture::X86_64h | Architecture::Aarch64(_)
+            )
     }
 
     /// Offscript: the resolved quick compiler settings, which deliberately
