@@ -430,7 +430,7 @@ impl Component {
     /// deserialized from `code_memory`.
     pub(crate) fn from_parts(
         engine: &Engine,
-        code_memory: Arc<CodeMemory>,
+        mut code_memory: Arc<CodeMemory>,
         artifacts: Option<ComponentArtifacts>,
     ) -> Result<Component> {
         let ComponentArtifacts {
@@ -445,6 +445,13 @@ impl Component {
             None => postcard::from_bytes(code_memory.wasmtime_info())?,
         };
         let index = Arc::new(index);
+
+        // Before anything below shares `code_memory`.
+        CodeMemory::release_unneeded_file(
+            &mut code_memory,
+            engine,
+            static_modules.values().map(|info| &info.module),
+        );
 
         // Validate that the component can be used with the current instance
         // allocator.

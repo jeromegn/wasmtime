@@ -169,6 +169,24 @@ impl MemoryImage {
 }
 
 impl ModuleMemoryImages {
+    /// Whether [`Self::new`] could use the file that `module` was loaded from.
+    ///
+    /// This must stay true for every module that `new` creates an image for,
+    /// unless images never come from files. Otherwise the file may be closed
+    /// and `new` would copy the data to a memfd instead.
+    #[cfg(all(feature = "std", not(windows)))]
+    pub fn may_use_file(engine: &Engine, module: &Module) -> bool {
+        if !engine.tunables().memory_init_cow || engine.config().force_memory_init_memfd {
+            return false;
+        }
+        match &module.memory_initialization {
+            MemoryInitialization::Static { map } => map.iter().any(|(index, init)| {
+                init.is_some() && module.defined_memory_index(index).is_some()
+            }),
+            MemoryInitialization::Segmented => false,
+        }
+    }
+
     /// Create a new `ModuleMemoryImages` for the given module. This can be
     /// passed in as part of a `InstanceAllocationRequest` to speed up
     /// instantiation and execution by using copy-on-write-backed memories.

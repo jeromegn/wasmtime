@@ -245,7 +245,8 @@ impl MmapVec {
         unsafe { mmap.make_readwrite(range.start..range.end) }
     }
 
-    /// Returns the underlying file that this mmap is mapping, if present.
+    /// Returns the underlying file that this mmap is mapping, if present and
+    /// not yet released.
     #[cfg(feature = "std")]
     pub fn original_file(&self) -> Option<&Arc<File>> {
         match self {
@@ -254,6 +255,22 @@ impl MmapVec {
             MmapVec::ExternallyOwned { .. } => None,
             #[cfg(has_virtual_memory)]
             MmapVec::Mmap { mmap, .. } => mmap.original_file(),
+        }
+    }
+
+    /// Drops the handle returned by [`Self::original_file`]. The contents stay
+    /// mapped and nothing is copied.
+    ///
+    /// Not on Windows, where the open handle is also what denies other
+    /// processes write access to the file.
+    #[cfg(all(feature = "std", not(windows)))]
+    pub(crate) fn release_original_file(&mut self) {
+        match self {
+            #[cfg(not(has_virtual_memory))]
+            MmapVec::Alloc { .. } => {}
+            MmapVec::ExternallyOwned { .. } => {}
+            #[cfg(has_virtual_memory)]
+            MmapVec::Mmap { mmap, .. } => mmap.release_original_file(),
         }
     }
 

@@ -376,7 +376,7 @@ impl StoreCode {
     /// Whether this engine requires a store-specific copy of executable code.
     /// Keep code selection for existing instances tied to allocation's policy.
     #[inline]
-    fn needs_private_copy(engine: &Engine) -> bool {
+    pub(crate) fn needs_private_copy(engine: &Engine) -> bool {
         #[cfg(feature = "debug")]
         {
             engine.tunables().debug_guest

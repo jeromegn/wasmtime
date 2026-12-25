@@ -24,6 +24,11 @@ impl ModuleMemoryImages {
 pub enum MemoryImage {}
 
 impl ModuleMemoryImages {
+    #[cfg(all(feature = "std", not(windows)))]
+    pub fn may_use_file(_engine: &Engine, _module: &Module) -> bool {
+        false
+    }
+
     pub fn new(
         _engine: &Engine,
         _module: &Module,

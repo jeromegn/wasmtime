@@ -549,7 +549,7 @@ impl Module {
     /// compiled and the values are already available.
     pub(crate) fn from_parts(
         engine: &Engine,
-        code_memory: Arc<CodeMemory>,
+        mut code_memory: Arc<CodeMemory>,
         info_and_types: Option<(CompiledModuleInfo, CompiledFunctionsTable, ModuleTypes)>,
     ) -> Result<Self> {
         // Acquire this module's metadata and type information, deserializing
@@ -559,6 +559,9 @@ impl Module {
             Some((info, index, types)) => (info, index, types),
             None => postcard::from_bytes(code_memory.wasmtime_info())?,
         };
+
+        // Before anything below shares `code_memory`.
+        CodeMemory::release_unneeded_file(&mut code_memory, engine, [&info.module]);
 
         if let Some(locations) = code_memory.function_locations()? {
             // SAFETY: locations are immutable in code_memory, retained by this index.

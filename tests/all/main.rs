@@ -7,6 +7,8 @@ mod async_functions;
 mod br_table;
 mod call_hook;
 mod cli_tests;
+#[cfg(target_os = "linux")]
+mod code_files;
 mod compile_time_builtins;
 mod component_model;
 mod coredump;

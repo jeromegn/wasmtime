@@ -328,6 +328,33 @@ impl CodeMemory {
         &self.mmap
     }
 
+    /// Closes the file this image was mapped from if nothing will use it, so
+    /// that a loaded artifact does not hold a file descriptor for its lifetime.
+    ///
+    /// `modules` are all modules in this image. The file is kept if
+    ///
+    /// * a memory of one of them may be initialized by mapping it, or
+    /// * stores make private copies of the code, which map it again, or
+    /// * this image is already shared, so call this before cloning `this`.
+    pub(crate) fn release_unneeded_file<'a>(
+        this: &mut Arc<Self>,
+        engine: &Engine,
+        modules: impl IntoIterator<Item = &'a wasmtime_environ::Module>,
+    ) {
+        #[cfg(all(feature = "std", not(windows)))]
+        if this.mmap.original_file().is_some()
+            && !crate::code::StoreCode::needs_private_copy(engine)
+            && !modules
+                .into_iter()
+                .any(|module| crate::runtime::vm::ModuleMemoryImages::may_use_file(engine, module))
+            && let Some(this) = Arc::get_mut(this)
+        {
+            this.mmap.release_original_file();
+        }
+        #[cfg(not(all(feature = "std", not(windows))))]
+        let _ = (this, engine, modules);
+    }
+
     /// Returns one of the ranges found by `new`.
     #[inline]
     fn section(&self, range: &Range<usize>) -> &[u8] {

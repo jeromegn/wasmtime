@@ -244,6 +244,13 @@ impl Mmap<UnalignedLength> {
     pub fn original_file(&self) -> Option<&Arc<File>> {
         self.data.file.as_ref()
     }
+
+    /// Drops this mapping's handle to its file. The mapping itself keeps the
+    /// file's contents alive and is unaffected.
+    #[cfg(not(windows))]
+    pub fn release_original_file(&mut self) {
+        self.data.file = None;
+    }
 }
 
 impl<T> Mmap<T> {
