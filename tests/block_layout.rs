@@ -314,3 +314,69 @@ fn trampolines_of_earlier_modules_do_not_change_a_module() -> Result<()> {
     }
     Ok(())
 }
+
+/// After inlining a private helper, the export, the start function, table
+/// entries and indirect targets are still roots even without direct callers.
+#[test]
+fn inlined_helpers_preserve_escaping_and_recursive_functions() -> Result<()> {
+    let mut cfg = config();
+    cfg.offscript_host_entries_for_exports_only(true)
+        .compiler_inlining(Inlining::Yes)
+        .wasm_gc(true)
+        .wasm_exceptions(true);
+    let engine = Engine::new(&cfg)?;
+    let wasm = wat::parse_str(
+        r#"(module
+            (type $fn (func (result i32)))
+            (import "" "table" (table 1 funcref))
+            (global $start (mut i32) (i32.const 0))
+            (type $cell (struct (field i32)))
+            (global $root (mut anyref) (struct.new_default $cell))
+            (func $init (global.set $start (i32.const 10)))
+            (start $init)
+            (func $small (result i32) (i32.const 3))
+            (func $table (type $fn) (i32.const 5))
+            (elem (i32.const 0) $table)
+            (func $ref (type $fn) (i32.const 7))
+            (elem declare func $ref)
+            (func $recur (param i32) (result i32)
+                (if (result i32) (local.get 0)
+                    (then (call $recur (i32.sub (local.get 0) (i32.const 1))))
+                    (else (i32.const 9))))
+            (func $tail (param i32) (result i32) (return_call $recur (local.get 0)))
+            (func (export "run") (result i32)
+                (global.set $root (ref.i31 (call $small)))
+                (i32.add (global.get $start)
+                    (i32.add (i31.get_s (ref.cast (ref i31) (global.get $root)))
+                        (i32.add (call_indirect (type $fn) (i32.const 0))
+                            (i32.add (call_ref $fn (ref.func $ref))
+                                     (try_table (result i32) (call $tail (i32.const 2)))))))))"#,
+    )?;
+    let trainer = OffscriptTrainer::new(&engine)?;
+    let (compiled, recording) = trainer.precompile(&wasm, 1 << 20)?;
+    let counted = unsafe { Module::deserialize(&engine, &compiled)? };
+    let run = |module: &Module| -> Result<()> {
+        let mut store = Store::new(&engine, ());
+        let table = Table::new(&mut store, TableType::new(RefType::FUNCREF, 1, None), Ref::Func(None))?;
+        let instance = Instance::new(&mut store, module, &[table.into()])?;
+        assert_eq!(instance.get_typed_func::<(), i32>(&mut store, "run")?.call(&mut store, ())?, 34);
+        Ok(())
+    };
+    run(&counted)?;
+    #[cfg(target_arch = "x86_64")]
+    {
+        assert!(recording.is_some());
+        // The private, fully inlined helper is replaced by an unreachable
+        // body. The index and its name are still present in the code map.
+        let small = counted.functions().find(|f| f.name.as_deref() == Some("small")).unwrap();
+        assert!(counted.text()[small.offset..small.offset + small.len].ends_with(&[0x0f, 0x0b]));
+    }
+    let normal = Module::new_with_block_layout(&engine, &wasm, &counted)?;
+    run(&normal)?;
+    if let Some(recording) = recording {
+        let replay = recording.compile_layout(&wasm, &counted, None)?;
+        run(&replay)?;
+        assert!(normal.serialize()? == replay.serialize()?);
+    }
+    Ok(())
+}

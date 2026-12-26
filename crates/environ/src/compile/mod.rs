@@ -549,6 +549,20 @@ pub trait InliningCompiler: Sync + Send {
         get_callee: &'a mut dyn FnMut(FuncKey) -> Option<&'a CompiledFunctionBody>,
     ) -> Result<()>;
 
+    /// Visit references to functions after inlining, including the relocations
+    /// of any early-finished code. Return false to retain all functions.
+    fn visit_function_targets(
+        &self,
+        _body: &CompiledFunctionBody,
+        _visit: &mut dyn FnMut(FuncKey),
+    ) -> bool {
+        false
+    }
+
+    /// The validated body can no longer be reached by the host or guest.
+    /// A backend can emit a stub to preserve the function and symbol indices.
+    fn omit_unused_body(&self, _body: &mut CompiledFunctionBody) {}
+
     /// Finish compiling the given function.
     ///
     /// This method **must** be called before passing the

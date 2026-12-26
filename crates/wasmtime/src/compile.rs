@@ -1278,6 +1278,46 @@ the use case.
             }
         }
 
+        // After inlining, a private helper can have no remaining callers.
+        // Keep escapes (exports, table elements, ref.func etc.) and the start
+        // function unconditionally. Count every reference even if its caller
+        // is also dead. This avoids a reachability graph and is conservative
+        // for recursion. Do not touch early-finished bodies.
+        if engine.config().host_entries_for_exports_only
+            && !tunables.debug_guest && !tunables.debug_native
+            && outputs.values().any(|out| {
+                out.as_ref().unwrap().translation.is_some_and(|t| {
+                    t.module.needs_gc_heap && t.module.num_imported_tables > 0
+                })
+            })
+        {
+            let mut unused: PrimaryMap<OutputIndex, bool> = outputs.iter().map(|(i, output)| {
+                let output = output.as_ref().unwrap();
+                let (FuncKey::DefinedWasmFunction(_, def), Some(t)) =
+                    (output.key, output.translation) else {
+                    return false;
+                };
+                let func = t.module.func_index(def);
+                !finished[i] && t.module.needs_gc_heap && t.module.num_imported_tables > 0
+                    && t.start_func != Some(func) && !t.module.functions[func].is_escaping()
+            }).collect();
+            if unused.values().any(|b| *b) && outputs.values().all(|out| {
+                inlining_compiler.visit_function_targets(&out.as_ref().unwrap().function, &mut |key| {
+                    if let FuncKey::DefinedWasmFunction(..) = key
+                        && let Some(&index) = key_to_output.get(&key)
+                    {
+                        unused[index] = false;
+                    }
+                })
+            }) {
+                for (i, omit) in unused.iter() {
+                    if *omit {
+                        inlining_compiler.omit_unused_body(&mut outputs[i].as_mut().unwrap().function);
+                    }
+                }
+            }
+        }
+
         // Fan out in parallel again and finish compiling each function.
         let outputs: Vec<_> = outputs.into();
         let finished: Vec<_> = finished.into();

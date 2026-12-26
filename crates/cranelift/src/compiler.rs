@@ -1638,6 +1638,79 @@ impl InliningCompiler for Compiler {
         }
     }
 
+    fn visit_function_targets(
+        &self,
+        body: &CompiledFunctionBody,
+        visit: &mut dyn FnMut(FuncKey),
+    ) -> bool {
+        if let Some(code) = body.code.downcast_ref::<CompiledFunction>() {
+            for relocation in code.relocations() {
+                visit(relocation.reloc_target);
+            }
+            return true;
+        }
+        let Some(cx) = body.code.downcast_ref::<Option<Box<CompilerContext>>>()
+            .and_then(Option::as_ref) else {
+            return false;
+        };
+        let func = &cx.codegen_context.func;
+        if func.params.user_named_funcs().is_empty() {
+            return true;
+        }
+        let mut keep = |name: &ir::ExternalName| {
+            if let ir::ExternalName::User(id) = name {
+                let name = &func.params.user_named_funcs()[*id];
+                visit(FuncKey::from_raw_parts(name.namespace, name.index));
+            }
+        };
+        for global in func.global_values.values() {
+            if let ir::GlobalValueData::Symbol { name, .. } = global {
+                keep(name);
+            }
+        }
+        // The external function table also contains calls already replaced
+        // by inlining. Only the instructions in the layout are emitted.
+        for block in func.layout.blocks() {
+            for inst in func.layout.block_insts(block) {
+                match func.dfg.insts[inst] {
+                    ir::InstructionData::Call { func_ref, .. }
+                    | ir::InstructionData::TryCall { func_ref, .. }
+                    | ir::InstructionData::FuncAddr { func_ref, .. } => {
+                        keep(&func.dfg.ext_funcs[func_ref].name);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        true
+    }
+
+    fn omit_unused_body(&self, body: &mut CompiledFunctionBody) {
+        let Some(cx) = body.code.downcast_mut::<Option<Box<CompilerContext>>>()
+            .and_then(Option::as_mut) else {
+            return;
+        };
+        if cx.pretranslation.is_some() || cx.debug_slot_descriptor.is_some()
+            || self.clif_dir.is_some() || self.wmemcheck
+        {
+            return;
+        }
+        let context = &mut cx.codegen_context;
+        let name = mem::take(&mut context.func.name);
+        let signature = mem::replace(&mut context.func.signature, ir::Signature::new(CallConv::Fast));
+        context.clear();
+        context.func.name = name;
+        context.func.signature = signature;
+        use cranelift_codegen::cursor::Cursor;
+        let func = &mut context.func;
+        let block = func.dfg.make_block();
+        func.layout.append_block(block);
+        for arg in &func.stencil.signature.params {
+            func.stencil.dfg.append_block_param(block, arg.value_type);
+        }
+        FuncCursor::new(func).at_bottom(block).ins().trap(crate::TRAP_UNREACHABLE);
+    }
+
     fn finish_compiling(
         &self,
         func_body: &mut CompiledFunctionBody,
