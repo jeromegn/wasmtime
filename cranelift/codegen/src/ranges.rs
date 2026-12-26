@@ -53,6 +53,7 @@ impl Ranges {
     }
 
     /// Get the range at the specified index.
+    #[inline]
     pub fn get(&self, index: usize) -> Range<usize> {
         let len = self.len();
         assert!(index < len, "index {index} is too big for length {len}");

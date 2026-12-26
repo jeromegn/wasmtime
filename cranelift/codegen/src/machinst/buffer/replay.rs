@@ -178,8 +178,16 @@ impl Flavor for Bounded<'_> {
         Ok(())
     }
 
+    #[inline]
     fn try_push(&mut self, data: u8) -> postcard::Result<()> {
-        self.try_extend(&[data])
+        // Most tags and small offsets use a single byte. Only go through
+        // the bounded growth path when there is no room for that byte.
+        if self.bytes.len() < self.bytes.capacity() && self.bytes.len() < self.limit {
+            self.bytes.push(data);
+            Ok(())
+        } else {
+            self.try_extend(&[data])
+        }
     }
 
     fn finalize(self) -> postcard::Result<()> {
