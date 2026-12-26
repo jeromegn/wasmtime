@@ -86,6 +86,13 @@ pub struct FunctionParameters {
     #[cfg_attr(feature = "enable-serde", serde(skip))]
     pub block_profile: Option<crate::BlockProfile>,
 
+    /// Offscript: the entry epoch check, while translating and inlining.
+    /// When both caller and callee check, the caller's check covers the
+    /// inlined code. Calls that remain check at entry and loops still
+    /// check every iteration. Inlining consumes this before optimization.
+    #[cfg_attr(feature = "enable-serde", serde(skip))]
+    pub entry_poll: Option<crate::inline::EntryPoll>,
+
     /// Retain the machine blocks of a counted function for one later layout.
     /// Recordings belong to this compilation and never enter the disk cache.
     #[cfg(feature = "incremental-cache")]
@@ -101,6 +108,7 @@ impl FunctionParameters {
             user_named_funcs: Default::default(),
             user_ext_name_to_ref: Default::default(),
             block_profile: None,
+            entry_poll: None,
             #[cfg(feature = "incremental-cache")]
             record_block_emission: false,
         }
@@ -158,6 +166,7 @@ impl FunctionParameters {
         self.user_named_funcs.clear();
         self.user_ext_name_to_ref.clear();
         self.block_profile = None;
+        self.entry_poll = None;
         #[cfg(feature = "incremental-cache")]
         {
             self.record_block_emission = false;

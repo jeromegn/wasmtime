@@ -13,6 +13,7 @@ use crate::{
     TRAP_TABLE_OUT_OF_BOUNDS,
 };
 use cranelift_codegen::cursor::{Cursor as _, FuncCursor};
+use cranelift_codegen::inline::EntryPoll;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::immediates::{Ieee32, Ieee64, Imm64, V128Imm};
 use cranelift_codegen::ir::{
@@ -231,6 +232,11 @@ pub struct FuncEnvironment<'module_environment> {
     /// spill, and this isn't any worse than reloading each time.
     epoch_ptr_var: cranelift_frontend::Variable,
 
+    /// Offscript: the epoch check at function entry. A copy inlined into a
+    /// function that has its own leaves it out
+    /// (`FunctionParameters::entry_poll`).
+    pub(crate) entry_poll: Option<EntryPoll>,
+
     /// Offscript: the `*mut VMStoreContext`, loaded once at the top of the
     /// entry block of functions compiled without optimization (which has no
     /// GVN to merge the reloads). Fuel saves and reloads around every call,
@@ -340,6 +346,7 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
             fuel_var: Variable::reserved_value(),
             epoch_deadline_var: Variable::reserved_value(),
             epoch_ptr_var: Variable::reserved_value(),
+            entry_poll: None,
             vmstore_context_ptr: None,
 
             // Start with at least one fuel being consumed because even empty
@@ -869,7 +876,22 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
         // straightline length of any function body.
         let continuation_block = builder.create_block();
         let cur_epoch_value = self.epoch_load_current(builder);
-        self.epoch_check_full(builder, cur_epoch_value, continuation_block);
+        let branch = self.epoch_check_full(builder, cur_epoch_value, continuation_block);
+        let dfg = &builder.func.dfg;
+        let ir::InstructionData::Brif { arg: compare, .. } = dfg.insts[branch] else {
+            unreachable!()
+        };
+        // The counter's load must go with the branch. Without the check's call
+        // and join, load elimination could reuse it for the check after a bulk
+        // operation that only stores to other regions (an `array.fill` loop),
+        // and that check would miss every tick during the operation.
+        self.entry_poll = Some(EntryPoll {
+            branch,
+            operands: [
+                dfg.value_def(cur_epoch_value).unwrap_inst(),
+                dfg.value_def(compare).unwrap_inst(),
+            ],
+        });
     }
 
     /// Offscript: the entry of a function that omits its entry check
@@ -964,7 +986,7 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
         builder: &mut FunctionBuilder,
         cur_epoch_value: ir::Value,
         continuation_block: ir::Block,
-    ) {
+    ) -> ir::Inst {
         let new_epoch_block = builder.create_block();
         builder.set_cold_block(new_epoch_block);
 
@@ -974,12 +996,13 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
             cur_epoch_value,
             epoch_deadline,
         );
-        builder
+        let branch = builder
             .ins()
             .brif(cmp, new_epoch_block, &[], continuation_block, &[]);
         builder.seal_block(new_epoch_block);
 
         builder.switch_to_block(new_epoch_block);
+        branch
     }
 
     fn epoch_check_full(
@@ -987,7 +1010,7 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
         builder: &mut FunctionBuilder,
         cur_epoch_value: ir::Value,
         continuation_block: ir::Block,
-    ) {
+    ) -> ir::Inst {
         // We keep the deadline cached in a register to speed the checks
         // in the common case (between epoch ticks) but we want to do a
         // precise check here by reloading the cache first.
@@ -998,7 +1021,7 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
             .epoch_deadline()
             .load(&mut builder.cursor(), vmstore_ctx);
         builder.def_var(self.epoch_deadline_var, deadline);
-        self.epoch_check_cached(builder, cur_epoch_value, continuation_block);
+        let branch = self.epoch_check_cached(builder, cur_epoch_value, continuation_block);
 
         let new_epoch = self.builtin_functions.new_epoch(builder.func);
         let vmctx = self.vmctx_val(&mut builder.cursor());
@@ -1011,6 +1034,7 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
         builder.seal_block(continuation_block);
 
         builder.switch_to_block(continuation_block);
+        branch
     }
 
     /// Get the Memory for the given index.

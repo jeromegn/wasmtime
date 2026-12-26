@@ -326,7 +326,7 @@ pub(crate) fn inlining_key(
         .downcast_ref::<Key>()
         .unwrap();
     digest(&(
-        b"inlining-prepared-module-v3",
+        b"inlining-prepared-module-v4",
         engine,
         module,
         key.into_raw_parts(),

@@ -304,6 +304,17 @@ impl Compiler {
             validator.into_allocations()
         } else { Default::default() };
         let needs_gc_heap = func_env.needs_gc_heap();
+        // Keep the counted and learned pipelines identical. Ordinary
+        // engines and instrumentation modes retain every check.
+        if (isa.flags().enable_block_counters() || translation.block_profiles.is_some())
+            && !self.tunables.consume_fuel
+            && !self.tunables.debug_guest
+            && !self.tunables.debug_native
+            && !self.wmemcheck
+            && !self.emit_debug_checks
+        {
+            context.func.params.entry_poll = func_env.entry_poll;
+        }
 
         if let Some((_, slot_builder)) = func_env.state_slot {
             compiler.cx.debug_slot_descriptor = Some(slot_builder);

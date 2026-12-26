@@ -34,6 +34,19 @@ type SmallValueVec = SmallVec<[ir::Value; 8]>;
 type SmallBlockArgVec = SmallVec<[ir::BlockArg; 8]>;
 type SmallBlockCallVec = SmallVec<[ir::BlockCall; 8]>;
 
+/// Offscript: a conditional branch of a callee that its inlined copy replaces
+/// by a jump to the branch's second destination.
+///
+/// The first destination must have no other predecessor, and no value it
+/// defines may be used outside it except as an argument of its own branch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EntryPoll {
+    /// The `brif`.
+    pub branch: ir::Inst,
+    /// Instructions without side effects that only the branch depends on.
+    pub operands: [ir::Inst; 2],
+}
+
 /// A command directing Cranelift whether or not to inline a particular call.
 pub enum InlineCommand<'a> {
     /// Keep the call as-is, out-of-line, and do not inline the callee.
@@ -470,12 +483,35 @@ fn inline_one(
     let call_debug_tags = func.debug_tags.get(call_inst).to_vec();
     func.debug_tags.set(call_inst, []);
 
+    // Offscript: the elided branch, the block only it reaches, and the
+    // destination that is always taken instead.
+    // A function without its own entry poll must retain the inlined
+    // check: it may be the only poll in an indirect call cycle.
+    let elide = func
+        .params
+        .entry_poll
+        .and(callee.params.entry_poll)
+        .map(|elide| {
+            let ir::InstructionData::Brif {
+                blocks: [skipped, next],
+                ..
+            } = callee.dfg.insts[elide.branch]
+            else {
+                panic!("elided branch is not a `brif`");
+            };
+            (elide, skipped.block(&callee.dfg.value_lists), next)
+        });
+
     // Translate each instruction from the callee into the caller,
     // appending them to their associated block in the caller.
     //
     // Note that we iterate over the callee with a pre-order traversal so that
     // we see value defs before uses.
     for callee_block in Dfs::new().pre_order_iter(callee) {
+        // Left empty, and so removed with the unreachable blocks below.
+        if elide.is_some_and(|(_, skipped, _)| skipped == callee_block) {
+            continue;
+        }
         let inlined_block = entity_map.inlined_block(callee_block);
         trace!(
             "Processing instructions in callee block {callee_block:?} (inlined block {inlined_block:?}"
@@ -488,6 +524,20 @@ fn inline_one(
                 callee.dfg.display_inst(callee_inst)
             );
 
+            let mut callee_inst_data = callee.dfg.insts[callee_inst];
+            if let Some((elide, _, next)) = elide {
+                if elide.operands.contains(&callee_inst) {
+                    next_callee_inst = callee.layout.next_inst(callee_inst);
+                    continue;
+                }
+                if elide.branch == callee_inst {
+                    callee_inst_data = ir::InstructionData::Jump {
+                        opcode: ir::Opcode::Jump,
+                        destination: next,
+                    };
+                }
+            }
+
             // Remap the callee instruction's entities and insert it into the
             // caller's DFG.
             let mut inst_remapper = InliningInstRemapper {
@@ -497,7 +547,7 @@ fn inline_one(
                 entity_map: &entity_map,
                 error: None,
             };
-            let inlined_inst_data = callee.dfg.insts[callee_inst].map(&mut inst_remapper);
+            let inlined_inst_data = callee_inst_data.map(&mut inst_remapper);
             if let Some(err) = inst_remapper.error.take() {
                 return Err(err);
             }
