@@ -8,7 +8,7 @@
 
 use cranelift_codegen::ir::function::FunctionParameters;
 use cranelift_codegen::ir::{SourceLoc, UserExternalName};
-use cranelift_codegen::{BlockEmission, BlockProfile, CompiledCode};
+use cranelift_codegen::{BlockEmission, BlockEmissionCache, BlockProfile, CompiledCode};
 use std::mem::{self, size_of, size_of_val};
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -35,6 +35,10 @@ struct State {
     /// Defined functions followed by the optional module startup function.
     /// Empty until the first function is translated.
     slots: Box<[Option<Arc<BlockTemplate>>]>,
+    /// Only the last partial group is still uncompressed.
+    pending: Vec<usize>,
+    pending_bytes: usize,
+    last: BlockEmissionCache,
     recorded: usize,
     retained: usize,
     closed: bool,
@@ -63,6 +67,9 @@ impl BlockTemplates {
             limit,
             state: Mutex::new(State {
                 slots: Box::default(),
+                pending: Vec::new(),
+                pending_bytes: 0,
+                last: BlockEmissionCache::default(),
                 recorded: 0,
                 retained: EMPTY_BYTES,
                 closed: false,
@@ -98,6 +105,9 @@ impl BlockTemplates {
         let slots = {
             let mut state = self.state.lock().unwrap();
             state.closed = true;
+            state.pending = Vec::new();
+            state.pending_bytes = 0;
+            state.last = BlockEmissionCache::default();
             state.recorded = 0;
             state.retained = EMPTY_BYTES;
             mem::take(&mut state.slots)
@@ -150,17 +160,26 @@ impl BlockTemplates {
                 + size_of_val(names)
                 + emission.retained_bytes();
             let mut state = self.state.lock().unwrap();
-            let retained = state.retained.saturating_add(bytes);
-            if state.closed || retained > self.limit {
+            let length = emission.len_bytes();
+            let small = length <= BlockEmission::GROUP_BYTES;
+            if small && state.pending_bytes + length > BlockEmission::GROUP_BYTES {
+                state.flush();
+            }
+            // A partial group can need one extra scratch buffer until
+            // compressed. Never keep an over-budget group between calls.
+            if state.closed
+                || state.retained.saturating_add(bytes)
+                    > self.limit.saturating_add(BlockEmission::GROUP_BYTES)
+            {
                 return false;
             }
             // A second template means that the set was used for two
             // compilations, which may be of different modules.
-            let slot = state.slots.get_mut(slot);
-            let Some(slot) = slot.filter(|slot| slot.is_none()) else {
+            let target = state.slots.get_mut(slot);
+            let Some(target) = target.filter(|slot| slot.is_none()) else {
                 return false;
             };
-            *slot = Some(Arc::new(BlockTemplate {
+            *target = Some(Arc::new(BlockTemplate {
                 emission: emission.clone(),
                 names: names.into(),
                 base_srcloc: params.base_srcloc(),
@@ -168,12 +187,36 @@ impl BlockTemplates {
                 needs_gc_heap,
             }));
             state.recorded += 1;
-            state.retained = retained;
-            true
+            state.retained += bytes;
+            if small {
+                state.pending.push(slot);
+                state.pending_bytes += length;
+            }
+            if state.recorded == state.slots.len() {
+                state.flush();
+                state.pending = Vec::new();
+            } else if state.retained > self.limit || state.pending.len() == 64 {
+                state.flush();
+            }
+            state.retained <= self.limit
         });
         if !recorded {
             self.close();
         }
+    }
+
+    /// Hold at most one decoded group while the compiler is active.
+    pub fn with_scratch<T>(&self, f: impl FnOnce() -> T) -> T {
+        struct Reset<'a>(&'a BlockTemplates);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut state) = self.0.state.lock() {
+                    state.last = BlockEmissionCache::default();
+                }
+            }
+        }
+        let _reset = Reset(self);
+        f()
     }
 
     /// Emit a function laid out by `profile`, or `None` if the set is
@@ -187,20 +230,23 @@ impl BlockTemplates {
         profile: Option<&BlockProfile>,
     ) -> Option<Replayed> {
         let template = {
-            let state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
             if state.is_complete() && state.slots.len() == functions {
-                state.slots.get(slot).cloned().flatten()
+                state.slots.get(slot).cloned().flatten().and_then(|t| {
+                    let emission = t.emission.cached(&mut state.last)?;
+                    Some((t, emission))
+                })
             } else {
                 None
             }
         };
         let replayed = template
-            .filter(|template| template.body == body)
-            .and_then(|template| {
+            .filter(|(template, _)| template.body == body)
+            .and_then(|(template, emission)| {
                 let mut params = FunctionParameters::new();
                 params.ensure_base_srcloc(template.base_srcloc);
                 Some(Replayed {
-                    code: template.emission.emit(profile)?.apply_params(&params),
+                    code: emission.emit(profile)?.apply_params(&params),
                     names: template.names.to_vec(),
                     needs_gc_heap: template.needs_gc_heap,
                 })
@@ -216,6 +262,29 @@ impl BlockTemplates {
 }
 
 impl State {
+    // Until the last flush, is_complete is false under the same lock.
+    // No reader can therefore have cloned one of these slots yet.
+    fn flush(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let parts: Vec<_> = self
+            .pending
+            .iter()
+            .map(|&i| &self.slots[i].as_ref().unwrap().emission)
+            .collect();
+        let old: usize = parts.iter().map(|p| p.retained_bytes()).sum();
+        if let Some(packed) = BlockEmission::pack_group(&parts) {
+            self.retained = self.retained - old + packed[0].retained_bytes();
+            for (i, part) in self.pending.drain(..).zip(packed) {
+                let slot = self.slots[i].as_mut().unwrap();
+                Arc::get_mut(slot).unwrap().emission = part;
+            }
+        }
+        self.pending.clear();
+        self.pending_bytes = 0;
+    }
+
     fn is_complete(&self) -> bool {
         !self.closed && !self.slots.is_empty() && self.recorded == self.slots.len()
     }
@@ -285,6 +354,31 @@ mod tests {
         let recording = counted.buffer.take_block_emission();
         let emission = recording.as_ref();
         assert!(emission.is_some());
+
+        // Fill a group out of order, then publish a smaller final group.
+        // Charging each slice for the whole group would exceed this bound.
+        let grouped = BlockTemplates::new(usize::MAX);
+        const N: usize = 71;
+        assert!(grouped.start(N));
+        let separate = grouped.retained_bytes()
+            + N * (ARC_HEADER
+                + size_of::<BlockTemplate>()
+                + size_of::<UserExternalName>()
+                + emission.unwrap().retained_bytes());
+        for i in (0..N).rev() {
+            grouped.record(i, 4..5, &params, i % 2 == 0, emission);
+        }
+        assert!(grouped.is_complete());
+        assert!(grouped.retained_bytes() < separate);
+        grouped.with_scratch(|| {
+            for i in [0, 68, 67, 1, 4, 70] {
+                let replay = grouped.replay(N, i, 4..5, None).unwrap();
+                assert!(replay.code == expected);
+                assert_eq!(replay.needs_gc_heap, i % 2 == 0);
+            }
+        });
+        grouped.close();
+        assert_eq!(grouped.retained_bytes(), EMPTY_BYTES);
 
         let templates = BlockTemplates::new(usize::MAX);
         assert!(templates.start(2));

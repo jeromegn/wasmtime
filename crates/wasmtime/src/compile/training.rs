@@ -129,6 +129,6 @@ impl OffscriptRecording {
         Arc::get_mut(builder.block_profiles.as_mut().unwrap())
             .unwrap()
             .reuse = Some(BlockReuse::Replay(self.templates.clone()));
-        builder.compile_module()
+        self.templates.with_scratch(|| builder.compile_module())
     }
 }

@@ -17,7 +17,15 @@ use serde_derive::{Deserialize, Serialize};
 /// An in-memory record of a counted function's emission. Does not contain a
 /// reference to any compiler, module, execution counters or guest memory.
 #[derive(Clone, Debug, PartialEq)]
-pub struct BlockEmission(Arc<Packed>);
+pub struct BlockEmission {
+    group: Arc<Packed>,
+    start: u32,
+    end: u32,
+}
+
+/// Decoded bytes of one small group, shared only while re-emitting a module.
+#[derive(Default)]
+pub struct BlockEmissionCache(Option<(Arc<Packed>, Arc<Packed>)>);
 
 /// Only the originating compiler creates or consumes these bytes. Keeping
 /// the event stream and CFG together also avoids retaining a dozen small
@@ -83,24 +91,109 @@ impl BlockEmission {
             frame: buffer.frame_layout.as_ref()?.clone(),
         })
         .ok()?;
-        // A tiny recording rarely benefits from a compression dictionary.
-        let packed = (raw.len() >= 1024)
+        // Small records will be packed together at the module level. Large
+        // records compress here on the translation worker before publication.
+        let end = u32::try_from(raw.len()).ok()?;
+        let group = Self::pack(raw, end as usize > Self::GROUP_BYTES);
+        Some(Self {
+            group,
+            start: 0,
+            end,
+        })
+    }
+
+    /// The maximum decoded size of a group of small functions.
+    pub const GROUP_BYTES: usize = 64 << 10;
+
+    fn pack(raw: Vec<u8>, compress: bool) -> Arc<Packed> {
+        let packed = (compress && raw.len() >= 1024)
             .then(|| lz4_flex::block::compress(&raw))
             .filter(|bytes| bytes.len() < raw.len());
         let (bytes, unpacked) = match packed {
             Some(bytes) => (bytes, raw.len()),
             None => (raw, 0),
         };
-        Some(Self(Arc::new(Packed {
+        Arc::new(Packed {
             bytes: bytes.into_boxed_slice(),
             unpacked,
-        })))
+        })
     }
 
-    /// Heap bytes retained by this record, excluding allocator overhead.
-    /// Clones share all these allocations.
+    /// Raw size of a single function's recording.
+    pub fn len_bytes(&self) -> usize {
+        (self.end - self.start) as usize
+    }
+
+    /// Compress small, freshly recorded functions in one dictionary. Their
+    /// slices never overlap. No data in the compressed stream selects a
+    /// function or determines the boundaries of another function.
+    pub fn pack_group(parts: &[&Self]) -> Option<Vec<Self>> {
+        let len = parts
+            .iter()
+            .try_fold(0usize, |n, part| n.checked_add(part.len_bytes()))?;
+        if len == 0 || len > Self::GROUP_BYTES {
+            return None;
+        }
+        let mut raw = Vec::with_capacity(len);
+        for part in parts {
+            if part.group.unpacked != 0 {
+                return None;
+            }
+            raw.extend_from_slice(
+                part.group
+                    .bytes
+                    .get(part.start as usize..part.end as usize)?,
+            );
+        }
+        let group = Self::pack(raw, true);
+        let mut end = 0;
+        Some(
+            parts
+                .iter()
+                .map(|part| {
+                    let start = end;
+                    end += part.len_bytes() as u32;
+                    Self {
+                        group: group.clone(),
+                        start,
+                        end,
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    /// Heap bytes retained by the full group, excluding allocator overhead.
     pub fn retained_bytes(&self) -> usize {
-        size_of::<Packed>() + 2 * size_of::<usize>() + self.0.bytes.len()
+        size_of::<Packed>() + 2 * size_of::<usize>() + self.group.bytes.len()
+    }
+
+    /// Return the decoded range of this function. Large singletons have no
+    /// peers and are always unpacked by the emitting worker instead.
+    pub fn cached(&self, cache: &mut BlockEmissionCache) -> Option<Self> {
+        if self.group.unpacked == 0 || self.group.unpacked > Self::GROUP_BYTES {
+            return Some(self.clone());
+        }
+        if !cache
+            .0
+            .as_ref()
+            .is_some_and(|(id, _)| Arc::ptr_eq(id, &self.group))
+        {
+            let buffer =
+                lz4_flex::block::decompress(&self.group.bytes, self.group.unpacked).ok()?;
+            cache.0 = Some((
+                self.group.clone(),
+                Arc::new(Packed {
+                    bytes: buffer.into_boxed_slice(),
+                    unpacked: 0,
+                }),
+            ));
+        }
+        Some(Self {
+            group: cache.0.as_ref()?.1.clone(),
+            start: self.start,
+            end: self.end,
+        })
     }
 
     /// Emit the same function without counters, applying the optional profile
@@ -115,13 +208,13 @@ impl BlockEmission {
         #[cfg(feature = "x86")]
         {
             let raw;
-            let bytes = if self.0.unpacked == 0 {
-                &*self.0.bytes
+            let bytes = if self.group.unpacked == 0 {
+                &*self.group.bytes
             } else {
-                raw = lz4_flex::block::decompress(&self.0.bytes, self.0.unpacked).ok()?;
+                raw = lz4_flex::block::decompress(&self.group.bytes, self.group.unpacked).ok()?;
                 &raw[..]
             };
-            postcard::from_bytes::<Emission>(bytes)
+            postcard::from_bytes::<Emission>(bytes.get(self.start as usize..self.end as usize)?)
                 .ok()?
                 .emit_x64(profile)
         }
