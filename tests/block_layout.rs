@@ -707,3 +707,37 @@ fn private_frame_parts_keep_medium_helpers_shared() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[cfg(unix)]
+fn recorded_layout_with_a_cache_trailer() -> Result<()> {
+    use std::io::Write;
+
+    let engine = Engine::new(config().compiler_inlining(Inlining::Yes))?;
+    let trainer = OffscriptTrainer::new(&engine)?;
+    let wasm = wat::parse_str(wat())?;
+    let (bytes, recording) = trainer.precompile(&wasm, 4 << 20)?;
+    let counted = unsafe { Module::deserialize(&engine, bytes)? };
+    run(&counted, 1)?;
+    let recording = recording.unwrap();
+    let image = recording.compile_layout_serialized(&wasm, &counted, None)?;
+    let expected = Module::new_with_block_layout(&engine, &wasm, &counted)?;
+    assert_eq!(image, expected.serialize()?);
+    assert!(recording.compile_layout_serialized(b"other", &counted, None).is_err());
+
+    // Keep an unlinked inode throughout, just as for an evicted image.
+    let path = std::env::temp_dir().join(format!("offscript-prefix-{}", std::process::id()));
+    let mut file = std::fs::File::options()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(&path)?;
+    std::fs::remove_file(path)?;
+    file.write_all(&image)?;
+    file.write_all(&[123; 8192])?;
+    // SAFETY: the specified prefix is the complete image produced above and
+    // the module takes ownership of the only remaining file handle.
+    let loaded = unsafe { Module::deserialize_open_file_prefix(&engine, file, image.len())? };
+    assert_eq!(loaded.serialize()?, image);
+    run(&loaded, 2)
+}

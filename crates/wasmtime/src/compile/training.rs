@@ -137,6 +137,29 @@ impl OffscriptRecording {
         measured: &Module,
         feedback: Option<Vec<(u32, u64, Vec<u32>)>>,
     ) -> Result<Module> {
+        self.finish_layout(wasm, measured, feedback, |builder| builder.compile_module())
+    }
+
+    /// Produce the same learned layout directly as a cache image. A caller
+    /// installing file-backed code can avoid registering a temporary module.
+    pub fn compile_layout_serialized(
+        &self,
+        wasm: &[u8],
+        measured: &Module,
+        feedback: Option<Vec<(u32, u64, Vec<u32>)>>,
+    ) -> Result<Vec<u8>> {
+        self.finish_layout(wasm, measured, feedback, |builder| {
+            builder.compile_module_serialized()
+        })
+    }
+
+    fn finish_layout<T>(
+        &self,
+        wasm: &[u8],
+        measured: &Module,
+        feedback: Option<Vec<(u32, u64, Vec<u32>)>>,
+        finish: impl FnOnce(&CodeBuilder<'_>) -> Result<T>,
+    ) -> Result<T> {
         let engine = measured.engine();
         ensure!(
             self.standard
@@ -150,7 +173,7 @@ impl OffscriptRecording {
             Some(counts) => builder.offscript_seed_layout(counts)?,
             None => builder.offscript_block_layout(measured)?,
         };
-        self.replay(builder, |builder| builder.compile_module())
+        self.replay(builder, finish)
     }
 
     /// Precompile the original Wasm for its original engine. A measurement

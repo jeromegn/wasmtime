@@ -540,6 +540,27 @@ impl Module {
         Module::from_parts(engine, code, None)
     }
 
+    /// Load the first `len` bytes of an immutable file as one module.
+    /// Offscript appends its link record after the serialized image so that
+    /// replacing either one also replaces the other in a single rename.
+    /// The trailer is outside the module image and its serialization.
+    ///
+    /// # Safety
+    ///
+    /// The prefix must be a complete trusted Wasmtime artifact. All file
+    /// immutability and trust requirements of [`Module::deserialize_open_file`]
+    /// apply to the file for the entire lifetime of this module.
+    #[cfg(feature = "std")]
+    pub unsafe fn deserialize_open_file_prefix(
+        engine: &Engine,
+        file: File,
+        len: usize,
+    ) -> Result<Module> {
+        let image = MmapVec::from_file_prefix(file, len)?;
+        let code = engine.load_code(image, ObjectKind::Module)?;
+        Module::from_parts(engine, code, None)
+    }
+
     /// Entrypoint for creating a `Module` for all above functions, both
     /// of the AOT and jit-compiled categories.
     ///

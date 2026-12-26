@@ -240,6 +240,21 @@ impl Mmap<UnalignedLength> {
         })
     }
 
+    /// On Unix keep the cache record after the native image out of the
+    /// mapping. Other hosts can map the file and expose only the prefix.
+    pub(crate) fn from_file_prefix(file: Arc<File>, len: usize) -> Result<Self> {
+        #[cfg(all(unix, not(miri)))]
+        let sys = mmap::Mmap::from_file_prefix(&file, Some(len))?;
+        #[cfg(not(all(unix, not(miri))))]
+        let sys = mmap::Mmap::from_file(&file)?;
+        let mmap = Mmap {
+            sys,
+            data: UnalignedLength { file: Some(file) },
+        };
+        ensure!(len <= mmap.len(), "artifact prefix exceeds file size");
+        Ok(mmap)
+    }
+
     /// Returns the underlying file that this mmap is mapping, if present.
     pub fn original_file(&self) -> Option<&Arc<File>> {
         self.data.file.as_ref()

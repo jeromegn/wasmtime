@@ -114,11 +114,20 @@ impl Mmap {
 
     #[cfg(feature = "std")]
     pub fn from_file(file: &File) -> Result<Self> {
+        Self::from_file_prefix(file, None)
+    }
+
+    #[cfg(feature = "std")]
+    pub fn from_file_prefix(file: &File, prefix: Option<usize>) -> Result<Self> {
         let len = file
             .metadata()
             .context("failed to get file metadata")?
             .len();
-        let len = usize::try_from(len).map_err(|_| crate::format_err!("file too large to map"))?;
+        let len = match prefix {
+            Some(size) if size as u64 <= len => size,
+            Some(_) => bail!("artifact prefix exceeds file size"),
+            None => usize::try_from(len).map_err(|_| crate::format_err!("file too large to map"))?,
+        };
         let ptr = unsafe {
             rustix::mm::mmap(
                 ptr::null_mut(),

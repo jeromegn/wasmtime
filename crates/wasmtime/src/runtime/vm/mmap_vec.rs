@@ -198,6 +198,14 @@ impl MmapVec {
         Ok(MmapVec::new_mmap(mmap, len))
     }
 
+    /// Map a native image at the beginning of a file with an optional trailer.
+    #[cfg(feature = "std")]
+    pub(crate) fn from_file_prefix(file: File, len: usize) -> Result<Self> {
+        ensure!(len != 0 && len <= isize::MAX as usize, "invalid artifact size");
+        let mmap = Mmap::from_file_prefix(Arc::new(file), len)?;
+        Ok(MmapVec::new_mmap(mmap, len))
+    }
+
     /// Makes the specified `range` within this `mmap` to be read/execute.
     #[cfg(has_virtual_memory)]
     pub unsafe fn make_executable(
