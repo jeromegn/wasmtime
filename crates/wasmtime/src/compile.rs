@@ -1191,8 +1191,18 @@ the use case.
                             })
                         });
 
+                    // A linked GC module can have hundreds of lazy accessors.
+                    // Calls inside them occur only on the initialization path.
+                    // Keep the fast getter small enough to inline at its users,
+                    // without copying the initializer into every accessor.
+                    let lazy_getter = caller_needs_gc_heap
+                        && output.translation.is_some_and(|t| t.module.num_imported_tables > 0)
+                        && output.func_body.as_ref().is_some_and(returns_cached_reference);
                     inlining_compiler.inline(caller, &mut |callee_key: FuncKey| {
                         log::trace!("  --> considering call to {callee_key:?}");
+                        if lazy_getter && matches!(callee_key, FuncKey::DefinedWasmFunction(..)) {
+                            return None;
+                        }
                         let callee_output_index: OutputIndex = key_to_output[&callee_key];
                         // A finished function is too large to inline. A
                         // dropped or deferred function has no IR yet.
@@ -1425,6 +1435,26 @@ the use case.
         log::trace!("  --> inlining = {inline}: callee-size ceiling of {INLINING_CALLEE_CEILING}");
         inline
     }
+}
+
+/// Recognize an early return of a non-null global. This only influences
+/// inlining profitability and makes no assumption that the global is stable.
+fn returns_cached_reference(body: &wasmparser::FunctionBody<'_>) -> bool {
+    use wasmparser::Operator::*;
+    let Ok(mut ops) = body.get_operators_reader() else {
+        return false;
+    };
+    if !matches!(ops.read(), Ok(GlobalGet { .. })) {
+        return false;
+    }
+    let Ok(LocalTee { local_index: cached }) = ops.read() else {
+        return false;
+    };
+    matches!(ops.read(), Ok(RefIsNull))
+        && matches!(ops.read(), Ok(I32Eqz))
+        && matches!(ops.read(), Ok(If { .. }))
+        && matches!(ops.read(), Ok(LocalGet { local_index }) if local_index == cached)
+        && matches!(ops.read(), Ok(Return))
 }
 
 /// Offscript: the largest callee `should_inline` accepts.
