@@ -2596,6 +2596,14 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
         &mut self,
         sig: ir::SigRef,
     ) -> Option<(ir::ExceptionTable, Block, CallRets)> {
+        // Offscript: the bounded operator proof excludes throws and epoch
+        // callbacks, also through direct calls. Imported requirements are
+        // checked at link time. A trap still unwinds to the host, except
+        // for private language-trap landing pads: only a module that defines
+        // a tag can register one (Tag::offscript_trap_boundary).
+        if self.non_collecting && self.env.module.num_defined_tags() == 0 {
+            return None;
+        }
         if !self.tail && !self.env.stacks.handlers.is_empty() {
             let continuation_block = self.builder.create_block();
             let mut args = vec![];

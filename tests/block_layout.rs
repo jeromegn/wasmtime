@@ -590,3 +590,61 @@ fn recorded_number_initializers_match_dynamic_boxing() -> Result<()> {
     check(&counted)?;
     check(&recording.unwrap().compile_layout(&wasm, &counted, None)?)
 }
+
+/// Imports with the bounded-call requirement can trap but cannot throw.
+/// A neighboring unrestricted import must still reach the Wasm handler.
+#[test]
+fn recorded_bounded_call_in_handler() -> Result<()> {
+    let mut cfg = config();
+    cfg.offscript_non_collecting_calls(true)
+        .wasm_gc(true)
+        .collector(Collector::Generational)
+        .wasm_exceptions(true)
+        .compiler_inlining(Inlining::Yes);
+    let engine = Engine::new(&cfg)?;
+    let provider = Module::new(
+        &engine,
+        r#"(module
+          (tag $e)
+          (func (export "ok") (param i32)
+            (if (local.get 0) (then unreachable)))
+          (func (export "throws") (param i32)
+            (if (local.get 0) (then (throw $e)))))"#,
+    )?;
+    let caller = wat::parse_str(
+        r#"(module
+          (import "" "ok" (func $ok (param i32)))
+          (import "" "throws" (func $throws (param i32)))
+          (@custom "offscript.non-collecting-imports.v1" "\00\00\00\00")
+          (func (export "run") (param i32 i32) (result i32)
+            (block $catch
+              (try_table (catch_all $catch)
+                (call $ok (local.get 0))
+                (call $throws (local.get 1)))
+              (return (i32.const 1)))
+            (i32.const 2)))"#,
+    )?;
+    let mut store = Store::new(&engine, ());
+    let exports = Instance::new(&mut store, &provider, &[])?;
+    let ok = exports.get_func(&mut store, "ok").unwrap();
+    let throws = exports.get_func(&mut store, "throws").unwrap();
+    let trainer = OffscriptTrainer::new(&engine)?;
+    let (artifact, recording) = trainer.precompile(&caller, 1 << 20)?;
+    // SAFETY: just compiled for this engine.
+    let counted = unsafe { Module::deserialize(&engine, &artifact)? };
+    let mut check = |module: &Module| -> Result<()> {
+        assert!(Instance::new(&mut store, module, &[throws.into(), ok.into()]).is_err());
+        let instance = Instance::new(&mut store, module, &[ok.into(), throws.into()])?;
+        let run = instance.get_typed_func::<(i32, i32), i32>(&mut store, "run")?;
+        assert_eq!(run.call(&mut store, (0, 0))?, 1);
+        assert_eq!(run.call(&mut store, (0, 1))?, 2);
+        let trap = run.call(&mut store, (1, 0)).unwrap_err();
+        assert_eq!(
+            trap.downcast_ref::<Trap>(),
+            Some(&Trap::UnreachableCodeReached)
+        );
+        Ok(())
+    };
+    check(&counted)?;
+    check(&recording.unwrap().compile_layout(&caller, &counted, None)?)
+}
