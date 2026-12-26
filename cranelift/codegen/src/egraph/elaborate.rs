@@ -3,18 +3,16 @@
 
 use super::Stats;
 use super::cost::Cost;
-use crate::ctxhash::NullCtx;
 use crate::dominator_tree::DominatorTree;
 use crate::hash_map::Entry as HashEntry;
 use crate::inst_predicates::is_pure_for_egraph;
 use crate::ir::{Block, Function, Inst, Value, ValueDef};
 use crate::loop_analysis::{Loop, LoopAnalysis};
-use crate::scoped_hash_map::ScopedHashMap;
 use crate::trace;
 use crate::{FxHashMap, FxHashSet};
 use alloc::vec::Vec;
 use cranelift_control::ControlPlane;
-use cranelift_entity::{EntitySet, SecondaryMap, packed_option::ReservedValue};
+use cranelift_entity::{SecondaryMap, packed_option::ReservedValue};
 use smallvec::{SmallVec, smallvec};
 
 pub(crate) struct Elaborator<'a> {
@@ -43,7 +41,7 @@ pub(crate) struct Elaborator<'a> {
     /// of a larger eclass, it's not valid to walk towards the root of a
     /// union tree: doing so would potentially equate values that fall
     /// on different branches of the dominator tree.
-    value_to_elaborated_value: ScopedHashMap<Value, ElaboratedValue>,
+    value_to_elaborated_value: ScopedValueMap,
     /// Map from Value to the best (lowest-cost) Value in its eclass
     /// (tree of union value-nodes).
     value_to_best_value: SecondaryMap<Value, BestEntry>,
@@ -130,6 +128,91 @@ struct ElaboratedValue {
     value: Value,
 }
 
+/// An `ElaboratedValue` and the scope it was inserted in.
+#[derive(Clone, Copy, Debug)]
+struct ScopedValue {
+    elaborated: ElaboratedValue,
+    level: u32,
+    generation: u32,
+}
+
+/// A map from `Value` to `ElaboratedValue` with nested scopes, whose entries
+/// disappear when their scope is left.
+///
+/// This has the semantics of `ScopedHashMap`, including lazy,
+/// generation-based deletion, but is indexed directly by `Value`: the keys are
+/// dense, and nearly every operand of every instruction is looked up here.
+struct ScopedValueMap {
+    entries: SecondaryMap<Value, ScopedValue>,
+    generation_by_depth: SmallVec<[u32; 8]>,
+    generation: u32,
+}
+
+impl ScopedValueMap {
+    fn new(num_values: usize) -> Self {
+        // No scope is ever this deep, so untouched entries are absent.
+        let mut entries = SecondaryMap::with_default(ScopedValue {
+            elaborated: ElaboratedValue {
+                in_block: Block::reserved_value(),
+                value: Value::reserved_value(),
+            },
+            level: u32::MAX,
+            generation: 0,
+        });
+        entries.resize(num_values);
+        Self {
+            entries,
+            generation_by_depth: smallvec![0],
+            generation: 0,
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: Value) -> Option<ElaboratedValue> {
+        let entry = self.entries.get(key)?;
+        let generation = self.generation_by_depth.get(entry.level as usize)?;
+        (*generation == entry.generation).then_some(entry.elaborated)
+    }
+
+    /// Insert at the given scope depth, unless `key` is already visible.
+    #[inline]
+    fn insert_if_absent_with_depth(
+        &mut self,
+        key: Value,
+        elaborated: ElaboratedValue,
+        depth: usize,
+    ) {
+        // A result that nothing uses has no best value, and is never looked
+        // up. Do not grow the table to the reserved index for it.
+        if key.is_reserved_value() || self.get(key).is_some() {
+            return;
+        }
+        self.entries[key] = ScopedValue {
+            elaborated,
+            level: depth as u32,
+            generation: self.generation_by_depth[depth],
+        };
+    }
+
+    #[inline]
+    fn insert_if_absent(&mut self, key: Value, elaborated: ElaboratedValue) {
+        self.insert_if_absent_with_depth(key, elaborated, self.depth());
+    }
+
+    fn increment_depth(&mut self) {
+        self.generation_by_depth.push(self.generation);
+    }
+
+    fn decrement_depth(&mut self) {
+        self.generation += 1;
+        self.generation_by_depth.pop();
+    }
+
+    fn depth(&self) -> usize {
+        self.generation_by_depth.len() - 1
+    }
+}
+
 #[derive(Clone, Debug)]
 struct LoopStackEntry {
     /// The loop identifier.
@@ -214,7 +297,7 @@ impl<'a> Elaborator<'a> {
             func,
             domtree,
             loop_analysis,
-            value_to_elaborated_value: ScopedHashMap::with_capacity(num_values),
+            value_to_elaborated_value: ScopedValueMap::new(num_values),
             value_to_best_value,
             loop_stack: smallvec![],
             active_loop_depth: 0,
@@ -327,80 +410,51 @@ impl<'a> Elaborator<'a> {
         0
     }
 
-    fn topo_sorted_values(&self) -> Vec<Value> {
-        #[derive(Debug)]
-        enum Event {
-            Enter,
-            Exit,
-        }
-        let mut stack = Vec::<(Event, Value)>::new();
+    // You might be expecting an assert that the best costs computed
+    // here are not infinity, however infinite cost *can* happen in
+    // practice. First, note that our cost function doesn't know about
+    // any shared structure in the dataflow graph, it only sums operand
+    // costs. (And trying to avoid that by deduping a single operation's
+    // operands is a losing game because you can always just add one
+    // indirection and go from `add(x, x)` to `add(foo(x), bar(x))` to
+    // hide the shared structure.) Given that blindness to sharing, we
+    // can make cost grow exponentially with a linear sequence of
+    // operations:
+    //
+    //     v0 = iconst.i32 1    ;; cost = 1
+    //     v1 = iadd v0, v0     ;; cost = 3 + 1 + 1
+    //     v2 = iadd v1, v1     ;; cost = 3 + 5 + 5
+    //     v3 = iadd v2, v2     ;; cost = 3 + 13 + 13
+    //     v4 = iadd v3, v3     ;; cost = 3 + 29 + 29
+    //     v5 = iadd v4, v4     ;; cost = 3 + 61 + 61
+    //     v6 = iadd v5, v5     ;; cost = 3 + 125 + 125
+    //     ;; etc...
+    //
+    // Such a chain can cause cost to saturate to infinity. How do we
+    // choose which e-node is best when there are multiple that have
+    // saturated to infinity? It doesn't matter. As long as invariant
+    // (2) for optimization rules is upheld by our rule set (see
+    // `cranelift/codegen/src/opts/README.md`) it is safe to choose
+    // *any* e-node in the e-class. At worst we will produce suboptimal
+    // code, but never an incorrectness.
 
-        // Traverse the CFG in pre-order so that, when we look at the
-        // instructions and operands inside each block, we see value defs before
-        // uses.
-        for block in crate::traversals::Dfs::new().pre_order_iter(&self.func) {
-            for inst in self.func.layout.block_insts(block) {
-                stack.extend(self.func.dfg.inst_values(inst).map(|v| (Event::Enter, v)));
-            }
-        }
-
-        // We pushed in the desired order, so popping would implicitly reverse
-        // that. Avoid that by reversing the initial stack before we start
-        // traversing the DFG.
-        stack.reverse();
-
-        let mut sorted = Vec::with_capacity(self.func.dfg.values().len());
-        let mut seen = EntitySet::<Value>::with_capacity(self.func.dfg.values().len());
-
-        // Post-order traversal of the DFG, visiting value defs before uses.
-        while let Some((event, value)) = stack.pop() {
-            match event {
-                Event::Enter => {
-                    if seen.insert(value) {
-                        stack.push((Event::Exit, value));
-                        match self.func.dfg.value_def(value) {
-                            ValueDef::Result(inst, _) => {
-                                stack.extend(
-                                    self.func
-                                        .dfg
-                                        .inst_values(inst)
-                                        .rev()
-                                        .filter(|v| !seen.contains(*v))
-                                        .map(|v| (Event::Enter, v)),
-                                );
-                            }
-                            ValueDef::Union(a, b) => {
-                                if !seen.contains(b) {
-                                    stack.push((Event::Enter, b));
-                                }
-                                if !seen.contains(a) {
-                                    stack.push((Event::Enter, a));
-                                }
-                            }
-                            ValueDef::Param(..) => {}
-                        }
-                    }
-                }
-                Event::Exit => {
-                    sorted.push(value);
-                }
-            }
-        }
-
-        sorted
-    }
-
+    /// Compute the best value of every value reachable from the skeleton.
+    ///
+    /// This is a post-order traversal of the DFG, so an instruction's operands'
+    /// costs are always computed before its own. Costs do not depend on which
+    /// such order is used.
     fn compute_best_values(&mut self) {
-        let sorted_values = self.topo_sorted_values();
+        enum Work {
+            Visit(Value),
+            Inst(Value, Inst),
+            Union(Value, Value, Value),
+        }
 
-        let best = &mut self.value_to_best_value;
-
-        // We can't make random decisions inside the fixpoint loop below because
-        // that could cause values to change on every iteration of the loop,
-        // which would make the loop never terminate. So in chaos testing
-        // mode we need a form of making suboptimal decisions that is fully
-        // deterministic. We choose to simply make the worst decision we know
-        // how to do instead of the best.
+        // We can't make random decisions inside the traversal below because
+        // a value's cost must be consistent between its uses. So in chaos
+        // testing mode we need a form of making suboptimal decisions that is
+        // fully deterministic. We choose to simply make the worst decision we
+        // know how to do instead of the best.
         let use_worst = self.ctrl_plane.get_decision();
 
         trace!(
@@ -412,89 +466,90 @@ impl<'a> Elaborator<'a> {
             }
         );
 
-        // Because the values are topologically sorted, we know that we will see
-        // defs before uses, so an instruction's operands' costs will already be
-        // computed by the time we are computing the cost for the current value
-        // and its instruction.
-        for value in sorted_values.iter().copied() {
-            let def = self.func.dfg.value_def(value);
-            trace!("computing best for value {:?} def {:?}", value, def);
+        let func = &*self.func;
+        let dfg = &func.dfg;
 
-            match def {
-                // Pick the best of the two options based on min-cost. This
-                // works because each element of `best` is a `(cost, value)`
-                // tuple; `cost` comes first so the natural comparison works
-                // based on cost, and breaks ties based on value number.
-                ValueDef::Union(x, y) => {
-                    debug_assert!(!best[x].1.is_reserved_value());
-                    debug_assert!(!best[y].1.is_reserved_value());
-                    best[value] = if use_worst {
-                        core::cmp::max(best[x], best[y])
-                    } else {
-                        core::cmp::min(best[x], best[y])
-                    };
-                    trace!(
-                        " -> best of union({:?}, {:?}) = {:?}",
-                        best[x], best[y], best[value]
-                    );
-                }
+        // An entry whose value is still reserved has not been visited. Values
+        // waiting for their operands are marked with an infinite cost.
+        let best = &mut self.value_to_best_value;
+        let mut stack = Vec::<Work>::new();
 
-                ValueDef::Param(_, _) => {
-                    best[value] = BestEntry(Cost::zero(), value);
-                }
-
-                // If the Inst is inserted into the layout (which is,
-                // at this point, only the side-effecting skeleton),
-                // then it must be computed and thus we give it zero
-                // cost.
-                ValueDef::Result(inst, _) => {
-                    if let Some(_) = self.func.layout.inst_block(inst) {
-                        best[value] = BestEntry(Cost::zero(), value);
-                    } else {
-                        let inst_data = &self.func.dfg.insts[inst];
-                        // N.B.: at this point we know that the opcode is
-                        // pure, so `pure_op_cost`'s precondition is
-                        // satisfied.
-                        let cost = Cost::of_pure_op(
-                            inst_data.opcode(),
-                            self.func.dfg.inst_values(inst).map(|value| {
-                                debug_assert!(!best[value].1.is_reserved_value());
-                                best[value].0
-                            }),
-                        );
-                        best[value] = BestEntry(cost, value);
-                        trace!(" -> cost of value {} = {:?}", value, cost);
+        for block in crate::traversals::Dfs::new().pre_order_iter(func) {
+            for root_inst in func.layout.block_insts(block) {
+                for root in dfg.inst_values(root_inst) {
+                    if best[root].1.is_reserved_value() {
+                        stack.push(Work::Visit(root));
+                    }
+                    while let Some(work) = stack.pop() {
+                        match work {
+                            Work::Visit(value) => {
+                                if !best[value].1.is_reserved_value() {
+                                    continue;
+                                }
+                                match dfg.value_def(value) {
+                                    // If the Inst is inserted into the layout
+                                    // (which is, at this point, only the
+                                    // side-effecting skeleton), then it must be
+                                    // computed and thus we give it zero cost.
+                                    // Its operands are roots of their own.
+                                    ValueDef::Result(inst, _)
+                                        if func.layout.inst_block(inst).is_some() =>
+                                    {
+                                        best[value] = BestEntry(Cost::zero(), value);
+                                    }
+                                    // Everything else is pure, and so has no
+                                    // operands besides its arguments.
+                                    ValueDef::Result(inst, _) => {
+                                        best[value] = BestEntry(Cost::infinity(), value);
+                                        stack.push(Work::Inst(value, inst));
+                                        for &arg in dfg.inst_args(inst) {
+                                            if best[arg].1.is_reserved_value() {
+                                                stack.push(Work::Visit(arg));
+                                            }
+                                        }
+                                    }
+                                    ValueDef::Union(x, y) => {
+                                        best[value] = BestEntry(Cost::infinity(), value);
+                                        stack.push(Work::Union(value, x, y));
+                                        stack.push(Work::Visit(y));
+                                        stack.push(Work::Visit(x));
+                                    }
+                                    ValueDef::Param(..) => {
+                                        best[value] = BestEntry(Cost::zero(), value);
+                                    }
+                                }
+                            }
+                            Work::Inst(value, inst) => {
+                                // N.B.: at this point we know that the opcode is
+                                // pure, so `of_pure_op`'s precondition is
+                                // satisfied.
+                                let cost = Cost::of_pure_op(
+                                    dfg.insts[inst].opcode(),
+                                    dfg.inst_args(inst).iter().map(|&arg| best[arg].0),
+                                );
+                                best[value] = BestEntry(cost, value);
+                                trace!(" -> cost of value {} = {:?}", value, cost);
+                            }
+                            // Pick the best of the two options based on
+                            // min-cost. This works because each element of
+                            // `best` is a `(cost, value)` tuple; `cost` comes
+                            // first so the natural comparison works based on
+                            // cost, and breaks ties based on value number.
+                            Work::Union(value, x, y) => {
+                                best[value] = if use_worst {
+                                    core::cmp::max(best[x], best[y])
+                                } else {
+                                    core::cmp::min(best[x], best[y])
+                                };
+                                trace!(
+                                    " -> best of union({:?}, {:?}) = {:?}",
+                                    best[x], best[y], best[value]
+                                );
+                            }
+                        }
                     }
                 }
-            };
-
-            // You might be expecting an assert that the best cost we just
-            // computed is not infinity, however infinite cost *can* happen in
-            // practice. First, note that our cost function doesn't know about
-            // any shared structure in the dataflow graph, it only sums operand
-            // costs. (And trying to avoid that by deduping a single operation's
-            // operands is a losing game because you can always just add one
-            // indirection and go from `add(x, x)` to `add(foo(x), bar(x))` to
-            // hide the shared structure.) Given that blindness to sharing, we
-            // can make cost grow exponentially with a linear sequence of
-            // operations:
-            //
-            //     v0 = iconst.i32 1    ;; cost = 1
-            //     v1 = iadd v0, v0     ;; cost = 3 + 1 + 1
-            //     v2 = iadd v1, v1     ;; cost = 3 + 5 + 5
-            //     v3 = iadd v2, v2     ;; cost = 3 + 13 + 13
-            //     v4 = iadd v3, v3     ;; cost = 3 + 29 + 29
-            //     v5 = iadd v4, v4     ;; cost = 3 + 61 + 61
-            //     v6 = iadd v5, v5     ;; cost = 3 + 125 + 125
-            //     ;; etc...
-            //
-            // Such a chain can cause cost to saturate to infinity. How do we
-            // choose which e-node is best when there are multiple that have
-            // saturated to infinity? It doesn't matter. As long as invariant
-            // (2) for optimization rules is upheld by our rule set (see
-            // `cranelift/codegen/src/opts/README.md`) it is safe to choose
-            // *any* e-node in the e-class. At worst we will produce suboptimal
-            // code, but never an incorrectness.
+            }
         }
     }
 
@@ -504,6 +559,14 @@ impl<'a> Elaborator<'a> {
     /// blockparams.
     fn elaborate_eclass_use(&mut self, value: Value, before: Inst) -> ElaboratedValue {
         debug_assert_ne!(value, Value::reserved_value());
+
+        // Most uses are of a value that is already available.
+        let best_value = self.value_to_best_value[value].1;
+        if let Some(elab_val) = self.value_to_elaborated_value.get(best_value) {
+            self.stats.elaborate_visit_node += 1;
+            self.stats.elaborate_memoize_hit += 1;
+            return elab_val;
+        }
 
         // Kick off the process by requesting this result
         // value.
@@ -579,13 +642,11 @@ impl<'a> Elaborator<'a> {
                     trace!("elaborate: value {} -> best {}", value, best_value);
                     debug_assert_ne!(best_value, Value::reserved_value());
 
-                    if let Some(elab_val) =
-                        self.value_to_elaborated_value.get(&NullCtx, &best_value)
-                    {
+                    if let Some(elab_val) = self.value_to_elaborated_value.get(best_value) {
                         // Value is available; use it.
                         trace!("elaborate: value {} -> {:?}", value, elab_val);
                         self.stats.elaborate_memoize_hit += 1;
-                        self.elab_result_stack.push(*elab_val);
+                        self.elab_result_stack.push(elab_val);
                         continue;
                     }
 
@@ -628,7 +689,12 @@ impl<'a> Elaborator<'a> {
                     // layout. First, enqueue all args to be
                     // elaborated. Push state to receive the results
                     // and later elab this inst.
-                    let num_args = self.func.dfg.inst_values(inst).count();
+                    //
+                    // The instruction is pure, so it has no block or
+                    // exception-context arguments.
+                    let args = self.func.dfg.inst_args(inst);
+                    debug_assert_eq!(args.len(), self.func.dfg.inst_values(inst).count());
+                    let num_args = args.len();
                     self.elab_stack.push(ElabStackEntry::PendingInst {
                         inst,
                         result_idx,
@@ -638,7 +704,7 @@ impl<'a> Elaborator<'a> {
 
                     // Push args in reverse order so we process the
                     // first arg first.
-                    for arg in self.func.dfg.inst_values(inst).rev() {
+                    for &arg in args.iter().rev() {
                         debug_assert_ne!(arg, Value::reserved_value());
                         self.elab_stack
                             .push(ElabStackEntry::Start { value: arg, before });
@@ -805,7 +871,6 @@ impl<'a> Elaborator<'a> {
                             };
                             let best_result = self.value_to_best_value[result];
                             self.value_to_elaborated_value.insert_if_absent_with_depth(
-                                &NullCtx,
                                 best_result.1,
                                 elab_value,
                                 scope_depth,
@@ -831,7 +896,6 @@ impl<'a> Elaborator<'a> {
                             };
                             let best_result = self.value_to_best_value[result];
                             self.value_to_elaborated_value.insert_if_absent_with_depth(
-                                &NullCtx,
                                 best_result.1,
                                 elab_value,
                                 scope_depth,
@@ -850,9 +914,15 @@ impl<'a> Elaborator<'a> {
                     self.func.layout.insert_inst(inst, before);
 
                     // Update the inst's arguments.
-                    self.func
+                    for (arg, elab_value) in self
+                        .func
                         .dfg
-                        .overwrite_inst_values(inst, arg_values.into_iter().map(|ev| ev.value));
+                        .inst_args_mut(inst)
+                        .iter_mut()
+                        .zip(arg_values.iter())
+                    {
+                        *arg = elab_value.value;
+                    }
 
                     // Now that we've consumed the arg values, pop
                     // them off the stack.
@@ -889,7 +959,8 @@ impl<'a> Elaborator<'a> {
             // elaboration for args of *any* branch must be inserted
             // before the *first* branch, because the branch group
             // must remain contiguous at the end of the block.
-            if self.func.dfg.insts[inst].opcode().is_branch() && first_branch == None {
+            let is_branch = self.func.dfg.insts[inst].opcode().is_branch();
+            if is_branch && first_branch == None {
                 first_branch = Some(inst);
             }
 
@@ -897,7 +968,12 @@ impl<'a> Elaborator<'a> {
             let before = first_branch.unwrap_or(inst);
             trace!(" -> inserting before {}", before);
 
-            elab_values.extend(self.func.dfg.inst_values(inst));
+            // Only branches have values besides their arguments.
+            if is_branch {
+                elab_values.extend(self.func.dfg.inst_values(inst));
+            } else {
+                elab_values.extend_from_slice(self.func.dfg.inst_args(inst));
+            }
             for arg in elab_values.iter_mut() {
                 trace!(" -> arg {}", *arg);
                 // Elaborate the arg, placing any newly-inserted insts
@@ -917,9 +993,17 @@ impl<'a> Elaborator<'a> {
                 trace!("   -> rewrote arg to {:?}", new_arg);
                 *arg = new_arg.value;
             }
-            self.func
-                .dfg
-                .overwrite_inst_values(inst, elab_values.drain(..));
+            if is_branch {
+                self.func
+                    .dfg
+                    .overwrite_inst_values(inst, elab_values.drain(..));
+            } else {
+                self.func
+                    .dfg
+                    .inst_args_mut(inst)
+                    .copy_from_slice(elab_values);
+                elab_values.clear();
+            }
 
             // We need to put the results of this instruction in the
             // map now.
@@ -927,7 +1011,6 @@ impl<'a> Elaborator<'a> {
                 trace!(" -> result {}", result);
                 let best_result = self.value_to_best_value[result];
                 self.value_to_elaborated_value.insert_if_absent(
-                    &NullCtx,
                     best_result.1,
                     ElaboratedValue {
                         in_block: block,
