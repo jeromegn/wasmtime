@@ -122,9 +122,10 @@ enum Handler {
 }
 
 /// The operations that emitted a function, for `MachBuffer::replay_blocks`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct BlockRecording {
     /// Each block's events, up to an `EndBlock`.
+    #[serde(with = "stream")]
     events: Box<[u8]>,
     /// Where in `events` each block starts, by block index.
     starts: Box<[u32]>,
@@ -134,10 +135,18 @@ pub(crate) struct BlockRecording {
     code_bytes: u32,
 }
 
-impl BlockRecording {
-    /// The heap memory this holds on to, not counting `Self`.
-    pub(crate) fn retained_bytes(&self) -> usize {
-        mem::size_of_val(&*self.events) + mem::size_of_val(&*self.starts)
+// The recording is already encoded. Copy the payload in bulk instead of
+// dispatching to the serializer once per instruction byte.
+mod stream {
+    use alloc::boxed::Box;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bytes(bytes)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Box<[u8]>, D::Error> {
+        <&[u8]>::deserialize(d).map(Box::from)
     }
 }
 
@@ -961,11 +970,10 @@ mod tests {
     }
 
     #[test]
-    fn retained_bytes_are_exact_and_bounded() {
+    fn recording_bounds_include_the_index() {
         let recording = record(&blocks(&[0, 1, 2, 3, 4, 5, 6]));
-        let expected = recording.events.len() + 4 * BLOCKS;
-        assert_eq!(recording.retained_bytes(), expected);
-        assert!(expected < MAX_RECORDING_BYTES);
+        assert_eq!(recording.starts.len(), BLOCKS);
+        assert!(recording.events.len() + 4 * BLOCKS < MAX_RECORDING_BYTES);
         assert!(recording.clone() == recording);
     }
 

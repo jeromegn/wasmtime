@@ -5,23 +5,30 @@
 //! The record is private to the compilation that made it. In particular,
 //! matching block counts never authorize reusing another function's code.
 
-use super::buffer::{
-    BlockRecording, MachBufferFinalized, MachBufferFrameLayout, MachBufferStackSlot,
-};
+use super::buffer::{BlockRecording, MachBufferFinalized, MachBufferFrameLayout};
 use super::{BlockIndex, CompiledCodeStencil, VCodeConstants};
 use crate::BlockProfile;
 use crate::ranges::Ranges;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::mem::size_of_val;
+use serde_derive::{Deserialize, Serialize};
 
 /// An in-memory record of a counted function's emission. Does not contain a
 /// reference to any compiler, module, execution counters or guest memory.
 #[derive(Clone, Debug, PartialEq)]
-pub struct BlockEmission(Arc<Emission>);
+pub struct BlockEmission(Arc<Packed>);
 
+/// Only the originating compiler creates or consumes these bytes. Keeping
+/// the event stream and CFG together also avoids retaining a dozen small
+/// backing allocations per function while waiting for the layout pass.
 #[derive(Debug, PartialEq)]
+struct Packed {
+    bytes: Box<[u8]>,
+    unpacked: usize,
+}
+
+#[derive(Serialize, Deserialize)]
 struct Emission {
     recording: BlockRecording,
     entry: BlockIndex,
@@ -64,7 +71,7 @@ impl BlockEmission {
             bytes.extend_from_slice(constant.as_slice());
             ends.push(bytes.len() as u32);
         }
-        Some(Self(Arc::new(Emission {
+        let raw = postcard::to_allocvec(&Emission {
             recording,
             entry,
             order: order.into_boxed_slice(),
@@ -74,22 +81,26 @@ impl BlockEmission {
             constants: bytes.into_boxed_slice(),
             ends: ends.into_boxed_slice(),
             frame: buffer.frame_layout.as_ref()?.clone(),
+        })
+        .ok()?;
+        // A tiny recording rarely benefits from a compression dictionary.
+        let packed = (raw.len() >= 1024)
+            .then(|| lz4_flex::block::compress(&raw))
+            .filter(|bytes| bytes.len() < raw.len());
+        let (bytes, unpacked) = match packed {
+            Some(bytes) => (bytes, raw.len()),
+            None => (raw, 0),
+        };
+        Some(Self(Arc::new(Packed {
+            bytes: bytes.into_boxed_slice(),
+            unpacked,
         })))
     }
 
     /// Heap bytes retained by this record, excluding allocator overhead.
     /// Clones share all these allocations.
     pub fn retained_bytes(&self) -> usize {
-        let r = &*self.0;
-        size_of::<Emission>()
-            + 2 * size_of::<usize>()
-            + r.recording.retained_bytes()
-            + size_of_val(&*r.order)
-            + r.succ_ranges.retained_bytes()
-            + size_of_val(&*r.successors)
-            + r.constants.len()
-            + size_of_val(&*r.ends)
-            + r.frame.stackslots.capacity() * size_of::<MachBufferStackSlot>()
+        size_of::<Packed>() + 2 * size_of::<usize>() + self.0.bytes.len()
     }
 
     /// Emit the same function without counters, applying the optional profile
@@ -102,7 +113,18 @@ impl BlockEmission {
             None
         }
         #[cfg(feature = "x86")]
-        self.0.emit_x64(profile)
+        {
+            let raw;
+            let bytes = if self.0.unpacked == 0 {
+                &*self.0.bytes
+            } else {
+                raw = lz4_flex::block::decompress(&self.0.bytes, self.0.unpacked).ok()?;
+                &raw[..]
+            };
+            postcard::from_bytes::<Emission>(bytes)
+                .ok()?
+                .emit_x64(profile)
+        }
     }
 }
 

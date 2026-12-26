@@ -694,6 +694,7 @@ dependencies = [
  "hashbrown 0.17.0",
  "libm",
  "log",
+ "lz4_flex",
  "mutatis",
  "postcard",
  "proptest",
@@ -2278,6 +2279,12 @@ checksum = "52d3a9855747c17eaf4383823f135220716ab49bea5fbea7dd42cc9a92f8aa31"
 dependencies = [
  "logos-codegen",
 ]
+
+[[package]]
+name = "lz4_flex"
+version = "0.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ef0d4ed8669f8f8826eb00dc878084aa8f253506c4fd5e8f58f5bce72ddb97e"
 
 [[package]]
 name = "mach2"
@@ -4551,6 +4558,7 @@ dependencies = [
  "cranelift-native",
  "encoding_rs",
  "env_logger 0.11.5",
+ "foldhash 0.2.0",
  "futures",
  "fxprof-processed-profile",
  "gimli 0.33.0",
@@ -4559,6 +4567,7 @@ dependencies = [
  "libtest-mimic",
  "log",
  "mach2 0.6.0",
+ "memchr",
  "memfd",
  "object 0.40.0",
  "once_cell",
@@ -4925,7 +4934,10 @@ dependencies = [
  "itertools 0.14.0",
  "log",
  "object 0.40.0",
+ "postcard",
  "pulley-interpreter",
+ "serde",
+ "sha2",
  "smallvec 1.15.1",
  "target-lexicon 0.13.5",
  "thiserror 2.0.17",

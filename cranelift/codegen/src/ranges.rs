@@ -6,6 +6,10 @@ use core::ops::Range;
 
 /// A list of contiguous index ranges.
 #[derive(Default, Debug, PartialEq)]
+#[cfg_attr(
+    feature = "incremental-cache",
+    derive(serde_derive::Serialize, serde_derive::Deserialize)
+)]
 pub struct Ranges {
     ranges: Vec<u32>,
     reverse: bool,
@@ -37,11 +41,6 @@ impl Ranges {
     /// Number of ranges in this list.
     pub fn len(&self) -> usize {
         self.ranges.len().saturating_sub(1)
-    }
-
-    #[cfg(feature = "incremental-cache")]
-    pub(crate) fn retained_bytes(&self) -> usize {
-        self.ranges.capacity() * size_of::<u32>()
     }
 
     /// Reserves capacity for at least `additional` more ranges to be
