@@ -27,7 +27,6 @@
 //! value a threaded edge passes on is defined in a block that dominates the
 //! skipped one, and so dominates the edge's source.
 
-use crate::FxHashMap;
 use crate::inst_predicates::is_pure_for_egraph;
 use crate::ir::condcodes::{CondCode, IntCC};
 use crate::ir::{
@@ -87,24 +86,49 @@ fn add_fact(facts: &mut Vec<(Key, bool)>, key: Key, value: bool) {
     }
 }
 
-fn intersect(sets: &[Facts]) -> Vec<(Key, bool)> {
-    let Some((first, rest)) = sets.split_first() else {
-        return Vec::new();
-    };
-    first
-        .iter()
-        .copied()
-        .filter(|(key, value)| rest.iter().all(|set| lookup(set, *key) == Some(*value)))
-        .collect()
+/// Edges can disappear or change targets during threading. Count the live
+/// edges and intersect their facts as they arrive, keeping the order of the
+/// first set. No predecessor lists or per-edge storage are needed.
+#[derive(Clone, Default)]
+struct Incoming {
+    expected: usize,
+    seen: usize,
+    common: Option<Facts>,
+}
+
+impl Incoming {
+    fn record(&mut self, facts: Facts) {
+        if self.seen == 0 {
+            self.common = Some(facts);
+        } else if let Some(common) = &mut self.common {
+            if !common.is_empty() && !Rc::ptr_eq(common, &facts) {
+                Rc::make_mut(common).retain(|&(key, val)| lookup(&facts, key) == Some(val));
+            }
+        }
+        self.seen += 1;
+    }
+
+    fn take(&mut self) -> Vec<(Key, bool)> {
+        let common = self.common.take();
+        if self.seen == self.expected {
+            common.map(Rc::unwrap_or_clone).unwrap_or_default()
+        } else {
+            // A predecessor has not been visited yet (a loop header).
+            Vec::new()
+        }
+    }
+}
+
+/// Fork one path with room for the branch fact, reusing storage for the other.
+fn fork(facts: Vec<(Key, bool)>) -> [Vec<(Key, bool)>; 2] {
+    let mut taken = Vec::with_capacity((facts.len() + 1).min(MAX_FACTS));
+    taken.extend_from_slice(&facts);
+    [taken, facts]
 }
 
 struct Pass<'a> {
     func: &'a mut Function,
-    /// Predecessor blocks of each block, one entry per edge.
-    preds: SecondaryMap<Block, Vec<Block>>,
-    /// Facts of each edge already walked into a block.
-    incoming: SecondaryMap<Block, Vec<Facts>>,
-    rpo_index: SecondaryMap<Block, u32>,
+    incoming: SecondaryMap<Block, Incoming>,
     processed: EntitySet<Block>,
     /// Blocks an edge may skip, given a known outcome.
     threadable: EntitySet<Block>,
@@ -112,12 +136,11 @@ struct Pass<'a> {
 }
 
 /// The successors of `inst`, one per edge.
-fn successors(func: &Function, inst: Inst) -> Vec<Block> {
+fn successors(func: &Function, inst: Inst) -> impl Iterator<Item = Block> + '_ {
     func.dfg.insts[inst]
         .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
         .iter()
         .map(|call| call.block(&func.dfg.value_lists))
-        .collect()
 }
 
 impl<'a> Pass<'a> {
@@ -292,33 +315,40 @@ impl<'a> Pass<'a> {
         (block, args)
     }
 
-    fn remove_pred(&mut self, block: Block, pred: Block) {
-        let preds = &mut self.preds[block];
-        if let Some(position) = preds.iter().position(|candidate| *candidate == pred) {
-            preds.swap_remove(position);
+    /// Update edge counts now, but only propagate facts after deciding
+    /// whether an unconditional jump becomes a pair of conditional edges.
+    fn redirect(
+        &mut self,
+        source: Block,
+        call: crate::ir::BlockCall,
+        facts: &[(Key, bool)],
+    ) -> crate::ir::BlockCall {
+        let block = call.block(&self.func.dfg.value_lists);
+        if !self.threadable.contains(block) || self.processed.contains(block) {
+            return call;
         }
+        let args = call.args(&self.func.dfg.value_lists).collect();
+        let (target, target_args) = self.thread(source, block, args, facts);
+        if target == block {
+            return call;
+        }
+        self.changed = true;
+        self.incoming[block].expected -= 1;
+        self.incoming[target].expected += 1;
+        self.func.dfg.block_call(target, target_args.iter())
     }
 
-    /// Walks one edge out of `source`: threads it, rewrites `call` when its
-    /// target changed, and records its facts at the final target.
     fn finish_edge(
         &mut self,
         source: Block,
         call: crate::ir::BlockCall,
-        facts: Facts,
+        facts: Vec<(Key, bool)>,
     ) -> crate::ir::BlockCall {
-        let block = call.block(&self.func.dfg.value_lists);
-        let args: Vec<BlockArg> = call.args(&self.func.dfg.value_lists).collect();
-        let (target, target_args) = self.thread(source, block, args, &facts);
-        let call = if target != block {
-            self.changed = true;
-            self.remove_pred(block, source);
-            self.preds[target].push(source);
-            self.func.dfg.block_call(target, target_args.iter())
-        } else {
-            call
-        };
-        self.incoming[target].push(facts);
+        let call = self.redirect(source, call, &facts);
+        let target = call.block(&self.func.dfg.value_lists);
+        if !self.processed.contains(target) {
+            self.incoming[target].record(Rc::new(facts));
+        }
         call
     }
 
@@ -382,22 +412,20 @@ impl<'a> Pass<'a> {
 
     fn visit(&mut self, block: Block, entry: Block) {
         let terminator = self.func.layout.last_inst(block).unwrap();
-        if block != entry && self.preds[block].is_empty() {
+        if block != entry && self.incoming[block].expected == 0 {
             // Every edge into this block was threaded past it or folded away.
             for successor in successors(self.func, terminator) {
-                self.remove_pred(successor, block);
+                self.incoming[successor].expected -= 1;
             }
             return;
         }
-        let walked = block != entry
-            && self.preds[block].iter().all(|pred| self.processed.contains(*pred));
-        let mut facts = if walked { intersect(&self.incoming[block]) } else { Vec::new() };
-        self.incoming[block] = Vec::new();
+        let mut facts = self.incoming[block].take();
 
         // Conditional traps: one that cannot fire goes; any other establishes
         // its condition for what follows.
-        let insts: Vec<Inst> = self.func.layout.block_insts(block).collect();
-        for inst in insts {
+        let mut next = self.func.layout.first_inst(block);
+        while let Some(inst) = next {
+            next = self.func.layout.next_inst(inst);
             let (arg, traps_when) = match self.func.dfg.insts[inst] {
                 InstructionData::CondTrap { opcode: Opcode::Trapz, arg, .. } => (arg, false),
                 InstructionData::CondTrap { opcode: Opcode::Trapnz, arg, .. } => (arg, true),
@@ -420,27 +448,29 @@ impl<'a> Pass<'a> {
 
         match self.func.dfg.insts[terminator] {
             InstructionData::Jump { destination, .. } => {
-                let call = self.finish_edge(block, destination, Rc::new(facts.clone()));
+                let call = self.redirect(block, destination, &facts);
                 let target = call.block(&self.func.dfg.value_lists);
                 if let Some((arg, targets)) = self.branch_past(block, call) {
-                    // Undo the edge's bookkeeping, then walk the two new edges.
-                    self.incoming[target].pop();
-                    self.remove_pred(target, block);
+                    self.incoming[target].expected -= 1;
                     self.changed = true;
                     let cond = self.canon(arg, &[], 0);
                     let mut calls = [call; 2];
-                    for (index, (next, next_args)) in targets.into_iter().enumerate() {
-                        self.preds[next].push(block);
-                        let mut edge = facts.clone();
+                    for (index, ((next, next_args), mut edge)) in
+                        targets.into_iter().zip(fork(facts)).enumerate()
+                    {
+                        self.incoming[next].expected += 1;
                         if let Cond::Key(key, when) = cond {
                             add_fact(&mut edge, key, when == (index == 0));
                         }
                         let next_call = self.func.dfg.block_call(next, next_args.iter());
-                        calls[index] = self.finish_edge(block, next_call, Rc::new(edge));
+                        calls[index] = self.finish_edge(block, next_call, edge);
                     }
                     self.func.dfg.insts[terminator] =
                         InstructionData::Brif { opcode: Opcode::Brif, arg, blocks: calls };
                 } else {
+                    if !self.processed.contains(target) {
+                        self.incoming[target].record(Rc::new(facts));
+                    }
                     self.func.dfg.insts[terminator] =
                         InstructionData::Jump { opcode: Opcode::Jump, destination: call };
                 }
@@ -451,20 +481,19 @@ impl<'a> Pass<'a> {
                     Some(value) => {
                         let (taken, other) = if value { (blocks[0], blocks[1]) } else { (blocks[1], blocks[0]) };
                         let other = other.block(&self.func.dfg.value_lists);
-                        self.remove_pred(other, block);
-                        let call = self.finish_edge(block, taken, Rc::new(facts));
+                        self.incoming[other].expected -= 1;
+                        let call = self.finish_edge(block, taken, facts);
                         self.func.dfg.insts[terminator] =
                             InstructionData::Jump { opcode: Opcode::Jump, destination: call };
                         self.changed = true;
                     }
                     None => {
                         let mut calls = blocks;
-                        for (index, outcome) in [(0, true), (1, false)] {
-                            let mut edge = facts.clone();
+                        for (index, mut edge) in fork(facts).into_iter().enumerate() {
                             if let Cond::Key(key, when) = cond {
-                                add_fact(&mut edge, key, when == outcome);
+                                add_fact(&mut edge, key, when == (index == 0));
                             }
-                            calls[index] = self.finish_edge(block, blocks[index], Rc::new(edge));
+                            calls[index] = self.finish_edge(block, blocks[index], edge);
                         }
                         self.func.dfg.insts[terminator] =
                             InstructionData::Brif { opcode: Opcode::Brif, arg, blocks: calls };
@@ -472,9 +501,14 @@ impl<'a> Pass<'a> {
                 }
             }
             _ => {
-                let facts = Rc::new(facts);
-                for successor in successors(self.func, terminator) {
-                    self.incoming[successor].push(facts.clone());
+                let mut edges = successors(self.func, terminator);
+                if let Some(first) = edges.next() {
+                    let facts = Rc::new(facts);
+                    for target in core::iter::once(first).chain(edges) {
+                        if !self.processed.contains(target) {
+                            self.incoming[target].record(facts.clone());
+                        }
+                    }
                 }
             }
         }
@@ -498,23 +532,17 @@ pub fn run(func: &mut Function) -> bool {
     let mut rpo = Vec::new();
     {
         let mut seen = EntitySet::<Block>::new();
-        let mut stack = alloc::vec![(entry, 0usize)];
+        let edges = |block| successors(func, func.layout.last_inst(block).unwrap());
+        let mut stack = alloc::vec![(entry, edges(entry))];
         seen.insert(entry);
-        let mut pending = alloc::vec![successors(func, func.layout.last_inst(entry).unwrap())];
-        while let Some((block, index)) = stack.last().copied() {
-            match pending.last().unwrap().get(index).copied() {
-                Some(successor) => {
-                    stack.last_mut().unwrap().1 += 1;
-                    if seen.insert(successor) {
-                        stack.push((successor, 0));
-                        pending.push(successors(func, func.layout.last_inst(successor).unwrap()));
-                    }
+        while let Some((block, pending)) = stack.last_mut() {
+            if let Some(successor) = pending.next() {
+                if seen.insert(successor) {
+                    stack.push((successor, edges(successor)));
                 }
-                None => {
-                    rpo.push(block);
-                    stack.pop();
-                    pending.pop();
-                }
+            } else {
+                rpo.push(*block);
+                stack.pop();
             }
         }
         rpo.reverse();
@@ -523,13 +551,11 @@ pub fn run(func: &mut Function) -> bool {
         return false;
     }
 
-    let mut rpo_index = SecondaryMap::<Block, u32>::with_default(u32::MAX);
-    for (index, block) in rpo.iter().enumerate() {
-        rpo_index[*block] = index as u32;
-    }
-    let mut preds = SecondaryMap::<Block, Vec<Block>>::new();
-    // Blocks defining a value that another block uses.
-    let mut escapes = EntitySet::<Block>::new();
+    let mut incoming = SecondaryMap::<Block, Incoming>::new();
+    // Blocks defining a value that another block uses, or entered by
+    // a back-edge. Neither kind may be threaded past.
+    let mut pinned = EntitySet::<Block>::new();
+    let mut visited = EntitySet::<Block>::new();
     for &block in &rpo {
         for inst in func.layout.block_insts(block) {
             for value in func.dfg.inst_values(inst) {
@@ -541,7 +567,7 @@ pub fn run(func: &mut Function) -> bool {
                 };
                 match owner {
                     Some(owner) if owner != block => {
-                        escapes.insert(owner);
+                        pinned.insert(owner);
                     }
                     Some(_) => {}
                     // Not laid out, or a union: threading past nothing.
@@ -550,18 +576,18 @@ pub fn run(func: &mut Function) -> bool {
             }
         }
         let terminator = func.layout.last_inst(block).unwrap();
+        visited.insert(block);
         for successor in successors(func, terminator) {
-            preds[successor].push(block);
+            incoming[successor].expected += 1;
+            if visited.contains(successor) {
+                pinned.insert(successor);
+            }
         }
     }
 
     let mut threadable = EntitySet::<Block>::new();
     for &block in &rpo {
-        if block == entry || escapes.contains(block) {
-            continue;
-        }
-        // A loop header keeps its edges: threading one would hide the loop.
-        if preds[block].iter().any(|pred| rpo_index[*pred] >= rpo_index[block]) {
+        if block == entry || pinned.contains(block) {
             continue;
         }
         let terminator = func.layout.last_inst(block).unwrap();
@@ -583,9 +609,7 @@ pub fn run(func: &mut Function) -> bool {
 
     let mut pass = Pass {
         func,
-        preds,
-        incoming: SecondaryMap::new(),
-        rpo_index,
+        incoming,
         processed: EntitySet::new(),
         threadable,
         changed: false,
@@ -593,6 +617,5 @@ pub fn run(func: &mut Function) -> bool {
     for &block in &rpo {
         pass.visit(block, entry);
     }
-    let _ = &pass.rpo_index;
     pass.changed
 }
