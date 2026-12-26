@@ -738,11 +738,16 @@ impl StackSlots {
         self.stack_slots.get(&val).copied()
     }
 
-    fn get_or_create_stack_slot(&mut self, func: &mut Function, val: ir::Value) -> ir::StackSlot {
-        debug_assert!(!func.dfg.value_is_alias(val));
+    fn get_or_create_stack_slot(
+        &mut self,
+        dfg: &ir::DataFlowGraph,
+        slots: &mut ir::StackSlots,
+        val: ir::Value,
+    ) -> ir::StackSlot {
+        debug_assert!(!dfg.value_is_alias(val));
         *self.stack_slots.entry(val).or_insert_with(|| {
             log::trace!("rewriting:     {val:?} needs a stack slot");
-            let ty = func.dfg.value_type(val);
+            let ty = dfg.value_type(val);
             let size = ty.bytes();
             match self.free_stack_slots[SlotSize::unwrap_new(size)].pop() {
                 Some(slot) => {
@@ -752,7 +757,7 @@ impl StackSlots {
                 None => {
                     debug_assert!(size.is_power_of_two());
                     let log2_size = size.ilog2();
-                    let slot = func.create_sized_stack_slot(ir::StackSlotData::new(
+                    let slot = slots.push(ir::StackSlotData::new(
                         ir::StackSlotKind::ExplicitSlot,
                         size,
                         log2_size.try_into().unwrap(),
@@ -1220,45 +1225,47 @@ impl SafepointSpiller {
 
         // Phase 1: Assign stack slots in post-order, preserving exact live-range
         // slot reuse before any IR mutation.
-        let mut vals: SmallVec<[ir::Value; 8]> = SmallVec::new();
+        // Only the stack-slot table changes here. Borrow it separately
+        // so we can walk the DFG operands without copying them first.
+        let dfg = &func.stencil.dfg;
+        let slots = &mut func.stencil.sized_stack_slots;
         for block_index in 0..num_blocks {
             let block = self.liveness.post_order[block_index];
             for &val in &self.liveness.live_outs[block_index] {
                 if self.liveness.live_across_any_safepoint.contains(val) {
-                    self.stack_slots.get_or_create_stack_slot(func, val);
+                    self.stack_slots.get_or_create_stack_slot(dfg, slots, val);
                 }
             }
-            let mut option_inst = func.layout.last_inst(block);
+            let mut option_inst = func.stencil.layout.last_inst(block);
             while let Some(inst) = option_inst {
-                option_inst = func.layout.prev_inst(inst);
-                for &val in func.dfg.inst_results(inst) {
+                option_inst = func.stencil.layout.prev_inst(inst);
+                for &val in dfg.inst_results(inst) {
                     if let Some(slot) = self.stack_slots.get(val) {
-                        let size = SlotSize::try_from(func.dfg.value_type(val)).unwrap();
+                        let size = SlotSize::try_from(dfg.value_type(val)).unwrap();
                         self.stack_slots.free_stack_slot(size, slot);
                     }
                 }
                 if let Some(live) = self.liveness.safepoints.get(&inst) {
                     for &val in live {
-                        self.stack_slots.get_or_create_stack_slot(func, val);
+                        self.stack_slots.get_or_create_stack_slot(dfg, slots, val);
                     }
                 }
-                vals.clear();
-                vals.extend(func.dfg.inst_values(inst));
-                for val in vals.drain(..) {
-                    let val = func.dfg.resolve_aliases(val);
+                for val in dfg.inst_values(inst) {
+                    let val = dfg.resolve_aliases(val);
                     if self.liveness.live_across_any_safepoint.contains(val) {
-                        self.stack_slots.get_or_create_stack_slot(func, val);
+                        self.stack_slots.get_or_create_stack_slot(dfg, slots, val);
                     }
                 }
             }
-            for &val in func.dfg.block_params(block) {
+            for &val in dfg.block_params(block) {
                 if let Some(slot) = self.stack_slots.get(val) {
-                    let size = SlotSize::try_from(func.dfg.value_type(val)).unwrap();
+                    let size = SlotSize::try_from(dfg.value_type(val)).unwrap();
                     self.stack_slots.free_stack_slot(size, slot);
                 }
             }
         }
 
+        let mut vals: SmallVec<[ir::Value; 8]> = SmallVec::new();
         // A hot safepoint uses the spill at the definition. Cold safepoints
         // can defer their spills if the rewrite proves that no reload can
         // precede them.
@@ -1542,7 +1549,14 @@ impl SafepointSpiller {
 
                 // Rewrite operands of `inst` using cached SSA values where valid.
                 vals.clear();
-                vals.extend(func.dfg.inst_values(inst));
+                // Only branches (including try_call) have operands outside
+                // the plain argument slice, such as edge arguments.
+                let branch = func.dfg.insts[inst].opcode().is_branch();
+                if branch {
+                    vals.extend(func.dfg.inst_values(inst));
+                } else {
+                    vals.extend_from_slice(func.dfg.inst_args(inst));
+                }
                 let mut replaced_any = false;
                 for val in &mut vals {
                     let orig = func.dfg.resolve_aliases(*val);
@@ -1572,9 +1586,11 @@ impl SafepointSpiller {
                     }
                 }
                 if replaced_any {
-                    func.dfg.overwrite_inst_values(inst, vals.drain(..));
-                } else {
-                    vals.clear();
+                    if branch {
+                        func.dfg.overwrite_inst_values(inst, vals.drain(..));
+                    } else {
+                        func.dfg.inst_args_mut(inst).copy_from_slice(&vals);
+                    }
                 }
 
                 // Record stack map entries and invalidate live values at safepoint.
