@@ -169,6 +169,29 @@ impl CompiledFunction {
         }
     }
 
+    /// Offscript: panic unless both are the same code with the same metadata.
+    pub(crate) fn assert_same(&self, other: &Self, symbol: &str) {
+        assert!(self.buffer.data() == other.buffer.data(), "replayed machine code: {symbol}");
+        // Relocations, traps, call sites, exception handlers, stack maps,
+        // unwind instructions, source locations and the frame layout.
+        assert!(self.buffer == other.buffer, "replayed code metadata: {symbol}");
+        assert!(self.name_map == other.name_map, "replayed relocation names: {symbol}");
+        assert_eq!(self.alignment, other.alignment, "replayed alignment: {symbol}");
+        let (a, b) = (&self.metadata, &other.metadata);
+        assert!(a.address_map == b.address_map, "replayed address map: {symbol}");
+        assert!(a.unwind_info == b.unwind_info, "replayed unwind information: {symbol}");
+        // These need debugging, which excludes replaying.
+        for function in [self, other] {
+            assert!(
+                function.metadata.cfa_unwind_info.is_none()
+                    && function.metadata.value_labels_ranges.is_empty()
+                    && function.debug_slot_descriptor.is_none()
+                    && function.breakpoint_patch_points.is_empty(),
+                "debug information in a replayed function: {symbol}"
+            );
+        }
+    }
+
     /// Returns an iterator to the function's relocation information.
     pub fn relocations(&self) -> impl Iterator<Item = Relocation> + '_ {
         self.buffer

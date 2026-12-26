@@ -2,6 +2,7 @@ use crate::TRAP_INTERNAL_ASSERT;
 use crate::function_cache_stats::{self as stats, Timer, Stamp};
 use std::sync::atomic::Ordering::Relaxed;
 use crate::alias_region::AliasRegions;
+use crate::block_templates::{BlockTemplates, Replayed};
 use crate::debug::DwarfSectionRelocTarget;
 use crate::func_environ::FuncEnvironment;
 use crate::translate::{FuncTranslator, VmctxLoadChain};
@@ -21,7 +22,7 @@ use cranelift_codegen::isa::{
 };
 use cranelift_codegen::print_errors::pretty_error;
 use cranelift_codegen::{
-    CompiledCode, Context, MachBufferDebugTagList, MachBufferFrameLayout, MachCallSiteItem,
+    BlockProfile, CompiledCode, Context, MachBufferDebugTagList, MachBufferFrameLayout, MachCallSiteItem,
     MachDebugTagPos,
 };
 use cranelift_entity::PrimaryMap;
@@ -41,7 +42,7 @@ use wasmparser::{FuncValidatorAllocations, FunctionBody};
 use wasmtime_environ::error::{Context as _, Result};
 use wasmtime_environ::obj::{ELF_WASMTIME_EXCEPTIONS, ELF_WASMTIME_FRAMES};
 use wasmtime_environ::{
-    Abi, AddressMapSection, BuiltinFunctionIndex, CacheStore, CompileError, CompiledFunctionBody,
+    Abi, AddressMapSection, BlockReuse, BuiltinFunctionIndex, CacheStore, CompileError, CompiledFunctionBody,
     DefinedFuncIndex, FlagValue, FrameInstPos, FrameStackShape, FrameStateSlotBuilder,
     FrameTableBuilder, FuncKey, FunctionBodyData, FunctionLoc, GetPtrSize, HostCall,
     InliningCompiler, ModulePC, ModuleStartup, ModuleTranslation, ModuleTypesBuilder, PtrSize,
@@ -62,6 +63,17 @@ struct CachedInlining {
     compiled: Option<CompiledFunction>,
 }
 
+/// Offscript: what to do with a function's emission template once the function
+/// is compiled. Inlining can drop and translate a function again before that.
+struct TemplateJob {
+    templates: Arc<BlockTemplates>,
+    functions: usize,
+    function: DefinedFuncIndex,
+    needs_gc_heap: bool,
+    /// Compare the replayed function with this one instead of recording.
+    verify: bool,
+}
+
 struct CompilerContext {
     func_translator: FuncTranslator,
     codegen_context: Context,
@@ -73,6 +85,7 @@ struct CompilerContext {
     pretranslation: Option<([u8; 32], bool)>,
     pretranslation_reloc_funcs: Vec<ir::UserExternalName>,
     verify_pretranslation: Option<Box<(CompiledCode, Vec<ir::UserExternalName>)>>,
+    template_job: Option<TemplateJob>,
 }
 
 impl Default for CompilerContext {
@@ -88,6 +101,7 @@ impl Default for CompilerContext {
             pretranslation: None,
             pretranslation_reloc_funcs: Vec::new(),
             verify_pretranslation: None,
+            template_job: None,
         }
     }
 }
@@ -109,6 +123,7 @@ pub struct Compiler {
     pretranslation_engine_key: OnceLock<[u8; 32]>,
     pretranslation_enabled: bool,
     pretranslation_verify: bool,
+    verify_replay: bool,
     profile_cache: bool,
 }
 
@@ -164,6 +179,7 @@ impl Compiler {
             pretranslation_engine_key: OnceLock::new(),
             pretranslation_enabled: std::env::var_os("WASMTIME_PRETRANSLATION_CACHE").as_deref() != Some(std::ffi::OsStr::new("0")),
             pretranslation_verify: std::env::var_os("WASMTIME_PRETRANSLATION_VERIFY").is_some(),
+            verify_replay: std::env::var_os("OFFSCRIPT_VERIFY_REPLAY").is_some_and(|v| v != "0"),
             profile_cache: std::env::var_os("WASMTIME_FUNCTION_CACHE_PROFILE").is_some(),
         }
     }
@@ -197,13 +213,7 @@ impl Compiler {
         context.func.signature = wasm_call_signature(isa, wasm_func_ty, &self.tunables);
         let (namespace, index) = key.into_raw_parts();
         context.func.name = UserFuncName::User(UserExternalName { namespace, index });
-        context.func.params.block_profile = translation
-            .block_profiles
-            .as_ref()
-            .and_then(|profiles| profiles.get(def_func_index))
-            .map(|(fingerprint, counts, range)| {
-                cranelift_codegen::BlockProfile::new(fingerprint, counts.clone(), range)
-            });
+        context.func.params.block_profile = block_profile(translation, def_func_index);
 
         if self.tunables.debug_native {
             context.func.collect_debug_info();
@@ -295,6 +305,18 @@ impl Compiler {
             compiler.cx.debug_slot_descriptor = Some(slot_builder);
         }
 
+        if let Some((templates, record)) = self.block_templates(translation) {
+            let functions = defined_functions(translation);
+            let wanted = if record { templates.start(functions) } else { self.verify_replay };
+            compiler.cx.template_job = wanted.then(|| TemplateJob {
+                templates,
+                functions,
+                function: def_func_index,
+                needs_gc_heap,
+                verify: !record,
+            });
+        }
+
         #[cfg(feature = "timing")]
         {
             let timing = cranelift_codegen::timing::take_current();
@@ -306,6 +328,100 @@ impl Compiler {
             code: box_dyn_any_compiler_context(Some(compiler.cx)),
             needs_gc_heap,
         })
+    }
+
+    /// Offscript: the templates that this compilation records (`true`) or
+    /// replays (`false`). Settings that need more than the emitted code, or
+    /// that disable inlining, do neither. A template has no counters, so it
+    /// cannot stand in for code that should count.
+    fn block_templates(
+        &self,
+        translation: &ModuleTranslation<'_>,
+    ) -> Option<(Arc<BlockTemplates>, bool)> {
+        let (templates, record) = match translation.block_profiles.as_ref()?.reuse.as_ref()? {
+            BlockReuse::Record(templates) => (templates, true),
+            BlockReuse::Replay(templates) => (templates, false),
+        };
+        let flags = self.isa.flags();
+        if !translation.pretranslation_inlining
+            || flags.enable_block_counters() != record
+            || flags.machine_code_cfg_info()
+            || self.tunables.debug_native
+            || self.tunables.debug_guest
+            || self.wmemcheck
+            || self.clif_dir.is_some()
+        {
+            return None;
+        }
+        Some((templates.clone().downcast().ok()?, record))
+    }
+
+    /// Offscript: native code for a function from the module's templates.
+    fn replay_function(
+        &self,
+        translation: &ModuleTranslation<'_>,
+        key: FuncKey,
+        body: &FunctionBody<'_>,
+    ) -> Option<Replayed> {
+        let (templates, record) = self.block_templates(translation)?;
+        if record || self.verify_replay {
+            return None;
+        }
+        let (_, function) = key.unwrap_defined_wasm_function();
+        let replayed = templates.replay(
+            defined_functions(translation),
+            function,
+            body.range(),
+            block_profile(translation, function).as_ref(),
+        );
+        if replayed.is_none() {
+            // The other functions need their IR for inlining, and the calls
+            // that translate a dropped function again must not return native
+            // code. Do not replay the rest of the module.
+            templates.close();
+        }
+        replayed
+    }
+
+    /// Validate a replayed function's body under the current features, as
+    /// translation would have, and turn it into a native hit.
+    fn finish_replay(
+        &self,
+        replayed: Replayed,
+        input: FunctionBodyData<'_>,
+    ) -> Result<CompiledFunctionBody, CompileError> {
+        // `release_caches` follows every function, so a pooled context would
+        // be built here just for its validator allocations.
+        let mut validator = input.validator.into_validator(Default::default());
+        {
+            let _timer = Timer::new(self.profile_cache, &stats::VALIDATE_NS);
+            validator.validate(&input.body).map_err(wasmtime_environ::WasmError::from)?;
+        }
+        let function = self.materialize_pretranslated(replayed.names, replayed.code, &input.body)?;
+        Ok(CompiledFunctionBody {
+            code: box_dyn_any(CachedInlining { compiled: Some(function) }),
+            needs_gc_heap: replayed.needs_gc_heap,
+        })
+    }
+
+    /// `OFFSCRIPT_VERIFY_REPLAY=1`: replay a function that was just compiled
+    /// with `profile` and panic if the results differ.
+    fn verify_replay(
+        &self,
+        job: &TemplateJob,
+        profile: Option<&BlockProfile>,
+        body: &FunctionBody<'_>,
+        compiled: &CompiledFunction,
+        symbol: &str,
+    ) -> Result<(), CompileError> {
+        let replayed = job.templates.replay(job.functions, job.function, body.range(), profile);
+        let Some(replayed) = replayed else {
+            panic!("no emission template to verify for {symbol}");
+        };
+        assert_eq!(replayed.needs_gc_heap, job.needs_gc_heap, "replayed GC heap use: {symbol}");
+        self.materialize_pretranslated(replayed.names, replayed.code, body)?
+            .assert_same(compiled, symbol);
+        Ok(())
     }
 
     fn compile_function_cached(
@@ -382,7 +498,7 @@ impl Compiler {
                 self.contexts.lock().unwrap().push(compiler.cx);
                 result.map_err(wasmtime_environ::WasmError::from)?;
                 let needs_gc_heap = entry.needs_gc_heap;
-                let function = self.materialize_pretranslated(entry, code, &input.body)?;
+                let function = self.materialize_pretranslated(entry.names, code, &input.body)?;
                 let code = if inlining {
                     box_dyn_any(CachedInlining { compiled: Some(function) })
                 } else { box_dyn_any_compiled_function(function) };
@@ -400,13 +516,13 @@ impl Compiler {
         Ok(result)
     }
 
-    fn materialize_pretranslated(&self, entry: PretranslationEntry, code: CompiledCode, body: &FunctionBody<'_>) -> Result<CompiledFunction, CompileError> {
+    fn materialize_pretranslated(&self, names: Vec<ir::UserExternalName>, code: CompiledCode, body: &FunctionBody<'_>) -> Result<CompiledFunction, CompileError> {
         let _timer = Timer::new(self.profile_cache, &stats::MATERIALIZE_NS);
         let alignment = code.buffer.min_alignment.max(self.isa.function_alignment().preferred);
         let unwind = if self.isa.flags().unwind_info() {
             code.create_unwind_info(&*self.isa).map_err(|e| CompileError::Codegen(e.to_string()))?
         } else { None };
-        let mut result = CompiledFunction::new(code.buffer, PrimaryMap::from(entry.names), alignment);
+        let mut result = CompiledFunction::new(code.buffer, PrimaryMap::from(names), alignment);
         result.set_address_map(body.range().start.try_into().unwrap(), body.as_bytes().len().try_into().unwrap(), self.tunables.generate_address_map);
         if let Some(unwind) = unwind { result.set_unwind_info(unwind); }
         Ok(result)
@@ -761,6 +877,9 @@ impl wasmtime_environ::Compiler for Compiler {
         &self, translation: &ModuleTranslation<'_>, key: FuncKey,
         input: FunctionBodyData<'_>, types: &ModuleTypesBuilder, symbol: &str,
     ) -> Result<CompiledFunctionBody, CompileError> {
+        if let Some(replayed) = self.replay_function(translation, key, &input.body) {
+            return self.finish_replay(replayed, input);
+        }
         if translation.pretranslation_inlining {
             self.compile_function_cached(translation, key, input, types, symbol, true)
         } else {
@@ -779,6 +898,11 @@ impl wasmtime_environ::Compiler for Compiler {
         &self, translation: &ModuleTranslation<'_>, key: FuncKey,
         input: FunctionBodyData<'_>, types: &ModuleTypesBuilder, symbol: &str,
     ) -> Result<CompiledFunctionBody, CompileError> {
+        // The module is inlined after all, so `compile_function` must not
+        // return native code for it from here on.
+        if let Some((templates, false)) = self.block_templates(translation) {
+            templates.close();
+        }
         self.translate_function(translation, key, input, types, symbol)
     }
 
@@ -1147,6 +1271,19 @@ impl wasmtime_environ::Compiler for Compiler {
 /// The largest callee `wasmtime::compile` inlines (`INLINING_CALLEE_CEILING`).
 const INLINING_CALLEE_CEILING: u32 = 250;
 
+fn defined_functions(translation: &ModuleTranslation<'_>) -> usize {
+    translation.module.functions.len() - translation.module.num_imported_funcs
+}
+
+/// Offscript: a function's counts, unless it hardly ran.
+fn block_profile(
+    translation: &ModuleTranslation<'_>,
+    function: DefinedFuncIndex,
+) -> Option<BlockProfile> {
+    let (fingerprint, counts, range) = translation.block_profiles.as_ref()?.get(function)?;
+    Some(BlockProfile::new(fingerprint, counts.clone(), range))
+}
+
 fn loop_first_inlining() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("OFFSCRIPT_INLINE_LOOPS_FIRST").is_none_or(|v| v != "0"))
@@ -1224,6 +1361,14 @@ impl InliningCompiler for Compiler {
         if self.cache_store.is_some()
             || !translation.module.needs_gc_heap
             || !(192..=65_536).contains(&body.get_binary_reader().bytes_remaining())
+        {
+            return None;
+        }
+        // Offscript: a replayed function needs no translation to defer.
+        if !self.verify_replay
+            && self
+                .block_templates(translation)
+                .is_some_and(|(templates, record)| !record && templates.is_complete())
         {
             return None;
         }
@@ -1691,6 +1836,7 @@ impl Compiler {
                 .map(|mut ctx| {
                     ctx.codegen_context.clear();
                     ctx.numeric_entry = None;
+                    ctx.template_job = None;
                     // Offscript: `DataFlowGraph::clear` (Cranelift 0.137)
                     // keeps the exception tables of earlier functions. They
                     // are hashed into the incremental cache key, so without
@@ -2095,8 +2241,19 @@ impl FunctionCompiler<'_> {
         body_and_tunables: Option<(&FunctionBody<'_>, &Tunables)>,
         symbol: &str,
     ) -> Result<CompiledFunction, CompileError> {
+        // Many functions can wait for inlining when the templates reach their
+        // limit. Do not record those.
+        let template_job =
+            self.cx.template_job.take().filter(|job| job.verify || job.templates.is_open());
         let context = &mut self.cx.codegen_context;
         let isa = &*self.compiler.isa;
+        context.func.params.record_block_emission =
+            template_job.as_ref().is_some_and(|job| !job.verify);
+        // Cached code has no template, and verification needs a real compile.
+        let cache_ctx = match template_job {
+            Some(_) => None,
+            None => self.cx.incremental_cache_ctx.as_mut(),
+        };
 
         // Run compilation, but don't propagate the error just yet. This'll
         // mutate `context` and the IR contained within (optionally) but it may
@@ -2106,9 +2263,10 @@ impl FunctionCompiler<'_> {
         let mut compiled_key = None;
         let slow_probe_started = std::time::Instant::now();
         let compilation_result =
-            compile_maybe_cached(context, isa, self.cx.incremental_cache_ctx.as_mut(), &mut compiled_key, self.compiler.profile_cache);
+            compile_maybe_cached(context, isa, cache_ctx, &mut compiled_key, self.compiler.profile_cache);
         // The counts belong to this request, not to the pool of contexts.
-        context.func.params.block_profile = None;
+        let block_profile = context.func.params.block_profile.take();
+        context.func.params.record_block_emission = false;
         // Offscript: `OFFSCRIPT_SLOW_COMPILE_MS=N` reports each function
         // whose compile takes at least N ms (and writes its optimized CLIF
         // under `OFFSCRIPT_SLOW_COMPILE_DIR`), to find compile-time cliffs.
@@ -2144,7 +2302,18 @@ impl FunctionCompiler<'_> {
             write!(output, "{}", context.func.display()).unwrap();
         }
 
-        let compiled_code = compilation_result?;
+        let mut compiled_code = compilation_result?;
+        if let (Some(job), Some((body, _))) = (&template_job, body_and_tunables) {
+            if !job.verify {
+                job.templates.record(
+                    job.function,
+                    body.range(),
+                    &context.func.params,
+                    job.needs_gc_heap,
+                    compiled_code.buffer.take_block_emission().as_ref(),
+                );
+            }
+        }
         if let Some(expected) = self.cx.verify_pretranslation.take() {
             assert!(expected.0 == compiled_code, "pretranslation cache verification: {symbol}");
             assert_eq!(expected.1.as_slice(), context.func.params.user_named_funcs().values().as_slice(), "pretranslation relocation verification: {symbol}");
@@ -2219,6 +2388,18 @@ impl FunctionCompiler<'_> {
             compiled_function.set_value_labels_ranges(compiled_code.value_labels_ranges);
             if let Some(UnwindInfo::SystemV(cfa_unwind_info)) = cfa_unwind {
                 compiled_function.set_cfa_unwind_info(cfa_unwind_info);
+            }
+        }
+
+        if let (Some(job), Some((body, _))) = (&template_job, body_and_tunables) {
+            if job.verify {
+                self.compiler.verify_replay(
+                    job,
+                    block_profile.as_ref(),
+                    body,
+                    &compiled_function,
+                    symbol,
+                )?;
             }
         }
 

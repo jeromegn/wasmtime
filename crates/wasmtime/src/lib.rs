@@ -494,6 +494,8 @@ pub use runtime::*;
 mod compile;
 #[cfg(any(feature = "cranelift", feature = "winch"))]
 pub use compile::{CodeBuilder, CodeHint};
+#[cfg(all(feature = "cranelift", feature = "runtime"))]
+pub use compile::{OffscriptRecording, OffscriptTrainer};
 
 mod config;
 mod engine;

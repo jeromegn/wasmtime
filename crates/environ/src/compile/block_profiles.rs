@@ -10,6 +10,15 @@ use core::ops::Range;
 /// few runs say little about which side of a branch is frequent.
 const MIN_COUNT: u32 = 32;
 
+/// Private, process-local compiler data for an exact module. The compiler
+/// backend owns the concrete type. Never encode this in a Wasm artifact.
+pub enum BlockReuse {
+    /// Capture during the ordinary counting compilation.
+    Record(Arc<dyn core::any::Any + Send + Sync>),
+    /// Use the completed capture when applying this module's profile.
+    Replay(Arc<dyn core::any::Any + Send + Sync>),
+}
+
 /// An immutable copy of a module's block counters, taken before it is compiled
 /// again. The compilation shares it between its threads and drops it.
 ///
@@ -19,6 +28,8 @@ pub struct BlockProfiles {
     /// Sorted by function.
     functions: Vec<(DefinedFuncIndex, u64, Range<usize>)>,
     counts: Arc<[u32]>,
+    /// Optional recording or playback of the final emission step.
+    pub reuse: Option<BlockReuse>,
 }
 
 impl fmt::Debug for BlockProfiles {
@@ -50,6 +61,7 @@ impl BlockProfiles {
         BlockProfiles {
             functions,
             counts: all.into(),
+            reuse: None,
         }
     }
 

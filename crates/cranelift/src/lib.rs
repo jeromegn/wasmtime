@@ -37,8 +37,10 @@ pub use obj::*;
 pub mod compilation_progress;
 mod compiled_function;
 pub use compiled_function::*;
+pub use block_templates::BlockTemplates;
 
 mod alias_region;
+mod block_templates;
 mod bounds_checks;
 mod builder;
 mod compiler;

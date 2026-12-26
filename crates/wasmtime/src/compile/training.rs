@@ -1,0 +1,134 @@
+//! An in-process shortcut for the second compilation of a measured module.
+//! The recording can only supply code to its originating engine, for the
+//! same Wasm and default compilation options. It cannot be deserialized.
+
+use crate::prelude::*;
+use crate::{CodeBuilder, Engine, EngineWeak, Module};
+use std::sync::Arc;
+use wasmtime_cranelift::BlockTemplates;
+use wasmtime_environ::{BlockProfiles, BlockReuse, DefinedFuncIndex};
+
+/// A counter-enabled twin of one engine. It can share machine-code emission
+/// with the original engine because the two configurations differ only in
+/// whether counters are inserted during emission.
+#[derive(Clone)]
+pub struct OffscriptTrainer {
+    standard: EngineWeak,
+    counting: Engine,
+}
+
+/// A temporary recording for one module. It contains no live counters or
+/// references to the guest. Drop it to release the memory after learning.
+pub struct OffscriptRecording {
+    standard: EngineWeak,
+    wasm: Box<[u8]>,
+    templates: Arc<BlockTemplates>,
+}
+
+impl OffscriptTrainer {
+    /// Create the counting compiler for an engine that accepts measured code.
+    pub fn new(standard: &Engine) -> Result<Self> {
+        ensure!(
+            standard.offscript_supports_block_counters(),
+            "the engine must accept block counters"
+        );
+        let mut config = standard.config().clone();
+        // SAFETY: the target supports counter emission and this engine
+        // explicitly accepts the corresponding native modules.
+        unsafe {
+            config.cranelift_flag_enable("enable_block_counters");
+        }
+        Ok(Self {
+            standard: standard.weak(),
+            counting: Engine::new(&config)?,
+        })
+    }
+
+    /// The compiler used for the measured version.
+    pub fn engine(&self) -> &Engine {
+        &self.counting
+    }
+
+    /// Precompile a binary Wasm module with counters. The optional second
+    /// result is omitted on unsupported targets, incomplete capture, or when
+    /// retaining it would exceed `limit` bytes. Zero disables recording.
+    pub fn precompile(
+        &self,
+        wasm: &[u8],
+        limit: usize,
+    ) -> Result<(Vec<u8>, Option<OffscriptRecording>)> {
+        use target_lexicon::Architecture;
+        let mut builder = CodeBuilder::new(&self.counting);
+        builder.wasm_binary(wasm, None)?;
+        let available = limit.saturating_sub(wasm.len() + size_of::<OffscriptRecording>());
+        if available == 0
+            || !matches!(
+                self.counting.target().architecture,
+                Architecture::X86_64 | Architecture::X86_64h
+            )
+        {
+            return Ok((builder.compile_module_serialized()?, None));
+        }
+        let templates = Arc::new(BlockTemplates::new(available));
+        let mut profiles =
+            BlockProfiles::new(core::iter::empty::<(DefinedFuncIndex, u64, Vec<u32>)>());
+        profiles.reuse = Some(BlockReuse::Record(templates.clone()));
+        builder.block_profiles = Some(Arc::new(profiles));
+        let bytes = builder.compile_module_serialized()?;
+        let recording =
+            (templates.is_complete() && templates.retained_bytes() <= available).then(|| {
+                OffscriptRecording {
+                    standard: self.standard.clone(),
+                    wasm: wasm.into(),
+                    templates,
+                }
+            });
+        Ok((bytes, recording))
+    }
+}
+
+impl OffscriptRecording {
+    /// Functions replayed and unsuccessful attempts, across all uses of this recording.
+    pub fn replay_counts(&self) -> (usize, usize) {
+        self.templates.replay_counts()
+    }
+
+    /// Size charged against the recording budget, excluding allocator overhead.
+    pub fn retained_bytes(&self) -> usize {
+        size_of::<Self>() + self.wasm.len() + self.templates.retained_bytes()
+    }
+
+    /// Compile the same module with a learned layout and without counters.
+    /// `feedback` can pool the counts of multiple instances. Otherwise the
+    /// counters are read directly from `measured`. As for any block profile,
+    /// the counts affect only layout and can never select machine code.
+    ///
+    /// Returns an error for different Wasm or a different execution engine.
+    pub fn compile_layout(
+        &self,
+        wasm: &[u8],
+        measured: &Module,
+        feedback: Option<Vec<(u32, u64, Vec<u32>)>>,
+    ) -> Result<Module> {
+        let engine = measured.engine();
+        ensure!(
+            self.standard
+                .upgrade()
+                .is_some_and(|e| Engine::same(&e, engine))
+                && wasm == &*self.wasm,
+            "emission recording belongs to a different module or engine"
+        );
+        // A fresh builder keeps quick mode, custom code limits, intrinsics
+        // and other builder-local overrides out of both compilations.
+        let mut builder = CodeBuilder::new(engine);
+        builder.wasm_binary(wasm, None)?;
+        match feedback {
+            Some(counts) => builder.offscript_seed_layout(counts)?,
+            None => builder.offscript_block_layout(measured)?,
+        };
+        Arc::get_mut(builder.block_profiles.as_mut().unwrap())
+            .unwrap()
+            .reuse = Some(BlockReuse::Replay(self.templates.clone()));
+        builder.compile_module()
+    }
+}

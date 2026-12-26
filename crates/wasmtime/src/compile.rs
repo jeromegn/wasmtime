@@ -45,6 +45,11 @@ pub use self::code_builder::{CodeBuilder, CodeHint, HashedEngineCompileEnv};
 #[cfg(feature = "runtime")]
 mod runtime;
 
+#[cfg(all(feature = "cranelift", feature = "runtime"))]
+mod training;
+#[cfg(all(feature = "cranelift", feature = "runtime"))]
+pub use training::{OffscriptRecording, OffscriptTrainer};
+
 /// Converts an input binary-encoded WebAssembly module to compilation
 /// artifacts and type information.
 ///
