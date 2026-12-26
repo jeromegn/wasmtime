@@ -68,7 +68,7 @@ struct CachedInlining {
 struct TemplateJob {
     templates: Arc<BlockTemplates>,
     functions: usize,
-    function: DefinedFuncIndex,
+    slot: usize,
     needs_gc_heap: bool,
     /// Compare the replayed function with this one instead of recording.
     verify: bool,
@@ -306,12 +306,12 @@ impl Compiler {
         }
 
         if let Some((templates, record)) = self.block_templates(translation) {
-            let functions = defined_functions(translation);
+            let functions = template_slots(translation);
             let wanted = if record { templates.start(functions) } else { self.verify_replay };
             compiler.cx.template_job = wanted.then(|| TemplateJob {
                 templates,
                 functions,
-                function: def_func_index,
+                slot: def_func_index.as_u32() as usize,
                 needs_gc_heap,
                 verify: !record,
             });
@@ -369,8 +369,8 @@ impl Compiler {
         }
         let (_, function) = key.unwrap_defined_wasm_function();
         let replayed = templates.replay(
-            defined_functions(translation),
-            function,
+            template_slots(translation),
+            function.as_u32() as usize,
             body.range(),
             block_profile(translation, function).as_ref(),
         );
@@ -397,7 +397,7 @@ impl Compiler {
             let _timer = Timer::new(self.profile_cache, &stats::VALIDATE_NS);
             validator.validate(&input.body).map_err(wasmtime_environ::WasmError::from)?;
         }
-        let function = self.materialize_pretranslated(replayed.names, replayed.code, &input.body)?;
+        let function = self.materialize_pretranslated(replayed.names, replayed.code, Some(&input.body))?;
         Ok(CompiledFunctionBody {
             code: box_dyn_any(CachedInlining { compiled: Some(function) }),
             needs_gc_heap: replayed.needs_gc_heap,
@@ -410,11 +410,11 @@ impl Compiler {
         &self,
         job: &TemplateJob,
         profile: Option<&BlockProfile>,
-        body: &FunctionBody<'_>,
+        body: Option<&FunctionBody<'_>>,
         compiled: &CompiledFunction,
         symbol: &str,
     ) -> Result<(), CompileError> {
-        let replayed = job.templates.replay(job.functions, job.function, body.range(), profile);
+        let replayed = job.templates.replay(job.functions, job.slot, body.map_or(0..0, |b| b.range()), profile);
         let Some(replayed) = replayed else {
             panic!("no emission template to verify for {symbol}");
         };
@@ -498,7 +498,7 @@ impl Compiler {
                 self.contexts.lock().unwrap().push(compiler.cx);
                 result.map_err(wasmtime_environ::WasmError::from)?;
                 let needs_gc_heap = entry.needs_gc_heap;
-                let function = self.materialize_pretranslated(entry.names, code, &input.body)?;
+                let function = self.materialize_pretranslated(entry.names, code, Some(&input.body))?;
                 let code = if inlining {
                     box_dyn_any(CachedInlining { compiled: Some(function) })
                 } else { box_dyn_any_compiled_function(function) };
@@ -516,14 +516,29 @@ impl Compiler {
         Ok(result)
     }
 
-    fn materialize_pretranslated(&self, names: Vec<ir::UserExternalName>, code: CompiledCode, body: &FunctionBody<'_>) -> Result<CompiledFunction, CompileError> {
+    fn materialize_pretranslated(
+        &self,
+        names: Vec<ir::UserExternalName>,
+        code: CompiledCode,
+        body: Option<&FunctionBody<'_>>,
+    ) -> Result<CompiledFunction, CompileError> {
         let _timer = Timer::new(self.profile_cache, &stats::MATERIALIZE_NS);
-        let alignment = code.buffer.min_alignment.max(self.isa.function_alignment().preferred);
+        let alignment = if body.is_some() {
+            code.buffer.min_alignment.max(self.isa.function_alignment().preferred)
+        } else {
+            code.buffer.min_alignment.max(1)
+        };
         let unwind = if self.isa.flags().unwind_info() {
             code.create_unwind_info(&*self.isa).map_err(|e| CompileError::Codegen(e.to_string()))?
         } else { None };
         let mut result = CompiledFunction::new(code.buffer, PrimaryMap::from(names), alignment);
-        result.set_address_map(body.range().start.try_into().unwrap(), body.as_bytes().len().try_into().unwrap(), self.tunables.generate_address_map);
+        if let Some(body) = body {
+            result.set_address_map(
+                body.range().start.try_into().unwrap(),
+                body.as_bytes().len().try_into().unwrap(),
+                self.tunables.generate_address_map,
+            );
+        }
         if let Some(unwind) = unwind { result.set_unwind_info(unwind); }
         Ok(result)
     }
@@ -825,6 +840,28 @@ impl Compiler {
         key: FuncKey,
         ty: &WasmFuncType,
     ) -> Result<CompiledFunctionBody, CompileError> {
+        let mut job = None;
+        if let Some((templates, record)) = self.block_templates(translation) {
+            let functions = template_slots(translation);
+            let slot = functions - 1;
+            if !record && !self.verify_replay {
+                if let Some(replayed) = templates.replay(functions, slot, 0..0, None) {
+                    let compiled = self.materialize_pretranslated(replayed.names, replayed.code, None)?;
+                    return Ok(CompiledFunctionBody {
+                        code: box_dyn_any_compiled_function(compiled),
+                        needs_gc_heap: replayed.needs_gc_heap,
+                    });
+                }
+            } else if !record || templates.start(functions) {
+                job = Some(TemplateJob {
+                    templates,
+                    functions,
+                    slot,
+                    needs_gc_heap: false,
+                    verify: !record,
+                });
+            }
+        }
         let mut compiler = self.function_compiler();
         let context = &mut compiler.cx.codegen_context;
         context.func.signature = wasm_call_signature(&*self.isa, ty, &self.tunables);
@@ -835,6 +872,10 @@ impl Compiler {
             .cx
             .func_translator
             .translate_module_startup(&mut context.func, &mut func_env)?;
+        if let Some(job) = &mut job {
+            job.needs_gc_heap = func_env.needs_gc_heap();
+        }
+        compiler.cx.template_job = job;
         Ok(CompiledFunctionBody {
             code: box_dyn_any_compiler_context(Some(compiler.cx)),
             needs_gc_heap: func_env.needs_gc_heap(),
@@ -1271,8 +1312,12 @@ impl wasmtime_environ::Compiler for Compiler {
 /// The largest callee `wasmtime::compile` inlines (`INLINING_CALLEE_CEILING`).
 const INLINING_CALLEE_CEILING: u32 = 250;
 
-fn defined_functions(translation: &ModuleTranslation<'_>) -> usize {
+/// Besides the defined functions, the compiler emits an initializer for
+/// globals, table entries and data when the module needs one. It has no
+/// Wasm function body and is never inlined or assigned profile counts.
+fn template_slots(translation: &ModuleTranslation<'_>) -> usize {
     translation.module.functions.len() - translation.module.num_imported_funcs
+        + usize::from(!translation.module.startup.is_none())
 }
 
 /// Offscript: a function's counts, unless it hardly ran.
@@ -2303,11 +2348,11 @@ impl FunctionCompiler<'_> {
         }
 
         let mut compiled_code = compilation_result?;
-        if let (Some(job), Some((body, _))) = (&template_job, body_and_tunables) {
+        if let Some(job) = &template_job {
             if !job.verify {
                 job.templates.record(
-                    job.function,
-                    body.range(),
+                    job.slot,
+                    body_and_tunables.map_or(0..0, |(body, _)| body.range()),
                     &context.func.params,
                     job.needs_gc_heap,
                     compiled_code.buffer.take_block_emission().as_ref(),
@@ -2391,12 +2436,12 @@ impl FunctionCompiler<'_> {
             }
         }
 
-        if let (Some(job), Some((body, _))) = (&template_job, body_and_tunables) {
+        if let Some(job) = &template_job {
             if job.verify {
                 self.compiler.verify_replay(
                     job,
                     block_profile.as_ref(),
-                    body,
+                    body_and_tunables.map(|(body, _)| body),
                     &compiled_function,
                     symbol,
                 )?;

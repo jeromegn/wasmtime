@@ -13,7 +13,6 @@ use std::mem::{self, size_of, size_of_val};
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
-use wasmtime_environ::{DefinedFuncIndex, EntityRef};
 
 /// The strong and weak counts of an `Arc`.
 const ARC_HEADER: usize = 2 * size_of::<usize>();
@@ -33,7 +32,8 @@ pub struct BlockTemplates {
 }
 
 struct State {
-    /// By defined function; empty until the first function is translated.
+    /// Defined functions followed by the optional module startup function.
+    /// Empty until the first function is translated.
     slots: Box<[Option<Arc<BlockTemplate>>]>,
     recorded: usize,
     retained: usize,
@@ -137,7 +137,7 @@ impl BlockTemplates {
     /// after inlining and compilation.
     pub(crate) fn record(
         &self,
-        function: DefinedFuncIndex,
+        slot: usize,
         body: Range<u64>,
         params: &FunctionParameters,
         needs_gc_heap: bool,
@@ -156,7 +156,7 @@ impl BlockTemplates {
             }
             // A second template means that the set was used for two
             // compilations, which may be of different modules.
-            let slot = state.slots.get_mut(function.index());
+            let slot = state.slots.get_mut(slot);
             let Some(slot) = slot.filter(|slot| slot.is_none()) else {
                 return false;
             };
@@ -182,14 +182,14 @@ impl BlockTemplates {
     pub(crate) fn replay(
         &self,
         functions: usize,
-        function: DefinedFuncIndex,
+        slot: usize,
         body: Range<u64>,
         profile: Option<&BlockProfile>,
     ) -> Option<Replayed> {
         let template = {
             let state = self.state.lock().unwrap();
             if state.is_complete() && state.slots.len() == functions {
-                state.slots.get(function.index()).cloned().flatten()
+                state.slots.get(slot).cloned().flatten()
             } else {
                 None
             }
@@ -227,14 +227,13 @@ mod tests {
 
     #[test]
     fn a_set_that_cannot_complete_stays_closed() {
-        let function = DefinedFuncIndex::from_u32(0);
         let params = FunctionParameters::new();
 
         let templates = BlockTemplates::new(usize::MAX);
         assert!(!templates.is_complete());
         assert!(templates.start(2) && templates.start(2));
         assert!(templates.retained_bytes() > EMPTY_BYTES);
-        templates.record(function, 0..1, &params, false, None);
+        templates.record(0, 0..1, &params, false, None);
         assert!(!templates.is_open() && !templates.is_complete());
         assert_eq!(templates.retained_bytes(), EMPTY_BYTES);
         assert!(!templates.start(2));
@@ -287,32 +286,31 @@ mod tests {
         let emission = recording.as_ref();
         assert!(emission.is_some());
 
-        let function = DefinedFuncIndex::from_u32;
         let templates = BlockTemplates::new(usize::MAX);
         assert!(templates.start(2));
-        templates.record(function(1), 5..6, &params, true, emission);
-        assert!(templates.replay(2, function(1), 5..6, None).is_none());
-        templates.record(function(0), 4..5, &params, false, emission);
+        templates.record(1, 5..6, &params, true, emission);
+        assert!(templates.replay(2, 1, 5..6, None).is_none());
+        templates.record(0, 4..5, &params, false, emission);
         assert!(templates.is_complete());
 
-        let replayed = templates.replay(2, function(1), 5..6, None).unwrap();
+        let replayed = templates.replay(2, 1, 5..6, None).unwrap();
         assert!(replayed.code == expected);
         assert_eq!(replayed.names, [UserExternalName::new(3, 4)]);
         assert!(replayed.needs_gc_heap);
-        assert!(templates.replay(2, function(1), 5..7, None).is_none());
-        assert!(templates.replay(3, function(1), 5..6, None).is_none());
+        assert!(templates.replay(2, 1, 5..7, None).is_none());
+        assert!(templates.replay(3, 1, 5..6, None).is_none());
         assert_eq!(templates.replay_counts(), (1, 3));
 
         // One byte too few for the second function.
         let limited = BlockTemplates::new(templates.retained_bytes() - 1);
         assert!(limited.start(2));
-        limited.record(function(0), 4..5, &params, false, emission);
+        limited.record(0, 4..5, &params, false, emission);
         assert!(limited.is_open());
-        limited.record(function(1), 5..6, &params, true, emission);
+        limited.record(1, 5..6, &params, true, emission);
         assert!(!limited.is_open() && !limited.is_complete());
 
         // The same function twice.
-        templates.record(function(0), 4..5, &params, false, emission);
+        templates.record(0, 4..5, &params, false, emission);
         assert!(!templates.is_complete());
     }
 }
