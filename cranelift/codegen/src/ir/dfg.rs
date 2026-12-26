@@ -779,7 +779,7 @@ impl From<ValueData> for ValueDataPacked {
 }
 
 impl From<ValueDataPacked> for ValueData {
-    #[inline]
+    #[inline(always)]
     fn from(data: ValueDataPacked) -> Self {
         let tag = data.field(ValueDataPacked::TAG_SHIFT, ValueDataPacked::TAG_BITS);
         let ty = data.field(ValueDataPacked::TYPE_SHIFT, ValueDataPacked::TYPE_BITS);
@@ -981,9 +981,16 @@ impl DataFlowGraph {
         self.clear_results(inst);
 
         let mut reuse = reuse.fuse();
-        let result_tys: SmallVec<[_; 16]> = self.inst_result_types(inst, ctrl_typevar).collect();
+        // The types depend only on the opcode and (for calls) its
+        // signature. Borrow those separately so we can create results in
+        // place without collecting a temporary vector per instruction.
+        let signature = self
+            .non_tail_call_or_try_call_signature(inst)
+            .map(|s| &self.signatures[s]);
+        let result_tys = Self::result_types(self.insts[inst].opcode(), ctrl_typevar, signature);
+        let count = result_tys.len();
 
-        for (expected, &ty) in result_tys.iter().enumerate() {
+        for (expected, ty) in result_tys.enumerate() {
             let num = u16::try_from(expected).expect("Result value index should fit in u16");
             let value_data = ValueData::Inst { ty, num, inst };
             let v = if let Some(Some(v)) = reuse.next() {
@@ -992,13 +999,13 @@ impl DataFlowGraph {
                 self.values[v] = value_data.into();
                 v
             } else {
-                self.make_value(value_data)
+                self.values.push(value_data.into())
             };
             let actual = self.results[inst].push(v, &mut self.value_lists);
             debug_assert_eq!(expected, actual);
         }
 
-        result_tys.len()
+        count
     }
 
     /// Clear the list of result values from `inst`.
@@ -1133,16 +1140,27 @@ impl DataFlowGraph {
         inst: Inst,
         ctrl_typevar: Type,
     ) -> impl iter::ExactSizeIterator<Item = Type> + 'a {
-        return match self.non_tail_call_or_try_call_signature(inst) {
-            Some(sig) => InstResultTypes::Signature(self, sig, 0),
+        let signature = self
+            .non_tail_call_or_try_call_signature(inst)
+            .map(|s| &self.signatures[s]);
+        Self::result_types(self.insts[inst].opcode(), ctrl_typevar, signature)
+    }
+
+    fn result_types(
+        opcode: ir::Opcode,
+        ctrl_typevar: Type,
+        signature: Option<&Signature>,
+    ) -> impl iter::ExactSizeIterator<Item = Type> + '_ {
+        return match signature {
+            Some(sig) => InstResultTypes::Signature(sig, 0),
             None => {
-                let constraints = self.insts[inst].opcode().constraints();
+                let constraints = opcode.constraints();
                 InstResultTypes::Constraints(constraints, ctrl_typevar, 0)
             }
         };
 
         enum InstResultTypes<'a> {
-            Signature(&'a DataFlowGraph, SigRef, usize),
+            Signature(&'a Signature, usize),
             Constraints(ir::instructions::OpcodeConstraints, Type, usize),
         }
 
@@ -1151,8 +1169,8 @@ impl DataFlowGraph {
 
             fn next(&mut self) -> Option<Type> {
                 match self {
-                    InstResultTypes::Signature(dfg, sig, i) => {
-                        let param = dfg.signatures[*sig].returns.get(*i)?;
+                    InstResultTypes::Signature(sig, i) => {
+                        let param = sig.returns.get(*i)?;
                         *i += 1;
                         Some(param.value_type)
                     }
@@ -1170,9 +1188,7 @@ impl DataFlowGraph {
 
             fn size_hint(&self) -> (usize, Option<usize>) {
                 let len = match self {
-                    InstResultTypes::Signature(dfg, sig, i) => {
-                        dfg.signatures[*sig].returns.len() - *i
-                    }
+                    InstResultTypes::Signature(sig, i) => sig.returns.len() - *i,
                     InstResultTypes::Constraints(constraints, _, i) => {
                         constraints.num_fixed_results() - *i
                     }
