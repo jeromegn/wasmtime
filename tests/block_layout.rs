@@ -380,3 +380,45 @@ fn inlined_helpers_preserve_escaping_and_recursive_functions() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn ordinary_and_quick_modules_reuse_trampolines_exactly() -> Result<()> {
+    // `externref`, `anyref` and `i32` are lowered alike, so these share
+    // trampolines although their Wasm types and type indices differ.
+    let modules = ["i32", "externref", "anyref", "funcref", "i32"].map(|ty| {
+        format!(
+            r#"(module
+                (type (func (param f32) (result f32 i64)))
+                (type $f (func (param {ty} i64) (result {ty})))
+                (import "" "f" (func $f (type $f)))
+                (memory 1)
+                (func (export "run") (param {ty} i64) (result {ty})
+                    (memory.fill (i32.const 0) (i32.const 1) (i32.const 2))
+                    (call $f (local.get 0) (local.get 1))))"#
+        )
+    });
+    let mut config = config();
+    config
+        .wasm_function_references(true)
+        .wasm_gc(true)
+        .compiler_inlining(Inlining::Yes)
+        .offscript_host_entries_for_exports_only(true)
+        .offscript_quick_compiler(Some((OptLevel::None, RegallocAlgorithm::Backtracking)));
+    let compile = |engine: &Engine, wat: &str, quick: bool| -> Result<Vec<u8>> {
+        let wasm = wat::parse_str(wat)?;
+        let mut builder = CodeBuilder::new(engine);
+        builder.wasm_binary(&wasm, None)?.offscript_quick(quick);
+        builder.compile_module()?.serialize()
+    };
+    let shared = Engine::new(&config)?;
+    for _ in 0..2 {
+        for wat in &modules {
+            // The two compilers of one engine must not share their caches.
+            for quick in [false, true] {
+                let fresh = compile(&Engine::new(&config)?, wat, quick)?;
+                assert!(compile(&shared, wat, quick)? == fresh);
+            }
+        }
+    }
+    Ok(())
+}
