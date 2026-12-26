@@ -532,3 +532,61 @@ fn far_test_branch(text: &[u8]) -> bool {
             && (to + (((second << 6) as i32 >> 4) as i64) - at as i64).abs() >= 32768
     })
 }
+
+/// Constants in the module initializer must box exactly like runtime inputs,
+/// including the sign of zero and the endpoints of the immediate range.
+#[test]
+fn recorded_number_initializers_match_dynamic_boxing() -> Result<()> {
+    let mut cfg = config();
+    cfg.compiler_inlining(Inlining::Yes)
+        .wasm_gc(true)
+        .collector(Collector::Generational);
+    let engine = Engine::new(&cfg)?;
+    let trainer = OffscriptTrainer::new(&engine)?;
+    let cases = [
+        ("-536870913", false),
+        ("-536870912", true),
+        ("-1", true),
+        ("-0", false),
+        ("0", true),
+        ("0.5", false),
+        ("536870911", true),
+        ("536870912", false),
+        ("inf", false),
+        ("nan:0x8000000000001", false),
+    ];
+    let mut src = String::from("(module (type $n (struct (field f64)))");
+    for (i, (literal, _)) in cases.iter().enumerate() {
+        src.push_str(&format!(
+            r#"(func (export "f{i}") (param f64) (result i64 i32)
+                 (local $v (ref $n))
+                 (local.set $v (struct.new $n (f64.const {literal})))
+                 (i64.reinterpret_f64 (struct.get $n 0 (local.get $v)))
+                 (ref.eq (local.get $v) (struct.new $n (local.get 0))))"#
+        ));
+    }
+    src.push(')');
+    let wasm = wat::parse_str(src)?;
+    let (native, recording) = trainer.precompile(&wasm, 1 << 20)?;
+    // SAFETY: just built by the trainer for this engine.
+    let counted = unsafe { Module::deserialize(&engine, &native)? };
+    let check = |module: &Module| -> Result<()> {
+        let mut store = Store::new(&engine, ());
+        let instance = Instance::new(&mut store, module, &[])?;
+        for (i, (literal, immediate)) in cases.iter().enumerate() {
+            let x = if literal.starts_with("nan:") {
+                f64::from_bits(0x7ff8_0000_0000_0001)
+            } else {
+                literal.parse::<f64>().unwrap()
+            };
+            let f = instance.get_typed_func::<f64, (u64, i32)>(&mut store, &format!("f{i}"))?;
+            let (bits, equal) = f.call(&mut store, x)?;
+            assert_eq!(bits, x.to_bits(), "{literal}");
+            let enabled = std::env::var("OFFSCRIPT_SMALL_INTEGERS").as_deref() != Ok("0");
+            assert_eq!(equal != 0, enabled && *immediate, "{literal}");
+        }
+        Ok(())
+    };
+    check(&counted)?;
+    check(&recording.unwrap().compile_layout(&wasm, &counted, None)?)
+}

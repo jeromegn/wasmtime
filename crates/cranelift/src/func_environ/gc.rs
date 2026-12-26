@@ -974,6 +974,23 @@ pub fn translate_struct_new(
         // range is in question.
         let source = match builder.func.dfg.value_def(value) {
             ir::ValueDef::Result(inst, 0) => match builder.func.dfg.insts[inst] {
+                // Module initializers contain many boxed numeric constants.
+                // Make the same bitwise decision at compile time, before
+                // emitting the allocation, slow path and merge block.
+                ir::InstructionData::UnaryIeee64 {
+                    opcode: ir::Opcode::F64const,
+                    imm,
+                } => {
+                    let n = f64::from_bits(imm.bits()) as i32;
+                    let limit = wasmtime_environ::SMALL_INTEGER_BIAS;
+                    if (-limit..limit).contains(&n) && f64::from(n).to_bits() == imm.bits() {
+                        let bits = (n.cast_unsigned() << 2) | wasmtime_environ::SMALL_INTEGER_TAG;
+                        return Ok(builder.ins().iconst(ir::types::I32, i64::from(bits)));
+                    }
+                    return gc_compiler(func_env)?.alloc_struct(
+                        func_env, builder, struct_type_index, fields,
+                    );
+                }
                 ir::InstructionData::Unary { opcode, arg }
                     if builder.func.dfg.value_type(arg) == ir::types::I32
                         && matches!(opcode, ir::Opcode::FcvtFromSint | ir::Opcode::FcvtFromUint) =>
