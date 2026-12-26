@@ -91,7 +91,7 @@ impl OffscriptTrainer {
         if available == 0
             || !matches!(
                 self.counting.target().architecture,
-                Architecture::X86_64 | Architecture::X86_64h
+                Architecture::X86_64 | Architecture::X86_64h | Architecture::Aarch64(_)
             )
         {
             return Ok((finish(&builder)?, None));

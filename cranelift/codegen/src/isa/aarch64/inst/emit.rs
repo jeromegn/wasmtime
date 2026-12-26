@@ -743,7 +743,22 @@ impl EmitInfo {
     }
 }
 
+fn emit_jump(sink: &mut MachBuffer<Inst>, dest: &BranchTarget) {
+    let off = sink.cur_offset();
+    if let Some(label) = dest.as_label() {
+        sink.use_label_at_offset(off, label, LabelUse::Branch26);
+        sink.add_uncond_branch(off, off + 4, label);
+    }
+    sink.put4(enc_jump26(0b000101, dest.as_offset26_or_zero()));
+}
+
 impl MachInstEmit for Inst {
+    #[cfg(feature = "incremental-cache")]
+    fn emit_replay_jump(sink: &mut MachBuffer<Inst>, target: crate::machinst::MachLabel) -> bool {
+        emit_jump(sink, &BranchTarget::Label(target));
+        true
+    }
+
     fn emit_block_counter(sink: &mut MachBuffer<Inst>, slot: u32) -> bool {
         // x16 and x17 are never allocated, and only live within one `Inst`.
         let name = ir::ExternalName::KnownSymbol(ir::KnownSymbol::BlockCounters);
@@ -3008,14 +3023,7 @@ impl MachInstEmit for Inst {
                 sink.put4(enc_bfm(0b01, size, rd, rn, immr.value(), imms.value()));
             }
             &Inst::Jump { ref dest } => {
-                let off = sink.cur_offset();
-                // Indicate that the jump uses a label, if so, so that a fixup can occur later.
-                if let Some(l) = dest.as_label() {
-                    sink.use_label_at_offset(off, l, LabelUse::Branch26);
-                    sink.add_uncond_branch(off, off + 4, l);
-                }
-                // Emit the jump itself.
-                sink.put4(enc_jump26(0b000101, dest.as_offset26_or_zero()));
+                emit_jump(sink, dest);
             }
             &Inst::Args { .. } | &Inst::Rets { .. } => {
                 // Nothing: this is a pseudoinstruction that serves
@@ -3523,14 +3531,15 @@ impl MachInstEmit for Inst {
                 sink.put4(0xd503241f | targets << 6);
             }
             &Inst::EmitIsland { needed_space } => {
+                #[cfg(feature = "incremental-cache")]
+                sink.record_island_check(needed_space + 4);
                 if sink.island_needed(needed_space + 4) {
-                    let jump_around_label = sink.get_label();
-                    let jmp = Inst::Jump {
-                        dest: BranchTarget::Label(jump_around_label),
-                    };
-                    jmp.emit(sink, emit_info, state);
-                    sink.emit_island(needed_space + 4, &mut state.ctrl_plane);
-                    sink.bind_label(jump_around_label, &mut state.ctrl_plane);
+                    sink.without_recording(|sink| {
+                        let label = sink.get_label();
+                        emit_jump(sink, &BranchTarget::Label(label));
+                        sink.emit_island(needed_space + 4, &mut state.ctrl_plane);
+                        sink.bind_label(label, &mut state.ctrl_plane);
+                    });
                 }
             }
 

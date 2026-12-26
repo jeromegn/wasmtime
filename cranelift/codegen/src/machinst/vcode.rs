@@ -1063,13 +1063,13 @@ impl<I: VCodeInst> VCode<I> {
         };
         let mut total_bb_padding = 0;
 
-        // Capture only unpadded, ordinary x64 functions. A capped compile,
+        // Capture only unpadded, ordinary functions. A capped compile,
         // debug metadata or instruction offsets require the full emitter.
         #[cfg(feature = "incremental-cache")]
         // Ties in a new profile must always start in the default order.
         let record = self.record_block_emission
             && !had_profile
-            && I::LabelUse::CAN_RECORD_BLOCKS
+            && I::LabelUse::RECORD_TARGET.is_some()
             && !BOUNDED
             && block_counters.is_some()
             && !want_disasm
@@ -1118,11 +1118,17 @@ impl<I: VCodeInst> VCode<I> {
                 // any island the buffer might emit lies before the soonest
                 // deadline, even after the next instruction.
                 let lookahead = I::worst_case_size() + I::worst_case_island_growth();
+                #[cfg(feature = "incremental-cache")]
+                if record {
+                    buffer.record_island_check(0);
+                }
                 if buffer.island_needed(lookahead) {
-                    let jump_around = buffer.get_label();
-                    I::gen_jump(jump_around).emit(buffer, &self.emit_info, state);
-                    buffer.emit_island(0, state.ctrl_plane_mut());
-                    buffer.bind_label(jump_around, state.ctrl_plane_mut());
+                    buffer.without_recording(|buffer| {
+                        let jump_around = buffer.get_label();
+                        I::gen_jump(jump_around).emit(buffer, &self.emit_info, state);
+                        buffer.emit_island(0, state.ctrl_plane_mut());
+                        buffer.bind_label(jump_around, state.ctrl_plane_mut());
+                    });
                 }
                 Ok(())
             };
@@ -1181,20 +1187,22 @@ impl<I: VCodeInst> VCode<I> {
                         "block counters on this target".into(),
                     ));
                 }
-                #[cfg(feature = "incremental-cache")]
-                if record {
-                    buffer.resume_recording();
-                }
                 if BOUNDED && buffer.cur_offset() > code_limit {
                     return Err(CodegenError::CodeTooLarge);
                 }
                 // As in `do_emit`.
                 let lookahead = I::worst_case_size() + I::worst_case_island_growth();
                 if buffer.island_needed(lookahead) {
-                    let jump_around = buffer.get_label();
-                    I::gen_jump(jump_around).emit(&mut buffer, &self.emit_info, &mut state);
-                    buffer.emit_island(0, state.ctrl_plane_mut());
-                    buffer.bind_label(jump_around, state.ctrl_plane_mut());
+                    buffer.without_recording(|buffer| {
+                        let jump_around = buffer.get_label();
+                        I::gen_jump(jump_around).emit(buffer, &self.emit_info, &mut state);
+                        buffer.emit_island(0, state.ctrl_plane_mut());
+                        buffer.bind_label(jump_around, state.ctrl_plane_mut());
+                    });
+                }
+                #[cfg(feature = "incremental-cache")]
+                if record {
+                    buffer.resume_recording();
                 }
             }
 
@@ -1506,6 +1514,7 @@ impl<I: VCodeInst> VCode<I> {
         let buffer = if let Some(recording) = recording {
             let mut buffer = buffer;
             buffer.emission = crate::BlockEmission::capture(
+                I::LabelUse::RECORD_TARGET.unwrap(),
                 recording,
                 self.entry,
                 final_order.into_vec(),

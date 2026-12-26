@@ -860,15 +860,7 @@ impl<I: VCodeInst> MachBuffer<I> {
 
         // The recorder has every byte up to here. Set it aside while they
         // are edited: replaying the label repeats the edits.
-        #[cfg(feature = "incremental-cache")]
-        let recorder = self.recorder.take();
-
-        self.optimize_branches(ctrl_plane);
-
-        #[cfg(feature = "incremental-cache")]
-        if let Some(recorder) = recorder {
-            self.reattach_recorder(recorder);
-        }
+        self.without_recording(|buffer| buffer.optimize_branches(ctrl_plane));
 
         // Post-invariant: by `optimize_branches()` (see argument there).
     }
@@ -1588,6 +1580,20 @@ impl<I: VCodeInst> MachBuffer<I> {
         let needed = deadline < u32::MAX && self.worst_case_end_of_island(distance) > deadline;
         trace!(" -> needed = {needed}");
         needed
+    }
+
+    /// Omit layout-dependent edits, e.g. branch folding or an island with
+    /// its jump and labels. The caller has synchronized the recorder by
+    /// recording the triggering event or pausing for a counter.
+    #[inline]
+    pub(crate) fn without_recording(&mut self, f: impl FnOnce(&mut Self)) {
+        #[cfg(feature = "incremental-cache")]
+        let recorder = self.recorder.take();
+        f(self);
+        #[cfg(feature = "incremental-cache")]
+        if let Some(recorder) = recorder {
+            self.reattach_recorder(recorder);
+        }
     }
 
     /// Returns the maximal offset that islands can reach if `distance` more

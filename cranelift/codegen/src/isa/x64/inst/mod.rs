@@ -1661,7 +1661,8 @@ impl MachInstLabelUse for LabelUse {
     const HAS_REL8_BRANCHES: bool = true;
 
     #[cfg(feature = "incremental-cache")]
-    const CAN_RECORD_BLOCKS: bool = true;
+    const RECORD_TARGET: Option<crate::machinst::EmissionTarget> =
+        Some(crate::machinst::EmissionTarget::X64);
 
     #[cfg(feature = "incremental-cache")]
     fn replay_tag(self) -> Option<u8> {

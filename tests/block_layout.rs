@@ -72,17 +72,13 @@ fn private_training_keeps_counters_out_of_the_distribution() -> Result<()> {
         .wasm_binary(&wasm, None)?
         .offscript_block_layout(&measured)?
         .compile_module_serialized()?;
-    if cfg!(target_arch = "x86_64") {
-        let recording = recording.expect("small runtime should fit");
-        let bytes = recording.precompile_layout(measured)?;
-        assert!(bytes == expected);
-        // SAFETY: just built from this engine, with no external inputs.
-        let module = unsafe { Module::deserialize(&engine, &bytes)? };
-        assert!(module.offscript_block_counters().is_none());
-        run(&module, 1)?;
-    } else {
-        assert!(recording.is_none());
-    }
+    let recording = recording.expect("small runtime should fit");
+    let bytes = recording.precompile_layout(measured)?;
+    assert!(bytes == expected);
+    // SAFETY: just built from this engine, with no external inputs.
+    let module = unsafe { Module::deserialize(&engine, &bytes)? };
+    assert!(module.offscript_block_counters().is_none());
+    run(&module, 1)?;
     Ok(())
 }
 
@@ -447,4 +443,92 @@ fn ordinary_and_quick_modules_reuse_trampolines_exactly() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// With a long chain of conditional exits, Arm needs veneers even when
+/// counters are removed. Changing the order also changes island locations.
+#[test]
+fn replay_recomputes_long_branches() -> Result<()> {
+    let engine = Engine::new(config().compiler_inlining(Inlining::Yes))?;
+    let trainer = OffscriptTrainer::new(&engine)?;
+    let mut source = String::from(
+        "(module (memory 1) (func (export \"f\") (param $n i32) (result i32) (local $s i32)
+            (block $out",
+    );
+    for arm in 0..3000 {
+        source.push_str(&format!(
+            "(br_if $out (i32.and (local.get $n) (i32.const {})))
+             (if (i32.load (i32.const {}))
+                (then (local.set $s (i32.div_u (local.get $s) (local.get $n))))
+                (else (i32.store (i32.const {}) (local.get $s))))",
+            1_u32 << (arm % 31),
+            arm * 4,
+            arm * 8,
+        ));
+    }
+    source.push_str(") (local.get $s)))");
+    let wasm = wat::parse_str(source)?;
+    let (bytes, recording) = trainer.precompile(&wasm, 8 << 20)?;
+    let recording = recording.expect("long branches are recordable");
+    // SAFETY: compiled directly above by this engine's trainer.
+    let measured = unsafe { Module::deserialize(&engine, bytes)? };
+    let mut seed = 92838232880u64;
+    let profile = measured
+        .offscript_block_counters()
+        .unwrap()
+        .functions()
+        .filter(|f| f.key.0 == measured.offscript_wasm_namespace())
+        .map(|f| {
+            let counts = f
+                .counts()
+                .map(|_| {
+                    seed = seed
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    [0, 0, 1, 16, 31, 100, 9999, 1 << 30][(seed >> 61) as usize]
+                })
+                .collect();
+            (f.key.1, f.fingerprint, counts)
+        })
+        .collect::<Vec<_>>();
+
+    let plain = recording.compile_layout(&wasm, &measured, Some(Vec::new()))?;
+    if cfg!(target_arch = "aarch64") {
+        assert!(far_test_branch(measured.text()));
+        assert!(far_test_branch(plain.text()));
+    }
+    let replayed = recording.compile_layout(&wasm, &measured, Some(profile.clone()))?;
+    let fresh = CodeBuilder::new(&engine)
+        .wasm_binary(&wasm, None)?
+        .offscript_seed_layout(profile)?
+        .compile_module()?;
+    assert!(plain.text() != replayed.text());
+    assert!(replayed.serialize()? == fresh.serialize()?);
+    let (hits, misses) = recording.replay_counts();
+    assert!(hits >= 2 && misses == 0);
+    Ok(())
+}
+
+// Find a TBZ/TBNZ targeting a B whose destination exceeds the original
+// 14-bit signed word displacement. The padded text size alone proves little.
+fn far_test_branch(text: &[u8]) -> bool {
+    let word = |pos: usize| {
+        text.get(pos..pos + 4)
+            .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+    };
+    (0..text.len()).step_by(4).any(|at| {
+        let Some(first) = word(at) else { return false };
+        if first & 0x7e000000 != 0x36000000 {
+            return false;
+        }
+        let to = at as i64 + (((first << 13) as i32 >> 16) as i64);
+        if to < 0 {
+            return false;
+        }
+        let Some(second) = word(to as usize) else {
+            return false;
+        };
+        second & 0xfc000000 == 0x14000000
+            && (to + (((second << 6) as i32 >> 4) as i64) - at as i64).abs() >= 32768
+    })
 }

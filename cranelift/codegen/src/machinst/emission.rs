@@ -38,6 +38,7 @@ struct Packed {
 
 #[derive(Serialize, Deserialize)]
 struct Emission {
+    target: super::EmissionTarget,
     recording: BlockRecording,
     entry: BlockIndex,
     order: Box<[BlockIndex]>,
@@ -58,6 +59,7 @@ impl MachBufferFinalized {
 
 impl BlockEmission {
     pub(crate) fn capture(
+        target: super::EmissionTarget,
         recording: BlockRecording,
         entry: BlockIndex,
         order: Vec<BlockIndex>,
@@ -80,6 +82,7 @@ impl BlockEmission {
             ends.push(bytes.len() as u32);
         }
         let raw = postcard::to_allocvec(&Emission {
+            target,
             recording,
             entry,
             order: order.into_boxed_slice(),
@@ -200,12 +203,12 @@ impl BlockEmission {
     /// using the ordinary block order, branch fusion and relocation machinery.
     /// The caller must apply the original function's source location base.
     pub fn emit(&self, profile: Option<&BlockProfile>) -> Option<CompiledCodeStencil> {
-        #[cfg(not(feature = "x86"))]
+        #[cfg(not(any(feature = "x86", feature = "arm64")))]
         {
             let _ = profile;
             None
         }
-        #[cfg(feature = "x86")]
+        #[cfg(any(feature = "x86", feature = "arm64"))]
         {
             let raw;
             let bytes = if self.group.unpacked == 0 {
@@ -214,19 +217,33 @@ impl BlockEmission {
                 raw = lz4_flex::block::decompress(&self.group.bytes, self.group.unpacked).ok()?;
                 &raw[..]
             };
-            postcard::from_bytes::<Emission>(bytes.get(self.start as usize..self.end as usize)?)
-                .ok()?
-                .emit_x64(profile)
+            let emission = postcard::from_bytes::<Emission>(
+                bytes.get(self.start as usize..self.end as usize)?,
+            )
+            .ok()?;
+            match emission.target {
+                #[cfg(feature = "x86")]
+                super::EmissionTarget::X64 => emission.emit_for::<crate::isa::x64::Inst>(profile),
+                #[cfg(feature = "arm64")]
+                super::EmissionTarget::Aarch64 => {
+                    emission.emit_for::<crate::isa::aarch64::inst::Inst>(profile)
+                }
+                #[allow(unreachable_patterns)]
+                _ => None,
+            }
         }
     }
 }
 
-#[cfg(feature = "x86")]
+#[cfg(any(feature = "x86", feature = "arm64"))]
 impl Emission {
-    fn emit_x64(&self, profile: Option<&BlockProfile>) -> Option<CompiledCodeStencil> {
+    fn emit_for<Inst: super::VCodeInst>(
+        &self,
+        profile: Option<&BlockProfile>,
+    ) -> Option<CompiledCodeStencil> {
+        use super::MachInstLabelUse;
         use super::{CompiledCode, MachBuffer, VCodeConstantData, block_layout};
         use crate::BlockCounterPlan;
-        use crate::isa::x64::Inst;
         use cranelift_control::ControlPlane;
 
         let order = profile.and_then(|profile| {
@@ -254,7 +271,9 @@ impl Emission {
             &mut ctrl,
         )?;
         buffer.optimize_branches(&mut ctrl);
-        buffer.shorten_branches(&mut [], &mut []);
+        if Inst::LabelUse::HAS_REL8_BRANCHES {
+            buffer.shorten_branches(&mut [], &mut []);
+        }
         buffer.set_frame_layout(self.frame.clone());
         Some(CompiledCodeStencil(CompiledCode {
             buffer: buffer.finish(&constants, &mut ctrl),

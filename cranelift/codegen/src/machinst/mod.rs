@@ -430,15 +430,25 @@ pub trait MachInst: Clone + Debug {
     const TRAP_OPCODE: &'static [u8];
 }
 
+/// Instruction set that produced an in-memory block recording.
+#[cfg(feature = "incremental-cache")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde_derive::Serialize, serde_derive::Deserialize)]
+pub enum EmissionTarget {
+    /// 64-bit x86.
+    X64,
+    /// 64-bit Arm.
+    Aarch64,
+}
+
 /// A descriptor of a label reference (use) in an instruction set.
 pub trait MachInstLabelUse: Clone + Copy + Debug + Eq {
     /// Whether this ISA can shorten branches with a four-byte displacement
     /// to a one-byte opcode and a signed one-byte displacement.
     const HAS_REL8_BRANCHES: bool = false;
 
-    /// True only for backends with position-independent emission records.
+    /// Set only for backends with position-independent emission records.
     #[cfg(feature = "incremental-cache")]
-    const CAN_RECORD_BLOCKS: bool = false;
+    const RECORD_TARGET: Option<EmissionTarget> = None;
 
     /// Compact label-use identifiers private to one compilation.
     #[cfg(feature = "incremental-cache")]
@@ -587,6 +597,13 @@ pub trait MachInstEmit: MachInst {
     /// there, but no register the allocator can assign. It must be no longer
     /// than `worst_case_size`. Returns false if the target has none.
     fn emit_block_counter(_code: &mut MachBuffer<Self>, _slot: u32) -> bool {
+        false
+    }
+
+    /// Emit the jump around a replayed island, without per-function state.
+    /// Required only for backends that record island checks.
+    #[cfg(feature = "incremental-cache")]
+    fn emit_replay_jump(_code: &mut MachBuffer<Self>, _target: MachLabel) -> bool {
         false
     }
 

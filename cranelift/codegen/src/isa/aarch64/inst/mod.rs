@@ -3033,6 +3033,35 @@ pub enum LabelUse {
 }
 
 impl MachInstLabelUse for LabelUse {
+    #[cfg(feature = "incremental-cache")]
+    const RECORD_TARGET: Option<crate::machinst::EmissionTarget> =
+        Some(crate::machinst::EmissionTarget::Aarch64);
+
+    #[cfg(feature = "incremental-cache")]
+    fn replay_tag(self) -> Option<u8> {
+        Some(match self {
+            Self::Branch14 => 16,
+            Self::Branch19 => 17,
+            Self::Branch26 => 18,
+            Self::Ldr19 => 19,
+            Self::Adr21 => 20,
+            Self::PCRel32 => 21,
+        })
+    }
+
+    #[cfg(feature = "incremental-cache")]
+    fn from_replay_tag(tag: u8) -> Option<Self> {
+        Some(match tag {
+            16 => Self::Branch14,
+            17 => Self::Branch19,
+            18 => Self::Branch26,
+            19 => Self::Ldr19,
+            20 => Self::Adr21,
+            21 => Self::PCRel32,
+            _ => return None,
+        })
+    }
+
     /// Alignment for veneer code. Every AArch64 instruction must be 4-byte-aligned.
     const ALIGN: CodeOffset = 4;
 

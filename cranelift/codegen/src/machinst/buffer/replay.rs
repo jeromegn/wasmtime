@@ -20,9 +20,9 @@
 //!
 //! An operation that breaks these rules or has no event here ends the recording,
 //! and `take_recording` then returns `None`. So does code that outgrows
-//! `MAX_RECORDING_BYTES`. Islands are among them, but x64 has no veneers and
-//! branches that reach 2 GiB, so neither the recorded code nor its replay can
-//! need one before the end.
+//! `MAX_RECORDING_BYTES`. For short-range branches, record island checks,
+//! never the islands themselves. A different block order changes deadlines.
+//! On x64 branches reach 2 GiB and bounded records need no such checks.
 //!
 //! Bytes are captured before fixups are applied to them, so displacements still
 //! hold only their addends.
@@ -67,6 +67,12 @@ struct LabelRef(u32);
 enum Event {
     /// Followed by this many bytes of code.
     Code(u32),
+    /// Zero for the ordinary post-instruction check. Otherwise the explicit
+    /// reservation before a potentially long instruction sequence.
+    CheckIsland(u32),
+    /// A byte count of instructions, followed by that many four-byte
+    /// instructions. Check the island deadline after *each* one.
+    CheckedWords,
     NewLabel,
     BindLabel(LabelRef),
     UseLabel {
@@ -195,6 +201,9 @@ pub(super) struct Recorder {
     paused: bool,
     /// The buffer's bytes up to here are in `events`, or are to be left out.
     synced: usize,
+    /// Index of the last CheckedWords length. We extend it only when its
+    /// payload still ends exactly at the end of the stream.
+    words: Option<usize>,
     /// Events may not refer to offsets before this one, where branches were
     /// last edited or a block started.
     floor: CodeOffset,
@@ -220,6 +229,7 @@ impl Recorder {
             code_bytes: 0,
             paused: false,
             synced: 0,
+            words: None,
             floor: 0,
             labels: Vec::new(),
             next_label: 1,
@@ -259,6 +269,32 @@ impl Recorder {
             self.code_bytes += len;
             self.synced = data.len();
         }
+        Some(())
+    }
+
+    /// On Arm most machine instructions emit one word. Keep a run of
+    /// those in one event, while retaining the precise check boundaries of
+    /// pseudo-instructions that emit no code or several instructions.
+    fn island_check(&mut self, data: &[u8], distance: CodeOffset) -> Option<()> {
+        let bytes = data.get(self.synced..)?;
+        if distance != 0 || bytes.len() != 4 {
+            self.sync(data)?;
+            return self.event(Event::CheckIsland(distance));
+        }
+        let run = self.words.filter(|&i| {
+            let count = self.events[i];
+            count < u8::MAX && i + 1 + usize::from(count) * 4 == self.events.len()
+        });
+        if let Some(i) = run {
+            self.events[i] += 1;
+        } else {
+            self.event(Event::CheckedWords)?;
+            self.words = Some(self.events.len());
+            self.put_bytes(&[1])?;
+        }
+        self.put_bytes(bytes)?;
+        self.code_bytes += 4;
+        self.synced = data.len();
         Some(())
     }
 
@@ -506,9 +542,7 @@ impl<I: VCodeInst> MachBuffer<I> {
     /// blocks and knows its constants. Does nothing on targets whose code
     /// cannot be replayed.
     pub(crate) fn start_recording(&mut self, blocks: usize) {
-        // This names x64, the only target whose emission has been checked
-        // against the rules at the top of this file.
-        let supported = I::LabelUse::CAN_RECORD_BLOCKS;
+        let supported = I::LabelUse::RECORD_TARGET.is_some();
         self.recorder = if supported
             && self.inner.data.is_empty()
             && self.cur_srcloc.is_none()
@@ -531,6 +565,18 @@ impl<I: VCodeInst> MachBuffer<I> {
                 || recorder.start_block(index, &self.inner.data).is_none()
             {
                 self.recorder = None;
+            }
+        }
+    }
+
+    /// Capture bytes before any island can patch or move them.
+    #[inline]
+    pub(crate) fn record_island_check(&mut self, distance: CodeOffset) {
+        if I::LabelUse::RECORD_TARGET == Some(crate::machinst::EmissionTarget::Aarch64) {
+            if let Some(r) = &mut self.recorder {
+                if !r.paused && r.island_check(&self.inner.data, distance).is_none() {
+                    self.recorder = None;
+                }
             }
         }
     }
@@ -570,7 +616,7 @@ impl<I: VCodeInst> MachBuffer<I> {
         &mut self,
         event: impl FnOnce(&mut Recorder, &MachBufferInner) -> Option<()>,
     ) {
-        if I::LabelUse::CAN_RECORD_BLOCKS && self.recorder.is_some() {
+        if I::LabelUse::RECORD_TARGET.is_some() && self.recorder.is_some() {
             self.record_event_slow(event);
         }
     }
@@ -645,6 +691,23 @@ impl<I: VCodeInst> MachBuffer<I> {
         Some(())
     }
 
+    fn check_island(&mut self, distance: CodeOffset, ctrl_plane: &mut ControlPlane) -> Option<()> {
+        let lookahead = if distance == 0 {
+            I::worst_case_size() + I::worst_case_island_growth()
+        } else {
+            distance
+        };
+        if self.island_needed(lookahead) {
+            let target = self.get_label();
+            if !I::emit_replay_jump(self, target) {
+                return None;
+            }
+            self.emit_island(distance, ctrl_plane);
+            self.bind_label(target, ctrl_plane);
+        }
+        Some(())
+    }
+
     /// Returns whether the block has more events.
     fn replay_event(
         &mut self,
@@ -656,6 +719,14 @@ impl<I: VCodeInst> MachBuffer<I> {
         let here = self.cur_offset();
         match events.next::<Event>()? {
             Event::Code(len) => self.put_data(events.bytes(len)?),
+            Event::CheckIsland(distance) => self.check_island(distance, ctrl_plane)?,
+            Event::CheckedWords => {
+                let words = u32::from(events.bytes(1)?[0]);
+                for word in events.bytes(words * 4)?.chunks_exact(4) {
+                    self.put_data(word);
+                    self.check_island(0, ctrl_plane)?;
+                }
+            }
             Event::NewLabel => labels.push(self.get_label()),
             Event::BindLabel(label) => {
                 self.bind_label(resolve(label, blocks, labels)?, ctrl_plane);
