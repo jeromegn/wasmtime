@@ -43,3 +43,12 @@ code for the YouTube `base.js` unit, docs/compile-time.md):
   pass a new value, not at the head of its block on every entry, and the
   parameter is removed. This changes generated code
   (docs/codegen-passes.md, part 2).
+
+- `src/frontend/safepoints.rs`, `is_constant_null`: the Wasm translator opts into
+  omitting `iconst 0` from the safepoint live sets, avoiding a stack slot,
+  definition spill, reload or stack map entry. Wasm's nullable reference
+  locals start this way. A null is not moved or traced, and later passes
+  rematerialize the constant where it is used. Block parameters that receive
+  a null are unaffected and still initialize their slots. Such nulls also no
+  longer count towards the non-collecting calls' live-reference limit. This
+  changes generated code.

@@ -279,12 +279,17 @@ impl core::fmt::Debug for CurrentlyLive {
 /// our mid-end optimization passes have run at this point in time yet, so there
 /// probably isn't much, if any, dead code.
 ///
+/// Offscript: the Wasm translator excludes nulls from the live sets. See
+/// `is_constant_null`.
+///
 /// After we've computed the live-in and -out sets for each block, we pass once
 /// more over each block, processing its instructions again. This time, we
 /// record the precise set of needs-stack-map values that are live across each
 /// safepoint instruction inside the block, which is the final output of this
 /// analysis.
 pub(crate) struct LivenessAnalysis {
+    /// Set by the Wasm translator, cleared with the builder context.
+    omit_nulls: bool,
     /// Reusable depth-first search state for traversing a function's blocks.
     dfs: Dfs,
 
@@ -328,6 +333,7 @@ pub(crate) struct LivenessAnalysis {
 impl Default for LivenessAnalysis {
     fn default() -> Self {
         Self {
+            omit_nulls: false,
             dfs: Default::default(),
             post_order: Default::default(),
             block_to_index: SecondaryMap::with_default(u32::MAX),
@@ -344,6 +350,30 @@ impl Default for LivenessAnalysis {
     }
 }
 
+/// Whether `val`, which must not be an alias, is defined as the integer
+/// constant zero, i.e. is a null reference on every path.
+///
+/// A null refers to no object, so a collection neither traces nor updates it
+/// and the SSA value stays valid across safepoints. It needs no stack slot,
+/// spill, reload or stack map entry.
+///
+/// This holds for the value only. A block parameter that receives a null on
+/// some edge can hold a reference on another, so it is tracked as usual and
+/// its slot must still be initialized with that null.
+fn is_constant_null(func: &Function, val: ir::Value) -> bool {
+    debug_assert!(!func.dfg.value_is_alias(val));
+    let ir::ValueDef::Result(inst, 0) = func.dfg.value_def(val) else {
+        return false;
+    };
+    matches!(
+        func.dfg.insts[inst],
+        ir::InstructionData::UnaryImm {
+            opcode: ir::Opcode::Iconst,
+            imm,
+        } if imm.bits() == 0
+    )
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RecordSafepoints {
     Yes,
@@ -355,6 +385,7 @@ impl LivenessAnalysis {
     /// reuse with a new function.
     pub fn clear(&mut self) {
         let LivenessAnalysis {
+            omit_nulls: _,
             dfs,
             post_order,
             block_to_index,
@@ -393,6 +424,7 @@ impl LivenessAnalysis {
     /// various data structures we use during our analysis.
     fn reserve_capacity(&mut self, func: &Function) {
         let LivenessAnalysis {
+            omit_nulls: _,
             dfs: _,
             post_order,
             block_to_index,
@@ -462,9 +494,16 @@ impl LivenessAnalysis {
     }
 
     /// Process a use of a needs-stack-map value, inserting it into the
-    /// currently-live set.
+    /// currently-live set unless it is a constant null.
+    ///
+    /// Every live set, and so every slot, spill, reload and stack map entry,
+    /// derives from the values inserted here.
     fn process_use(&mut self, func: &Function, inst: Inst, val: Value) {
         debug_assert!(!func.dfg.value_is_alias(val));
+        // A value that is already live needs no look at its definition.
+        if self.omit_nulls && !self.currently_live.contains(val) && is_constant_null(func, val) {
+            return;
+        }
         if self.currently_live.insert(val) {
             log::trace!(
                 "liveness:   found use of {val:?}, marking it live: {inst:?}: {}",
@@ -755,6 +794,10 @@ pub(super) struct SafepointSpiller {
 }
 
 impl SafepointSpiller {
+    pub(super) fn omit_nulls(&mut self, omit: bool) {
+        self.liveness.omit_nulls = omit;
+    }
+
     /// Clear and reset all internal state such that this pass is ready to run
     /// on a new function.
     pub fn clear(&mut self) {
@@ -1714,6 +1757,182 @@ mod tests {
         let joined = func.dfg.block_params(join)[0];
         let add = func.dfg.value_def(sum).unwrap_inst();
         assert_eq!(func.dfg.inst_args(add), &[joined, joined]);
+    }
+
+    /// The data operands of the stores in `block`, in order.
+    fn stored_values(func: &Function, block: ir::Block) -> Vec<ir::Value> {
+        func.layout
+            .block_insts(block)
+            .filter(|inst| func.dfg.insts[*inst].opcode() == ir::Opcode::Store)
+            .map(|inst| func.dfg.inst_args(inst)[0])
+            .collect()
+    }
+
+    #[test]
+    fn constant_null_live_across_safepoint_stays_in_ssa() {
+        let mut sig = Signature::new(CallConv::SystemV);
+        sig.params.push(AbiParam::new(ir::types::I32));
+        let mut fn_ctx = FunctionBuilderContext::new();
+        let mut func = Function::with_name_signature(ir::UserFuncName::testcase("null"), sig);
+        let mut builder = FunctionBuilder::new(&mut func, &mut fn_ctx);
+        builder.omit_nulls_from_stack_maps();
+        let collect = import_func(&mut builder, None, None);
+        let consume = import_func(&mut builder, Some(ir::types::I32), None);
+
+        // block0(reference):
+        //   null = iconst 0
+        //   call collect()          ;; reference and null are live
+        //   call consume(reference) ;; only null is live
+        //   call consume(null)
+        let block0 = builder.create_block();
+        builder.append_block_params_for_function_params(block0);
+        builder.switch_to_block(block0);
+        let reference = builder.block_params(block0)[0];
+        builder.declare_value_needs_stack_map(reference);
+        let null = builder.ins().iconst(ir::types::I32, 0);
+        builder.declare_value_needs_stack_map(null);
+        let safepoint = builder.ins().call(collect, &[]);
+        let consume_reference = builder.ins().call(consume, &[reference]);
+        let consume_null = builder.ins().call(consume, &[null]);
+        builder.ins().return_(&[]);
+        builder.seal_all_blocks();
+        builder.finalize(systemv_frontend_config());
+
+        assert_eq!(func.sized_stack_slots.len(), 1);
+        assert_eq!(stored_values(&func, block0), [reference]);
+        let stack_map = func.dfg.user_stack_map_entries(safepoint).unwrap();
+        assert_eq!(stack_map.len(), 1);
+        assert!(func.dfg.user_stack_map_entries(consume_reference).is_none());
+        // The non-null reference may have moved; the null cannot have.
+        assert_ne!(func.dfg.inst_args(consume_reference)[0], reference);
+        assert_eq!(func.dfg.inst_args(consume_null)[0], null);
+    }
+
+    #[test]
+    fn constant_null_variable_aliased_in_loop_stays_in_ssa() {
+        let mut sig = Signature::new(CallConv::SystemV);
+        sig.params.push(AbiParam::new(ir::types::I32));
+        let mut fn_ctx = FunctionBuilderContext::new();
+        let mut func = Function::with_name_signature(ir::UserFuncName::testcase("null"), sig);
+        let mut builder = FunctionBuilder::new(&mut func, &mut fn_ctx);
+        builder.omit_nulls_from_stack_maps();
+        let collect = import_func(&mut builder, None, None);
+        let consume = import_func(&mut builder, Some(ir::types::I32), None);
+        let var = builder.declare_var(ir::types::I32);
+        builder.declare_var_needs_stack_map(var);
+
+        // The loop is sealed after its back edge exists, so the variable is
+        // first a parameter of `head`, then an alias of `null`.
+        let entry = builder.create_block();
+        let head = builder.create_block();
+        let exit = builder.create_block();
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+        let again = builder.block_params(entry)[0];
+        let null = builder.ins().iconst(ir::types::I32, 0);
+        builder.def_var(var, null);
+        builder.ins().jump(head, &[]);
+        builder.switch_to_block(head);
+        let used = builder.use_var(var);
+        let safepoint = builder.ins().call(collect, &[]);
+        let consume_null = builder.ins().call(consume, &[used]);
+        builder.ins().brif(again, head, &[], exit, &[]);
+        builder.switch_to_block(exit);
+        builder.ins().return_(&[]);
+        builder.seal_all_blocks();
+        builder.finalize(systemv_frontend_config());
+
+        assert_ne!(used, null);
+        assert_eq!(func.dfg.resolve_aliases(used), null);
+        assert!(func.sized_stack_slots.is_empty());
+        assert!(func.dfg.user_stack_map_entries(safepoint).is_none());
+        let arg = func.dfg.inst_args(consume_null)[0];
+        assert_eq!(func.dfg.resolve_aliases(arg), null);
+    }
+
+    #[test]
+    fn merge_of_constant_null_and_reference_is_spilled() {
+        let mut sig = Signature::new(CallConv::SystemV);
+        sig.params.push(AbiParam::new(ir::types::I32));
+        sig.params.push(AbiParam::new(ir::types::I32));
+        let mut fn_ctx = FunctionBuilderContext::new();
+        let mut func = Function::with_name_signature(ir::UserFuncName::testcase("null"), sig);
+        let mut builder = FunctionBuilder::new(&mut func, &mut fn_ctx);
+        builder.omit_nulls_from_stack_maps();
+        let collect = import_func(&mut builder, None, None);
+        let consume = import_func(&mut builder, Some(ir::types::I32), None);
+        let var = builder.declare_var(ir::types::I32);
+        builder.declare_var_needs_stack_map(var);
+
+        let entry = builder.create_block();
+        let assign = builder.create_block();
+        let join = builder.create_block();
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+        let condition = builder.block_params(entry)[0];
+        let reference = builder.block_params(entry)[1];
+        let null = builder.ins().iconst(ir::types::I32, 0);
+        builder.def_var(var, null);
+        builder.ins().brif(condition, assign, &[], join, &[]);
+        builder.switch_to_block(assign);
+        builder.def_var(var, reference);
+        builder.ins().jump(join, &[]);
+        builder.switch_to_block(join);
+        let merged = builder.use_var(var);
+        let safepoint = builder.ins().call(collect, &[]);
+        let consume_merged = builder.ins().call(consume, &[merged]);
+        builder.ins().return_(&[]);
+        builder.seal_all_blocks();
+        builder.finalize(systemv_frontend_config());
+
+        assert_eq!(func.dfg.block_params(join), &[merged]);
+        assert_eq!(func.sized_stack_slots.len(), 1);
+        assert!(stored_values(&func, entry).is_empty());
+        assert_eq!(stored_values(&func, join), [merged]);
+        let stack_map = func.dfg.user_stack_map_entries(safepoint).unwrap();
+        assert_eq!(stack_map.len(), 1);
+        let reload = func.dfg.inst_args(consume_merged)[0];
+        let reload = func.dfg.value_def(reload).unwrap_inst();
+        assert_eq!(func.dfg.insts[reload].opcode(), ir::Opcode::Load);
+    }
+
+    #[test]
+    fn constant_null_entering_spilled_loop_param_is_stored_on_the_edge() {
+        let mut sig = Signature::new(CallConv::SystemV);
+        sig.params.push(AbiParam::new(ir::types::I32));
+        let mut fn_ctx = FunctionBuilderContext::new();
+        let mut func = Function::with_name_signature(ir::UserFuncName::testcase("null"), sig);
+        let mut builder = FunctionBuilder::new(&mut func, &mut fn_ctx);
+        builder.omit_nulls_from_stack_maps();
+        let collect = import_func(&mut builder, None, None);
+
+        // The collector reads the parameter's slot, so removing the null's
+        // own spill must not leave that slot uninitialized.
+        let entry = builder.create_block();
+        let head = builder.create_block();
+        let exit = builder.create_block();
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+        let again = builder.block_params(entry)[0];
+        let null = builder.ins().iconst(ir::types::I32, 0);
+        builder.declare_value_needs_stack_map(null);
+        builder.ins().jump(head, &[null.into()]);
+        builder.switch_to_block(head);
+        let state = builder.append_block_param(head, ir::types::I32);
+        builder.declare_value_needs_stack_map(state);
+        let safepoint = builder.ins().call(collect, &[]);
+        builder.ins().brif(again, head, &[state.into()], exit, &[]);
+        builder.switch_to_block(exit);
+        builder.ins().return_(&[]);
+        builder.seal_all_blocks();
+        builder.finalize(systemv_frontend_config());
+
+        assert_eq!(func.sized_stack_slots.len(), 1);
+        assert_eq!(stored_values(&func, entry), [null]);
+        assert!(stored_values(&func, head).is_empty());
+        assert!(func.dfg.block_params(head).is_empty());
+        let stack_map = func.dfg.user_stack_map_entries(safepoint).unwrap();
+        assert_eq!(stack_map.len(), 1);
     }
 
     #[test]

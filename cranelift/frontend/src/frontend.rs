@@ -87,6 +87,7 @@ impl FunctionBuilderContext {
         variables.clear();
         safepoints.clear();
         safepoints.make_alias_region = None;
+        safepoints.omit_nulls(false);
     }
 
     fn is_empty(&self) -> bool {
@@ -705,6 +706,13 @@ impl<'a> FunctionBuilder<'a> {
         >,
     ) {
         self.func_ctx.safepoints.make_alias_region = Some(make_alias_region);
+    }
+
+    /// Omit integer constant zero from stack maps for this function.
+    /// Only use this for a collector where zero always denotes a null
+    /// reference, and is never traced or moved by the collector.
+    pub fn omit_nulls_from_stack_maps(&mut self) {
+        self.func_ctx.safepoints.omit_nulls(true);
     }
 
     /// Restrict GC spill elision to calls at or below this live-reference count.
