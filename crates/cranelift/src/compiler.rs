@@ -1494,11 +1494,11 @@ impl InliningCompiler for Compiler {
             return None;
         }
 
-        // Only direct calls to local functions can introduce inlineable
-        // references here. Imports may resolve to other modules or unsafe
-        // intrinsics, so fall back on any imported call. An unreachable
-        // call may add a conservative edge. This is a scheduling hint only:
-        // the translator still validates the entire body before use.
+        // An ordinary imported call is indirect and contributes no inlining
+        // edge. Only statically resolved imports (another module or an unsafe
+        // intrinsic) require the full translator here. An unreachable call
+        // may add a conservative edge. The translator still validates each
+        // deferred body before use.
         let mut calls = IndexSet::default();
         let module = translation.module_index();
         for op in body.get_operators_reader().ok()? {
@@ -1508,8 +1508,11 @@ impl InliningCompiler for Compiler {
                     return None;
                 }
                 let func = wasmtime_environ::FuncIndex::from_u32(function_index);
-                let def = translation.module.defined_func_index(func)?;
-                calls.insert(FuncKey::DefinedWasmFunction(module, def));
+                if let Some(def) = translation.module.defined_func_index(func) {
+                    calls.insert(FuncKey::DefinedWasmFunction(module, def));
+                } else if translation.known_imported_functions[func].is_some() {
+                    return None;
+                }
             }
         }
         Some(calls)
