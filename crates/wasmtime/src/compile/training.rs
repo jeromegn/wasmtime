@@ -32,9 +32,17 @@ impl OffscriptTrainer {
             standard.offscript_supports_block_counters(),
             "the engine must accept block counters"
         );
+        Self::for_precompilation(standard)
+    }
+
+    /// Private training engine for building an uninstrumented distribution.
+    /// The destination need not accept counted modules: only the trainer
+    /// executes them. Check support on the trainer before measuring.
+    pub fn for_precompilation(standard: &Engine) -> Result<Self> {
         let mut config = standard.config().clone();
-        // SAFETY: the target supports counter emission and this engine
-        // explicitly accepts the corresponding native modules.
+        config.offscript_accept_block_counters(true);
+        // SAFETY: only this private engine accepts the additional counters.
+        // As in live training, the counters affect layout alone.
         unsafe {
             config.cranelift_flag_enable("enable_block_counters");
         }
@@ -57,6 +65,25 @@ impl OffscriptTrainer {
         wasm: &[u8],
         limit: usize,
     ) -> Result<(Vec<u8>, Option<OffscriptRecording>)> {
+        self.record(wasm, limit, |builder| builder.compile_module_serialized())
+    }
+
+    /// Compile a measured module for execution on the private training
+    /// engine. Avoid a serialized copy of the instrumented artifact.
+    pub fn compile(
+        &self,
+        wasm: &[u8],
+        limit: usize,
+    ) -> Result<(Module, Option<OffscriptRecording>)> {
+        self.record(wasm, limit, |builder| builder.compile_module())
+    }
+
+    fn record<T>(
+        &self,
+        wasm: &[u8],
+        limit: usize,
+        finish: impl FnOnce(&CodeBuilder<'_>) -> Result<T>,
+    ) -> Result<(T, Option<OffscriptRecording>)> {
         use target_lexicon::Architecture;
         let mut builder = CodeBuilder::new(&self.counting);
         builder.wasm_binary(wasm, None)?;
@@ -67,14 +94,14 @@ impl OffscriptTrainer {
                 Architecture::X86_64 | Architecture::X86_64h
             )
         {
-            return Ok((builder.compile_module_serialized()?, None));
+            return Ok((finish(&builder)?, None));
         }
         let templates = Arc::new(BlockTemplates::new(available));
         let mut profiles =
             BlockProfiles::new(core::iter::empty::<(DefinedFuncIndex, u64, Vec<u32>)>());
         profiles.reuse = Some(BlockReuse::Record(templates.clone()));
         builder.block_profiles = Some(Arc::new(profiles));
-        let bytes = builder.compile_module_serialized()?;
+        let artifact = finish(&builder)?;
         let recording =
             (templates.is_complete() && templates.retained_bytes() <= available).then(|| {
                 OffscriptRecording {
@@ -83,7 +110,7 @@ impl OffscriptTrainer {
                     templates,
                 }
             });
-        Ok((bytes, recording))
+        Ok((artifact, recording))
     }
 }
 
@@ -118,17 +145,44 @@ impl OffscriptRecording {
                 && wasm == &*self.wasm,
             "emission recording belongs to a different module or engine"
         );
-        // A fresh builder keeps quick mode, custom code limits, intrinsics
-        // and other builder-local overrides out of both compilations.
-        let mut builder = CodeBuilder::new(engine);
-        builder.wasm_binary(wasm, None)?;
+        let mut builder = self.builder(engine)?;
         match feedback {
             Some(counts) => builder.offscript_seed_layout(counts)?,
             None => builder.offscript_block_layout(measured)?,
         };
+        self.replay(builder, |builder| builder.compile_module())
+    }
+
+    /// Precompile the original Wasm for its original engine. A measurement
+    /// from the private training engine supplies only the branch weights.
+    /// Release the measured code before allocating the final artifact.
+    pub fn precompile_layout(&self, measured: Module) -> Result<Vec<u8>> {
+        let engine = self
+            .standard
+            .upgrade()
+            .ok_or_else(|| format_err!("destination engine has expired"))?;
+        let mut builder = self.builder(&engine)?;
+        builder.offscript_block_layout(&measured)?;
+        drop(measured);
+        self.replay(builder, |builder| builder.compile_module_serialized())
+    }
+
+    fn builder<'a>(&'a self, engine: &'a Engine) -> Result<CodeBuilder<'a>> {
+        // A fresh builder keeps quick mode, custom code limits, intrinsics
+        // and other builder-local overrides out of both compilations.
+        let mut builder = CodeBuilder::new(engine);
+        builder.wasm_binary(&*self.wasm, None)?;
+        Ok(builder)
+    }
+
+    fn replay<T>(
+        &self,
+        mut builder: CodeBuilder<'_>,
+        finish: impl FnOnce(&CodeBuilder<'_>) -> Result<T>,
+    ) -> Result<T> {
         Arc::get_mut(builder.block_profiles.as_mut().unwrap())
             .unwrap()
             .reuse = Some(BlockReuse::Replay(self.templates.clone()));
-        self.templates.with_scratch(|| builder.compile_module())
+        self.templates.with_scratch(|| finish(&builder))
     }
 }

@@ -61,6 +61,32 @@ fn measure(engine: &Engine, wat: &str, mask: Option<i32>) -> Result<Module> {
 }
 
 #[test]
+fn private_training_keeps_counters_out_of_the_distribution() -> Result<()> {
+    let engine = Engine::new(Config::new().compiler_inlining(Inlining::Yes))?;
+    assert!(!engine.offscript_supports_block_counters());
+    let trainer = OffscriptTrainer::for_precompilation(&engine)?;
+    let wasm = wat::parse_str(wat())?;
+    let (measured, recording) = trainer.compile(&wasm, 4 << 20)?;
+    run(&measured, 0)?;
+    let expected = CodeBuilder::new(&engine)
+        .wasm_binary(&wasm, None)?
+        .offscript_block_layout(&measured)?
+        .compile_module_serialized()?;
+    if cfg!(target_arch = "x86_64") {
+        let recording = recording.expect("small runtime should fit");
+        let bytes = recording.precompile_layout(measured)?;
+        assert!(bytes == expected);
+        // SAFETY: just built from this engine, with no external inputs.
+        let module = unsafe { Module::deserialize(&engine, &bytes)? };
+        assert!(module.offscript_block_counters().is_none());
+        run(&module, 1)?;
+    } else {
+        assert!(recording.is_none());
+    }
+    Ok(())
+}
+
+#[test]
 fn counts_choose_the_order_and_nothing_else() -> Result<()> {
     let wat = wat();
     let engine = Engine::new(&config())?;
