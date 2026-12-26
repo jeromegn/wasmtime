@@ -413,12 +413,14 @@ pub struct Function {
 impl core::ops::Deref for Function {
     type Target = FunctionStencil;
 
+    #[inline]
     fn deref(&self) -> &Self::Target {
         &self.stencil
     }
 }
 
 impl core::ops::DerefMut for Function {
+    #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.stencil
     }

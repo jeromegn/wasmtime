@@ -114,6 +114,7 @@ fn gen_arguments_method(formats: &[Rc<InstructionFormat>], fmt: &mut Formatter, 
         ("arguments", "", "core::slice::from_ref", "as_slice")
     };
 
+    fmtln!(fmt, "#[inline]");
     fmt.add_block(&format!(
         "pub fn {method}<'a>(&'a {mut_}self, pool: &'a {mut_}ir::ValueListPool) -> &'a {mut_}[Value]"),
 

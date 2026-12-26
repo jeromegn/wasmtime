@@ -423,6 +423,7 @@ impl InstructionData {
     /// Get the destinations of this instruction, if it's a branch.
     ///
     /// `br_table` returns the empty slice.
+    #[inline]
     pub fn branch_destination<'a>(
         &'a self,
         jump_tables: &'a ir::JumpTables,
@@ -445,6 +446,7 @@ impl InstructionData {
     /// Get a mutable slice of the destinations of this instruction, if it's a branch.
     ///
     /// `br_table` returns the empty slice.
+    #[inline]
     pub fn branch_destination_mut<'a>(
         &'a mut self,
         jump_tables: &'a mut ir::JumpTables,
@@ -672,6 +674,7 @@ impl InstructionData {
     }
 
     /// Get the exception table, if any, associated with this instruction.
+    #[inline]
     pub fn exception_table(&self) -> Option<ExceptionTable> {
         match self {
             Self::TryCall { exception, .. } | Self::TryCallIndirect { exception, .. } => {

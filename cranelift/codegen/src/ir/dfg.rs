@@ -384,6 +384,7 @@ impl DataFlowGraph {
     ///
     /// This is either the instruction that defined it or the Block that has the value as an
     /// parameter.
+    #[inline]
     pub fn value_def(&self, v: Value) -> ValueDef {
         match ValueData::from(self.values[v]) {
             ValueData::Inst { inst, num, .. } => ValueDef::Result(inst, num as usize),
@@ -849,6 +850,7 @@ impl DataFlowGraph {
     }
 
     /// Construct a read-only visitor context for the values of this instruction.
+    #[inline]
     pub fn inst_values<'dfg>(
         &'dfg self,
         inst: Inst,
@@ -903,6 +905,7 @@ impl DataFlowGraph {
     }
 
     /// Get all value arguments on `inst` as a slice.
+    #[inline]
     pub fn inst_args(&self, inst: Inst) -> &[Value] {
         self.insts[inst].arguments(&self.value_lists)
     }
