@@ -10,6 +10,8 @@ use wasmtime_test_macros::wasmtime_test;
 
 #[cfg(all(feature = "cranelift", feature = "gc"))]
 mod deferred_inlining;
+#[cfg(all(feature = "cranelift", feature = "gc-copying", feature = "wat"))]
+mod tail_collection;
 
 struct SetFlagOnDrop(Arc<AtomicBool>);
 

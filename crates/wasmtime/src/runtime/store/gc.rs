@@ -37,6 +37,7 @@ pub(crate) struct StoreGcData {
     growth_target_percent: Option<u8>,
     live_policy: Option<LivePolicy>,
     nursery_size_override: Option<u32>,
+    tail_collections: bool,
     #[cfg(feature = "std")]
     trace_context: Option<(usize, usize)>,
     gc_roots: RootSet,
@@ -292,6 +293,18 @@ impl<T> Store<T> {
     /// does not force a full compacting collection when a minor suffices.
     pub fn gc_minor(&mut self) -> Result<()> {
         StoreContextMut(&mut self.inner).gc_minor()
+    }
+
+    /// Allow the generational collector to reclaim recent promotions without
+    /// moving the entire old generation. This favors pause times for stores
+    /// with a large, stable live set. Objects present at a full collection
+    /// (including weak targets) can remain live until the next full collection.
+    /// Explicit `gc(None)` still traces the entire heap. Disabled by default.
+    pub fn set_gc_tail_collections(&mut self, enabled: bool) {
+        self.inner.gc_data.tail_collections = enabled;
+        if let Some(gc) = self.inner.gc_store.as_mut() {
+            gc.gc_heap.set_tail_collections(enabled);
+        }
     }
 
     /// Override the generational nursery byte ceiling (`None` restores the
@@ -1677,6 +1690,7 @@ impl StoreOpaque {
                 },
             };
         heap.attach(mem);
+        heap.set_tail_collections(self.gc_data.tail_collections);
         if let Some(nursery_bytes) = self.gc_data.nursery_size_override {
             heap.set_nursery_size_override(Some(nursery_bytes));
         }

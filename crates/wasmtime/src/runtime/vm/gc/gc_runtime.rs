@@ -393,6 +393,9 @@ pub unsafe trait GcHeap: 'static + Send + Sync {
     /// the collector's default). Re-places the nursery immediately when empty.
     fn set_nursery_size_override(&mut self, _bytes: Option<u32>) {}
 
+    /// Enable collections of recent promotions between full collections.
+    fn set_tail_collections(&mut self, _enabled: bool) {}
+
     /// Offscript: zero-allocation snapshot of heap/nursery occupancy and
     /// collection counts:
     /// `(nursery_used, nursery_capacity, old_used, capacity, minor_collections, full_collections)`.

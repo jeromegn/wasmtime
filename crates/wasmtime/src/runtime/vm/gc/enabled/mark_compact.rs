@@ -458,6 +458,122 @@ impl CardTable {
     }
 }
 
+/// A compacted old generation that a long-lived store may keep in place
+/// across a few collections of more recent promotions. An empty bitmap
+/// means the next collection beyond the nursery must trace the whole heap.
+///
+/// At the end of a full compaction all references point into the prefix.
+/// Every subsequent store into it dirties the ordinary card, including
+/// stores of *old* references. Remember each such card before a minor
+/// clears it. We only add bits until the next full collection, so updating
+/// a reference in a remembered slot never needs a second write barrier.
+#[derive(Default)]
+struct Prefix {
+    end: u32,
+    remembered: Vec<u64>,
+    collections: u8,
+    /// A failed allocation larger than our guaranteed retry space.
+    large_pending: bool,
+}
+
+impl Prefix {
+    const MIN_BYTES: u32 = 8 << 20;
+    const MAX_COLLECTIONS: u8 = 16;
+
+    fn reset(&mut self, end: u32) {
+        self.end = end;
+        self.collections = 0;
+        self.large_pending = false;
+        let cards = (end as usize).div_ceil(CARD_SIZE as usize);
+        let words = cards.div_ceil(64);
+        if self.remembered.capacity() > words * 2 {
+            self.remembered = Vec::new();
+        }
+        self.remembered.clear();
+        self.remembered.resize(words, 0);
+    }
+
+    #[inline]
+    fn remember(&mut self, card: usize) {
+        if (card << CARD_SHIFT) < self.end as usize {
+            self.remembered[card / 64] |= 1 << (card % 64);
+        }
+    }
+
+    /// Visit exactly the reference slots on remembered cards, including
+    /// slots before the boundary on a card shared with the movable tail.
+    fn visit<V: SlotVisitor>(
+        &self,
+        raw: RawHeap,
+        crossing: &[u16],
+        infos: &mut TraceInfos,
+        state: &mut GcStoreTraceState<'_>,
+        visitor: &mut V,
+    ) -> Result<()> {
+        let old = RawHeap { end: self.end, ..raw };
+        for (word, &bits) in self.remembered.iter().enumerate() {
+            let mut bits = bits;
+            while bits != 0 {
+                let index = word * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let low = u32::try_from(index)? << CARD_SHIFT;
+                let high = low.saturating_add(CARD_SIZE).min(self.end);
+                let mut at = if index == 0 {
+                    ALIGN
+                } else {
+                    crossing_start(crossing, index)?
+                };
+                if at < ALIGN || at > low.max(ALIGN) {
+                    bail_bug!("invalid object start for prefix card {index}");
+                }
+                while at < high {
+                    let header = old.object(at)?;
+                    for_each_gc_ref_slot_between(
+                        &old, at, header, low, high, infos, state, visitor,
+                    )?;
+                    at += header.1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Independently walk all prefix objects, without consulting the crossing
+    /// map. Check both the remembered set and, after sliding, the new bounds.
+    fn verify(
+        &self,
+        raw: RawHeap,
+        infos: &mut TraceInfos,
+        state: &mut GcStoreTraceState<'_>,
+    ) -> Result<()> {
+        struct Check<'a>(RawHeap, &'a Prefix);
+        impl SlotVisitor for Check<'_> {
+            fn visit(&mut self, field: u32) -> Result<()> {
+                let r = self.0.read_u32(field)?;
+                if r >= self.1.end && r & VMGcRef::NOT_IN_HEAP_BITS == 0 {
+                    let card = (field >> CARD_SHIFT) as usize;
+                    if self.1.remembered[card / 64] & (1 << (card % 64)) == 0 {
+                        bail_bug!("unremembered edge from {field:#x} to {r:#x}");
+                    }
+                    self.0.object(r)?;
+                }
+                Ok(())
+            }
+        }
+        let mut check = Check(raw, self);
+        let mut at = ALIGN;
+        while at < self.end {
+            let header = raw.object(at)?;
+            for_each_gc_ref_slot(&raw, at, header, infos, state, &mut check)?;
+            at += header.1;
+        }
+        if at != self.end {
+            bail_bug!("mature generation ends inside an object");
+        }
+        Ok(())
+    }
+}
+
 /// The generational heap's nursery and remembered set
 /// (`Collector::Generational`). The old space is `ALIGN .. old_end`, dense
 /// (allocated in address order by promotion, large-object allocation and the
@@ -470,6 +586,8 @@ struct Nursery {
     old_end: u32,
     /// The live bytes after the last full collection (`post_gc_live_bytes`).
     major_live: u32,
+    tail_collections: bool,
+    prefix: Prefix,
     cards: CardTable,
     /// For each card of the old space, where the object that covers the
     /// card's first byte starts (`crossing_start`; card 0: the first object).
@@ -543,6 +661,8 @@ impl Nursery {
             start: 0,
             old_end: ALIGN,
             major_live: 0,
+            tail_collections: false,
+            prefix: Prefix::default(),
             cards: CardTable::new(fixed_card_table)?,
             crossing: Vec::new(),
             crossing_valid: true,
@@ -815,6 +935,9 @@ struct MarkCompactHeap {
 /// Counters of full and minor collections, for diagnostics.
 #[derive(Default)]
 struct Statistics {
+    tail_collections: u64,
+    tail_nanoseconds: u64,
+    max_tail_nanoseconds: u64,
     full_collections: u64,
     full_nanoseconds: u64,
     max_full_nanoseconds: u64,
@@ -1039,6 +1162,8 @@ impl MarkCompactHeap {
         debug_assert!(self.bump_ptr() <= capacity);
         offscript_advise_hugepages(self.vmmemory.as_ref().unwrap().base.as_ptr(), capacity as usize);
         if let Some(n) = self.nursery.as_deref_mut() {
+            // Growth can satisfy a large allocation without collecting.
+            n.prefix.large_pending = false;
             // Compiled code finds a slot's card from its native address, so
             // the card table's address is biased by the heap's base, whenever
             // the memory is attached or replaced (it may move as it grows).
@@ -1319,6 +1444,7 @@ impl MarkCompactHeap {
         };
         n.old_end = old_end;
         n.crossing_valid = false;
+        n.prefix = Prefix::default();
         n.cards.clear_range(0, capacity);
         self.live.clear();
         let current = runs.len() - 1;
@@ -1476,7 +1602,8 @@ impl MarkCompactHeap {
                 || n.promoted_extern_refs
                     >= MIN_PROMOTED_SENTINELS_BEFORE_COLLECTION
                         .max(n.major_live / LIVE_BYTES_PER_PROMOTED_SENTINEL));
-        !n.full_requested && n.crossing_valid && used != 0 && used <= room && !sentinels_due
+        !n.full_requested && !n.prefix.large_pending
+            && n.crossing_valid && used != 0 && used <= room && !sentinels_due
     }
 
     /// A minor collection: copy the nursery objects reachable from the roots
@@ -1545,6 +1672,7 @@ impl MarkCompactHeap {
                 word &= !(0xff << (byte * 8));
                 marked[byte] = 0;
                 let index = card + byte;
+                n.prefix.remember(index);
                 self.stats.cards_scanned += 1;
                 let low = u32::try_from(index)? << CARD_SHIFT;
                 let high = low.saturating_add(CARD_SIZE).min(old_end);
@@ -2835,6 +2963,8 @@ unsafe impl GcHeap for MarkCompactHeap {
             n.start = 0;
             n.old_end = ALIGN;
             n.major_live = 0;
+            n.tail_collections = false;
+            n.prefix = Prefix::default();
             n.crossing = Vec::new();
             n.crossing_valid = true;
             n.young_extern_refs = None;
@@ -3026,8 +3156,20 @@ unsafe impl GcHeap for MarkCompactHeap {
             Some(_) => self.allocate(size),
         };
         let gc_ref = match index {
-            // No reserve: an object needs only its own size.
-            None => return Ok(Err(u64::try_from(layout.size()).unwrap())),
+            None => {
+                // A tail collection guarantees at least one current nursery
+                // of space for the retry. For a larger request reclaim the
+                // prefix as well before the store considers growth or OOM.
+                let end = self.space_end();
+                if let Some(n) = self.nursery.as_deref_mut()
+                    && n.prefix.end != 0
+                    && size > end - n.start
+                {
+                    n.prefix.large_pending = true;
+                }
+                // No reserve: an object needs only its own size.
+                return Ok(Err(u64::try_from(layout.size()).unwrap()));
+            }
             Some(index) => {
                 debug_assert_ne!(index, 0, "index 0 is reserved; bump_ptr should skip it");
                 VMGcRef::from_heap_index(NonZeroU32::new(index).unwrap()).unwrap()
@@ -3168,6 +3310,9 @@ unsafe impl GcHeap for MarkCompactHeap {
         ];
         if self.nursery.is_some() {
             rows.extend([
+                ("tail_collections", s.tail_collections),
+                ("tail_collection_nanoseconds", s.tail_nanoseconds),
+                ("max_tail_collection_nanoseconds", s.max_tail_nanoseconds),
                 ("minor_collections", s.minor_collections),
                 ("minor_collection_nanoseconds", s.minor_nanoseconds),
                 ("max_minor_collection_nanoseconds", s.max_minor_nanoseconds),
@@ -3228,6 +3373,15 @@ unsafe impl GcHeap for MarkCompactHeap {
             None => Some([(0, end), (end, 0)]),
             // The nursery, then the old space below it.
             Some(n) => Some([(n.start as usize, end - n.start as usize), (0, n.start as usize)]),
+        }
+    }
+
+    fn set_tail_collections(&mut self, enabled: bool) {
+        if let Some(n) = self.nursery.as_deref_mut() {
+            n.tail_collections = enabled;
+            if !enabled {
+                n.prefix = Prefix::default();
+            }
         }
     }
 
@@ -3392,7 +3546,26 @@ unsafe impl GcHeap for MarkCompactHeap {
             && self.holes.is_some()
             && self.nursery.as_deref().is_some_and(|n| n.pretenure);
         let may_sweep = (!rebuild_crossing || estimate_retry) && !requested;
+        // Only replace an automatic full collection caused by pressure
+        // from promotions. A forced full, a stopped or swept nursery, or
+        // any host sentinels must retain the ordinary full semantics.
+        let tail = !requested
+            && rebuild_crossing
+            && self.holes.is_none()
+            && self.marking.is_none()
+            && self.extern_ref_head.is_none()
+            && self.nursery.as_deref().is_some_and(|n| {
+                n.prefix.end != 0
+                    && !n.prefix.large_pending
+                    && n.crossing_valid
+                    && !n.pretenure
+                    && n.prefix.collections < Prefix::MAX_COLLECTIONS
+                    && n.young_extern_refs.is_none()
+                    && self.nursery_used() != 0
+                    && n.old_end - n.prefix.end >= (self.capacity() - n.start).saturating_mul(2)
+            });
         Box::new(MarkCompactCollection {
+            tail,
             roots,
             trace_state,
             heap: self,
@@ -3737,6 +3910,8 @@ struct MarkCompactCollection<'a, 'b> {
     /// A sweep's free runs, their bytes and the live bytes, from `forward`
     /// to `finish`.
     swept: Option<(Vec<Run>, u64, u64)>,
+    /// Leave the compact prefix in place, tracing only its remembered edges.
+    tail: bool,
     /// The collection finishes incremental marking.
     incremental: bool,
     /// Bytes allocated while incremental marking ran: marked, so kept by
@@ -3773,11 +3948,33 @@ impl MarkCompactCollection<'_, '_> {
         self.heap.live.resize(words, 0);
         self.heap.mark_stack.clear();
 
+        let raw = self.heap.raw_heap(end);
+        if self.tail {
+            let n = self.heap.nursery.as_deref_mut().unwrap();
+            let count = (n.prefix.end as usize).div_ceil(CARD_SIZE as usize);
+            for (card, &dirty) in n.cards.cards(0, count).iter().enumerate() {
+                if dirty != 0 {
+                    n.prefix.remember(card);
+                }
+            }
+            if self.heap.sweep_policy.verify {
+                n.prefix.verify(raw, &mut self.heap.trace_infos, self.trace_state)?;
+            }
+            // Keep the dense prefix live at identity addresses. Do not mark
+            // granule zero, reserved for null.
+            set_granules(&mut self.heap.live, 1, (n.prefix.end >> GRANULE_SHIFT) as usize - 1);
+        }
         let mut marker = Marker::new(
-            self.heap.raw_heap(end),
+            raw,
             &mut self.heap.live,
             &mut self.heap.mark_stack,
         );
+        if self.tail {
+            let n = self.heap.nursery.as_deref().unwrap();
+            n.prefix.visit(
+                raw, &n.crossing, &mut self.heap.trace_infos, self.trace_state, &mut marker,
+            )?;
+        }
         for root in self.roots.by_ref() {
             let gc_ref = root.get()?;
             if gc_ref.is_i31() {
@@ -3978,6 +4175,23 @@ impl MarkCompactCollection<'_, '_> {
             None
         } else {
             self.new_end = block_bases(&heap.live, &mut heap.block_base);
+            if self.tail {
+                let n = heap.nursery.as_deref().unwrap();
+                let nursery = heap.capacity() - n.start;
+                // Dead prefix objects may keep a growing graph alive. Bound
+                // this effect before changing roots, weak slots or objects.
+                // Keep cache invalidation conservative for both outcomes.
+                if self.new_end - n.prefix.end > nursery.max(n.prefix.end / 8)
+                    || heap.capacity() - self.new_end < nursery.saturating_mul(2)
+                {
+                    self.tail = false;
+                    self.roots.rewind();
+                    if let Some(tables) = self.trace_state.ephemerons.as_deref_mut() {
+                        tables.restart_marking();
+                    }
+                    return self.mark_roots();
+                }
+            }
             self.dense_end = dense_end(&heap.live, self.end);
             Some(Forwarding::new(&heap.live, &heap.block_base, self.end, self.dense_end))
         };
@@ -4078,8 +4292,20 @@ impl MarkCompactCollection<'_, '_> {
             self.finish();
             return Ok(GcProgress::Complete);
         }
-        self.cursor = ALIGN;
-        self.destination = ALIGN;
+        let start = if self.tail {
+            let n = heap.nursery.as_deref().unwrap();
+            let mut updater = Updater {
+                heap: raw,
+                forwarding: Forwarding::new(live, &heap.block_base, self.end, self.dense_end),
+            };
+            n.prefix.visit(raw, &n.crossing, &mut heap.trace_infos, self.trace_state, &mut updater)?;
+            n.prefix.end
+        } else {
+            ALIGN
+        };
+        self.crossing_writer = CrossingWriter::new(start);
+        self.cursor = start;
+        self.destination = start;
         self.phase = Phase::Slide;
         Ok(GcProgress::Continue)
     }
@@ -4101,6 +4327,12 @@ impl MarkCompactCollection<'_, '_> {
         }
         self.heap.trace_infos = trace_infos;
         if !result? {
+            if self.tail && self.heap.sweep_policy.verify {
+                let raw = self.heap.raw_heap(self.new_end);
+                self.heap.nursery.as_deref().unwrap().prefix.verify(
+                    raw, &mut self.heap.trace_infos, self.trace_state,
+                )?;
+            }
             self.finish();
             return Ok(GcProgress::Complete);
         }
@@ -4204,8 +4436,24 @@ impl MarkCompactCollection<'_, '_> {
         }
         self.heap.compact_requested = false;
         let s = &mut self.heap.stats;
-        s.full_collections += 1;
         let nanoseconds = self.clock.nanoseconds();
+        if self.tail {
+            s.tail_collections += 1;
+            s.tail_nanoseconds += nanoseconds;
+            s.max_tail_nanoseconds = s.max_tail_nanoseconds.max(nanoseconds);
+            log_pause(&self.heap.sweep_policy, "tail", nanoseconds);
+            #[cfg(feature = "std")]
+            if self.heap.sweep_policy.log {
+                let n = self.heap.nursery.as_deref().unwrap();
+                std::eprintln!(
+                    "OFFSCRIPT_GC_TAIL {{\"prefix\":{},\"end\":{},\"live\":{},\"ns\":{nanoseconds}}}",
+                    n.prefix.end, self.end, self.new_end,
+                );
+            }
+            self.phase = Phase::Done;
+            return;
+        }
+        s.full_collections += 1;
         log_pause(&self.heap.sweep_policy, "full", nanoseconds);
         s.full_nanoseconds += nanoseconds;
         s.max_full_nanoseconds = s.max_full_nanoseconds.max(nanoseconds);
@@ -4254,6 +4502,7 @@ impl MarkCompactCollection<'_, '_> {
             n.note_full(skipped_retry);
             debug_assert!(n.pretenure);
             n.crossing_valid = false;
+            n.prefix = Prefix::default();
             n.cards.clear_range(0, capacity);
         }
         if cfg!(gc_zeal) {
@@ -4286,7 +4535,13 @@ impl MarkCompactCollection<'_, '_> {
         if let Some(n) = self.heap.nursery.as_deref_mut() {
             // Everything live is now old, below `new_end`.
             n.old_end = new_end.max(ALIGN);
-            n.major_live = live_for_growth(new_end, self.marking_allocated);
+            if self.tail {
+                n.prefix.collections += 1;
+            } else {
+                n.major_live = live_for_growth(new_end, self.marking_allocated);
+                let keep = n.tail_collections && self.rebuild_crossing && new_end >= Prefix::MIN_BYTES;
+                n.prefix.reset(if keep { new_end } else { 0 });
+            }
             n.minors_since_major = 0;
             n.promoted_extern_refs = 0;
             n.full_requested = false;
