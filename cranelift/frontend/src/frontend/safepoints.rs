@@ -1132,6 +1132,7 @@ impl SafepointSpiller {
         block: ir::Block,
         inst: ir::Inst,
         pointer_type: ir::Type,
+        landings: &mut HashMap<ir::Block, (ir::BlockCall, ir::Block)>,
     ) {
         let num_dests = func.dfg.insts[inst]
             .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
@@ -1142,10 +1143,8 @@ impl SafepointSpiller {
             let block_call = func.dfg.insts[inst]
                 .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)[i];
             let target = block_call.block(&func.dfg.value_lists);
-            let args: SmallVec<[_; 8]> = block_call.args(&func.dfg.value_lists).collect();
-
             // Only split this edge if it passes some spilled value.
-            let needs_reload = args.iter().any(|arg| {
+            let needs_reload = block_call.args(&func.dfg.value_lists).any(|arg| {
                 arg.as_value().is_some_and(|val| {
                     let val = func.dfg.resolve_aliases(val);
                     self.liveness.live_across_any_safepoint.contains(val)
@@ -1155,7 +1154,59 @@ impl SafepointSpiller {
                 continue;
             }
 
+            // Wide catch edges can carry dozens of live GC locals across
+            // hundreds of calls. Share the last reload sequence per target.
+            // Slot identity suffices: a slot holds *this* caller's value after
+            // the call and its type is fixed by the destination parameter.
+            // Forward all other operands, including results and exceptions,
+            // as landing parameters so they can differ between callers.
+            let slot = |arg: ir::BlockArg| {
+                arg.as_value()
+                    .map(|v| func.dfg.resolve_aliases(v))
+                    .and_then(|v| self.stack_slots.get(v))
+            };
+            // Avoid turning a wide scalar edge with very few references
+            // into a second wide join. Keep forwarded operands inline.
+            let wide = block_call.len(&func.dfg.value_lists) >= 8
+                && self.liveness.predecessors[self.liveness.block_to_index[target] as usize].len()
+                    > 1
+                && block_call
+                    .args(&func.dfg.value_lists)
+                    .filter(|&arg| slot(arg).is_none())
+                    .nth(4)
+                    .is_none();
+            if wide {
+                if let Some(&(previous, landing)) = landings.get(&target) {
+                    let mut forwarded: SmallVec<[_; 4]> = SmallVec::new();
+                    let args = block_call.args(&func.dfg.value_lists);
+                    let matches =
+                        previous
+                            .args(&func.dfg.value_lists)
+                            .zip(args)
+                            .all(|(old, arg)| {
+                                let current = slot(arg);
+                                if current.is_none() {
+                                    forwarded.push(arg);
+                                }
+                                slot(old) == current
+                            });
+                    if matches {
+                        let dfg = &mut func.dfg;
+                        let call = ir::BlockCall::new(landing, forwarded, &mut dfg.value_lists);
+                        dfg.insts[inst].branch_destination_mut(
+                            &mut dfg.jump_tables,
+                            &mut dfg.exception_tables,
+                        )[i] = call;
+                        continue;
+                    }
+                }
+            }
+
+            let args: SmallVec<[_; 8]> = block_call.args(&func.dfg.value_lists).collect();
             let landing = func.dfg.make_block();
+            if wide {
+                landings.insert(target, (block_call, landing));
+            }
             func.layout.insert_block_after(landing, insert_after);
             if func.layout.is_cold(target) {
                 func.layout.set_cold(landing);
@@ -1177,6 +1228,10 @@ impl SafepointSpiller {
                             let slot = self.stack_slots.get(val).unwrap();
                             let mut pos = FuncCursor::new(func).at_bottom(landing);
                             self.emit_slot_load(&mut pos, ty, slot, pointer_type)
+                        } else if wide {
+                            let ty = func.dfg.value_type(val);
+                            landing_args.push(*arg);
+                            func.dfg.append_block_param(landing, ty)
                         } else {
                             val
                         };
@@ -1324,6 +1379,7 @@ impl SafepointSpiller {
         // cold-merge phi placement, and deferred cold spill sinking.
         let mut cached_out: Vec<SmallVec<[(ir::Value, ir::Value); 8]>> =
             vec![SmallVec::new(); num_blocks];
+        let mut landings = HashMap::default();
         let mut rpo_processed = vec![false; num_blocks];
         let mut cached: HashMap<ir::Value, ir::Value> = HashMap::default();
         let mut unique_preds: SmallVec<[u32; 4]> = SmallVec::new();
@@ -1544,7 +1600,7 @@ impl SafepointSpiller {
                 // first so edge args are reloaded *after* the call on the edge,
                 // leaving only pre-call arguments in `inst_values(inst)`.
                 if is_safepoint {
-                    self.rewrite_safepoint_edges(func, block, inst, pointer_type);
+                    self.rewrite_safepoint_edges(func, block, inst, pointer_type, &mut landings);
                 }
 
                 // Rewrite operands of `inst` using cached SSA values where valid.
@@ -4117,6 +4173,93 @@ block10:
             output.contains("try_call fn0(), sig0, block1, [], stack_map=[i32 @ ss0+0]"),
             "try_call should have stack_map entry for v0 (spilled to ss0), got:\n{output}"
         );
+    }
+
+    #[test]
+    fn wide_catch_edges_share_only_compatible_reload_sequences() {
+        let sig = Signature::new(CallConv::SystemV);
+        let mut func =
+            Function::with_name_signature(ir::UserFuncName::testcase("sample"), sig.clone());
+        let mut ctx = FunctionBuilderContext::new();
+        let mut builder = FunctionBuilder::new(&mut func, &mut ctx);
+        let name = builder
+            .func
+            .declare_imported_user_function(ir::UserExternalName {
+                namespace: 0,
+                index: 0,
+            });
+        let signature = builder.func.import_signature(sig);
+        let callee = builder.import_function(ir::ExtFuncData {
+            name: ir::ExternalName::user(name),
+            signature,
+            colocated: true,
+            patchable: false,
+        });
+        let start = builder.create_block();
+        let handler = builder.create_block();
+        builder.append_block_param(handler, ir::types::I64);
+        for _ in 0..7 {
+            builder.append_block_param(handler, ir::types::I32);
+        }
+        builder.switch_to_block(start);
+        let mut roots = Vec::new();
+        for i in 0..6 {
+            let root = builder.ins().iconst(ir::types::I32, i);
+            builder.declare_value_needs_stack_map(root);
+            roots.push(ir::BlockArg::Value(root));
+        }
+        let mut calls = Vec::new();
+        for i in 0..3 {
+            if i == 2 {
+                roots.swap(0, 1);
+            }
+            let next = builder.create_block();
+            let scalar = builder.ins().iconst(ir::types::I32, 20 + i);
+            let dfg = &mut builder.func.dfg;
+            let normal = BlockCall::new(next, [], &mut dfg.value_lists);
+            let args = [ir::BlockArg::TryCallExn(0), ir::BlockArg::Value(scalar)];
+            let catch = BlockCall::new(
+                handler,
+                args.into_iter().chain(roots.iter().copied()),
+                &mut dfg.value_lists,
+            );
+            let table = dfg.exception_tables.push(ExceptionTableData::new(
+                signature,
+                normal,
+                [ir::ExceptionTableItem::Default(catch)],
+            ));
+            calls.push((builder.ins().try_call(callee, &[], table), scalar));
+            builder.switch_to_block(next);
+        }
+        builder.ins().return_(&[]);
+        builder.switch_to_block(handler);
+        builder.ins().return_(&[]);
+        builder.seal_all_blocks();
+        builder.finalize(systemv_frontend_config());
+
+        let dfg = &func.dfg;
+        let mut landings = Vec::new();
+        for (inst, scalar) in calls {
+            let catch =
+                dfg.insts[inst].branch_destination(&dfg.jump_tables, &dfg.exception_tables)[0];
+            assert!(
+                catch
+                    .args(&dfg.value_lists)
+                    .eq([ir::BlockArg::TryCallExn(0), ir::BlockArg::Value(scalar)])
+            );
+            let landing = catch.block(&dfg.value_lists);
+            assert_eq!(dfg.block_params(landing).len(), 2);
+            assert_eq!(
+                func.layout
+                    .block_insts(landing)
+                    .filter(|&inst| dfg.insts[inst].opcode() == ir::Opcode::Load)
+                    .count(),
+                6
+            );
+            landings.push(landing);
+        }
+        assert_eq!(landings[0], landings[1]);
+        assert_ne!(landings[0], landings[2]);
     }
 
     #[test]

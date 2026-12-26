@@ -741,3 +741,71 @@ fn recorded_layout_with_a_cache_trailer() -> Result<()> {
     assert_eq!(loaded.serialize()?, image);
     run(&loaded, 2)
 }
+
+/// A catch reads live references after a moving collection at different
+/// calls. Successive calls can share the same reloads but differ in the
+/// scalar they pass alongside them.
+#[test]
+fn recorded_wide_catch_after_collection() -> Result<()> {
+    let mut cfg = config();
+    cfg.compiler_inlining(Inlining::Yes)
+        .wasm_gc(true)
+        .collector(Collector::Generational)
+        .wasm_exceptions(true);
+    let engine = Engine::new(&cfg)?;
+    let provider = Module::new(
+        &engine,
+        r#"(module
+          (import "" "collect" (func $collect))
+          (tag $e)
+          (func (export "check") (param i32)
+            (call $collect)
+            (if (local.get 0) (then (throw $e)))))"#,
+    )?;
+    let mut store = Store::new(&engine, ());
+    let collect = Func::wrap(&mut store, |mut caller: Caller<()>| caller.gc(None));
+    let provider = Instance::new(&mut store, &provider, &[collect.into()])?;
+    let check = provider.get_func(&mut store, "check").unwrap();
+    let mut source = String::from(
+        r#"(module
+          (type $cell (struct (field i32)))
+          (import "" "check" (func $check (param i32)))
+          (func (export "run") (param $at i32) (result i32)
+          (local $n i32)"#,
+    );
+    for i in 0..10 {
+        source.push_str(&format!("(local $c{i} (ref null $cell))"));
+    }
+    source.push_str("(block $caught (try_table (catch_all $caught)");
+    for step in 0..4 {
+        if step % 2 == 0 {
+            for i in 0..10 {
+                source.push_str(&format!(
+                    "(local.set $c{i} (struct.new $cell (i32.const {})))",
+                    step * 100 + i
+                ));
+            }
+        }
+        source.push_str(&format!("(local.set $n (i32.const {step})) (call $check (i32.eq (local.get $at) (local.get $n)))"));
+    }
+    source.push_str(") (return (i32.const -1))) (local.get $n)");
+    for i in 0..10 {
+        source.push_str(&format!("(struct.get $cell 0 (local.get $c{i})) i32.add "));
+    }
+    source.push_str("))");
+    let wasm = wat::parse_str(&source)?;
+    let trainer = OffscriptTrainer::new(&engine)?;
+    let (artifact, recording) = trainer.precompile(&wasm, 1 << 20)?;
+    // SAFETY: just compiled for this engine.
+    let counted = unsafe { Module::deserialize(&engine, &artifact)? };
+    let mut run = |module: &Module| -> Result<()> {
+        let instance = Instance::new(&mut store, module, &[check.into()])?;
+        let invoke = instance.get_typed_func::<i32, i32>(&mut store, "run")?;
+        for (i, expected) in [45, 46, 2047, 2048, -1].into_iter().enumerate() {
+            assert_eq!(invoke.call(&mut store, i as i32)?, expected);
+        }
+        Ok(())
+    };
+    run(&counted)?;
+    run(&recording.unwrap().compile_layout(&wasm, &counted, None)?)
+}
