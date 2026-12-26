@@ -1444,7 +1444,7 @@ the use case.
         // moves, spills and stack map, so it adds little code; the caller
         // ceiling still bounds the compile time of very large functions.
         if callee_size <= tunables.inlining_small_callee_size
-            && caller_size < INLINING_SMALL_CALLEE_CALLER_CEILING
+            && caller_size < INLINING_SMALL_CALLEE_CALLER_CEILING + INLINING_SMALL_CALLEE_HEADROOM
         {
             log::trace!(
                 "  --> inlining: callee's size is less than the small-callee size: \
@@ -1509,6 +1509,12 @@ const INLINING_CALLEE_CEILING: u32 = 250;
 /// generated functions. Smaller callers over the sum threshold still inline
 /// small callees.
 const INLINING_SMALL_CALLEE_CALLER_CEILING: u32 = 32_768;
+
+/// Admission uses the original size. Give an admitted caller some room to
+/// inline small helpers even when its initial size is just below the limit.
+/// Otherwise an inner loop can exhaust the budget before we reach trivial
+/// entry/exit helpers. Bound the extra growth to one eighth of the ceiling.
+const INLINING_SMALL_CALLEE_HEADROOM: u32 = INLINING_SMALL_CALLEE_CALLER_CEILING / 8;
 
 /// Offscript: a function awaiting translation in its inlining layer.
 struct Dropped;
