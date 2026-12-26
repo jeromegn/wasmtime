@@ -285,7 +285,7 @@ fn maybe_resolve_aliases(
 
     // Note that values may be empty here.
     for _ in 0..=values.len() {
-        if let ValueData::Alias { original, .. } = ValueData::from(values[v]) {
+        if let Some(original) = values[v].alias_target() {
             v = original;
         } else {
             return Some(v);
@@ -313,17 +313,7 @@ pub struct Values<'a> {
 
 /// Check for non-values.
 fn valid_valuedata(data: ValueDataPacked) -> bool {
-    let data = ValueData::from(data);
-    if let ValueData::Alias {
-        ty: types::INVALID,
-        original,
-    } = data
-    {
-        if original == Value::reserved_value() {
-            return false;
-        }
-    }
-    true
+    data.ty() != types::INVALID || data.alias_target() != Some(Value::reserved_value())
 }
 
 impl<'a> Iterator for Values<'a> {
@@ -377,15 +367,12 @@ impl DataFlowGraph {
     pub fn value_is_real(&self, value: Value) -> bool {
         // Deleted or unused values are also stored as aliases so this excludes
         // those as well.
-        self.value_is_valid(value) && !matches!(self.values[value].into(), ValueData::Alias { .. })
+        self.value_is_valid(value) && !self.value_is_alias(value)
     }
 
     /// Is the given value an alias?
     pub fn value_is_alias(&self, v: Value) -> bool {
-        match ValueData::from(self.values[v]) {
-            ValueData::Alias { .. } => true,
-            ValueData::Inst { .. } | ValueData::Param { .. } | ValueData::Union { .. } => false,
-        }
+        self.values[v].alias_target().is_some()
     }
 
     /// Get the type of a value.
@@ -450,7 +437,7 @@ impl DataFlowGraph {
             if value_data == invalid_value {
                 continue;
             }
-            if let ValueData::Alias { mut original, .. } = value_data.into() {
+            if let Some(mut original) = value_data.alias_target() {
                 // We don't use the type after this, we just need some place to
                 // store the resolved aliases temporarily.
                 let resolved = ValueDataPacked::from(ValueData::Alias {
@@ -463,7 +450,7 @@ impl DataFlowGraph {
                 loop {
                     self.values[src] = resolved;
                     src = original;
-                    if let ValueData::Alias { original: next, .. } = self.values[src].into() {
+                    if let Some(next) = self.values[src].alias_target() {
                         original = next;
                     } else {
                         break;
@@ -481,13 +468,7 @@ impl DataFlowGraph {
                 &mut self.value_lists,
                 &mut self.jump_tables,
                 &mut self.exception_tables,
-                |arg| {
-                    if let ValueData::Alias { original, .. } = self.values[arg].into() {
-                        original
-                    } else {
-                        arg
-                    }
-                },
+                |arg| self.values[arg].alias_target().unwrap_or(arg),
             );
         }
 
@@ -504,13 +485,13 @@ impl DataFlowGraph {
         if let Some(values_labels) = &mut self.values_labels {
             // Debug info is best-effort. If any is attached to value aliases,
             // just discard it.
-            values_labels.retain(|&k, _| !matches!(self.values[k].into(), ValueData::Alias { .. }));
+            values_labels.retain(|&k, _| self.values[k].alias_target().is_none());
 
             // If debug-info says a value should have the same labels as another
             // value, then make sure that target is not a value alias.
             for value_label in values_labels.values_mut() {
                 if let ValueLabelAssignments::Alias { value, .. } = value_label {
-                    if let ValueData::Alias { original, .. } = self.values[*value].into() {
+                    if let Some(original) = self.values[*value].alias_target() {
                         *value = original;
                     }
                 }
@@ -522,7 +503,7 @@ impl DataFlowGraph {
 
         // Delete all aliases now that there are no uses left.
         for value in self.values.values_mut() {
-            if let ValueData::Alias { .. } = ValueData::from(*value) {
+            if value.alias_target().is_some() {
                 *value = invalid_value;
             }
         }
@@ -756,6 +737,14 @@ impl ValueDataPacked {
         (self.flags_and_type >> shift) & ((1 << bits) - 1)
     }
 
+    /// Alias walks only need the tag and (for aliases) the target. Avoid
+    /// unpacking types and result indices on the common non-alias path.
+    #[inline]
+    fn alias_target(self) -> Option<Value> {
+        (self.field(Self::TAG_SHIFT, Self::TAG_BITS) == Self::TAG_ALIAS)
+            .then(|| Value::from_bits(self.y))
+    }
+
     #[inline(always)]
     fn ty(self) -> Type {
         let ty = self.field(ValueDataPacked::TYPE_SHIFT, ValueDataPacked::TYPE_BITS);
@@ -770,6 +759,7 @@ impl ValueDataPacked {
 }
 
 impl From<ValueData> for ValueDataPacked {
+    #[inline]
     fn from(data: ValueData) -> Self {
         match data {
             ValueData::Inst { ty, num, inst } => {
@@ -789,6 +779,7 @@ impl From<ValueData> for ValueDataPacked {
 }
 
 impl From<ValueDataPacked> for ValueData {
+    #[inline]
     fn from(data: ValueDataPacked) -> Self {
         let tag = data.field(ValueDataPacked::TAG_SHIFT, ValueDataPacked::TAG_BITS);
         let ty = data.field(ValueDataPacked::TYPE_SHIFT, ValueDataPacked::TYPE_BITS);
@@ -1544,11 +1535,7 @@ impl DataFlowGraph {
     /// alias definitions, and the printer to identify an alias's immediate target.
     #[cold]
     pub fn value_alias_dest_for_serialization(&self, v: Value) -> Option<Value> {
-        if let ValueData::Alias { original, .. } = ValueData::from(self.values[v]) {
-            Some(original)
-        } else {
-            None
-        }
+        self.values[v].alias_target()
     }
 
     /// Compute the type of an alias. This is only for use in the parser.
