@@ -237,3 +237,80 @@ fn seeded_counts_equal_measured_ones() -> Result<()> {
     assert!(compile(vec![(u32::MAX, 0, vec![])]).is_err());
     Ok(())
 }
+
+/// Call imports of both signatures, and one that fails.
+fn call_imports(module: &Module) -> Result<()> {
+    type Ref = Option<Rooted<ExternRef>>;
+    let mut store = Store::new(module.engine(), ());
+    let mut linker = Linker::new(module.engine());
+    linker.func_wrap("", "add", |a: i32, b: i64| -> Result<i32> {
+        if b == 0 {
+            return Err(Error::msg("host error"));
+        }
+        Ok(a + b as i32)
+    })?;
+    linker.func_wrap("", "same", |value: Ref, _: f64| value)?;
+    let instance = linker.instantiate(&mut store, module)?;
+    let run = instance.get_typed_func::<(i32, i64, Ref), (i32, Ref)>(&mut store, "run")?;
+    let value = ExternRef::new(&mut store, 7_u32)?;
+    let (sum, same) = run.call(&mut store, (2, 3, Some(value)))?;
+    assert_eq!(sum, 5);
+    assert!(Rooted::ref_eq(&store, &same.unwrap(), &value)?);
+    let error = run.call(&mut store, (2, 0, None)).unwrap_err();
+    assert!(format!("{error:?}").contains("host error"));
+    Ok(())
+}
+
+/// The counting module, and the one laid out by its counts.
+fn train(engine: &Engine, trainer: &OffscriptTrainer, wat: &str) -> Result<[Vec<u8>; 2]> {
+    let wasm = wat::parse_str(wat)?;
+    let (counting, recording) = trainer.precompile(&wasm, 16 << 20)?;
+    let measured = unsafe { Module::deserialize(engine, &counting)? };
+    call_imports(&measured)?;
+    let module = match recording {
+        Some(recording) => recording.compile_layout(&wasm, &measured, None)?,
+        None => Module::new_with_block_layout(engine, &wasm, &measured)?,
+    };
+    call_imports(&module)?;
+    Ok([counting, module.serialize()?])
+}
+
+#[test]
+fn trampolines_of_earlier_modules_do_not_change_a_module() -> Result<()> {
+    const ADD: &str = "(type $add (func (param i32 i64) (result i32)))";
+    const SAME: &str = "(type $same (func (param externref f64) (result externref)))";
+    // The same signatures under other type indices, among others.
+    let modules = [
+        [ADD, SAME, ""],
+        ["(type (func (param f32) (result f32 i64)))", SAME, ADD],
+        [
+            SAME,
+            ADD,
+            "(type (func (param funcref f64) (result externref)))",
+        ],
+    ]
+    .map(|types| {
+        format!(
+            r#"(module {}
+                (import "" "add" (func $add (type $add)))
+                (import "" "same" (func $same (type $same)))
+                (memory 1)
+                (func (export "run") (param i32 i64 externref) (result i32 externref)
+                    (memory.fill (i32.const 0) (local.get 0) (local.get 0))
+                    (call $add (local.get 0) (local.get 1))
+                    (call $same (local.get 2) (f64.const 1.5))))"#,
+            types.concat()
+        )
+    });
+    let engine = Engine::new(&config())?;
+    let trainer = OffscriptTrainer::new(&engine)?;
+    for _ in 0..2 {
+        for wat in &modules {
+            let fresh = Engine::new(&config())?;
+            let expected = train(&fresh, &OffscriptTrainer::new(&fresh)?, wat)?;
+            // Entire artifacts: code, unwind information, traps and symbols.
+            assert!(train(&engine, &trainer, wat)? == expected);
+        }
+    }
+    Ok(())
+}

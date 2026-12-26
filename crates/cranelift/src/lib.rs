@@ -47,6 +47,7 @@ mod compiler;
 mod component_sync_call;
 mod debug;
 mod func_environ;
+mod trampoline_cache;
 mod translate;
 mod trap;
 

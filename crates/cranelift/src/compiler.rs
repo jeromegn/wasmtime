@@ -4,6 +4,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use crate::alias_region::AliasRegions;
 use crate::block_templates::{BlockTemplates, Replayed};
 use crate::debug::DwarfSectionRelocTarget;
+use crate::trampoline_cache::{TrampolineCache, TrampolineKey};
 use crate::func_environ::FuncEnvironment;
 use crate::translate::{FuncTranslator, VmctxLoadChain};
 use crate::{BuiltinFunctionSignatures, builder::LinkOptions, wasm_call_signature};
@@ -114,6 +115,8 @@ pub struct Compiler {
     // to ensure that this can be efficiently removed/added from this list.
     contexts: Mutex<Vec<Box<CompilerContext>>>,
     numeric_entries: Mutex<Vec<(Vec<u8>, CompiledFunction)>>,
+    /// Offscript: set by `reuse_trampolines`.
+    pub(crate) trampolines: OnceLock<TrampolineCache>,
     isa: OwnedTargetIsa,
     emit_debug_checks: bool,
     linkopts: LinkOptions,
@@ -169,6 +172,7 @@ impl Compiler {
         Compiler {
             contexts: Default::default(),
             numeric_entries: Default::default(),
+            trampolines: OnceLock::new(),
             tunables,
             isa,
             emit_debug_checks,
@@ -600,6 +604,60 @@ impl Compiler {
         builder.ins().call_indirect(sig, addr, args)
     }
 
+    /// Offscript: the finished trampoline for `key` if this compiler reuses
+    /// that kind, from its cache or compiled for it. `None` means to compile it
+    /// as usual. Trampolines are never inlined, so nothing needs their IR.
+    fn reuse_trampoline(
+        &self,
+        key: FuncKey,
+        types: &ModuleTypesBuilder,
+        symbol: &str,
+    ) -> Result<Option<CompiledFunctionBody>, CompileError> {
+        let Some(cache) = self.trampolines.get() else {
+            return Ok(None);
+        };
+        // A bounded compilation must fail exactly where it would otherwise.
+        if cranelift_codegen::offscript_code_limit() != u32::MAX {
+            return Ok(None);
+        }
+        let cache_key = match key {
+            FuncKey::WasmToArrayTrampoline(ty) => {
+                let ty = types[ty].unwrap_func();
+                // Bound the work of constructing and comparing keys, too.
+                if ty.params().len() + ty.results().len() > 128 {
+                    return Ok(None);
+                }
+                TrampolineKey::WasmToArray(wasm_call_signature(&*self.isa, ty, &self.tunables))
+            }
+            FuncKey::WasmToBuiltinTrampoline(builtin) => TrampolineKey::WasmToBuiltin(builtin),
+            _ => return Ok(None),
+        };
+        let cached = cache.get(&cache_key);
+        let function = match cached {
+            Some(function) if !self.verify_replay => function,
+            cached => {
+                let body = match key {
+                    FuncKey::WasmToArrayTrampoline(ty) => {
+                        self.compile_wasm_to_array_trampoline(types[ty].unwrap_func(), key, symbol)?
+                    }
+                    _ => self.compile_wasm_to_builtin(key, symbol)?,
+                };
+                let cx = *body.code.downcast::<Option<Box<CompilerContext>>>().unwrap();
+                let compiler = FunctionCompiler { compiler: self, cx: cx.unwrap() };
+                let function = compiler.finish(symbol)?;
+                match cached {
+                    Some(cached) => cached.assert_same(&function, symbol),
+                    None => cache.insert(cache_key, &function),
+                }
+                function
+            }
+        };
+        Ok(Some(CompiledFunctionBody {
+            code: box_dyn_any_compiled_function(function),
+            needs_gc_heap: false,
+        }))
+    }
+
     fn compile_wasm_to_array_trampoline(
         &self,
         wasm_func_ty: &WasmFuncType,
@@ -954,6 +1012,9 @@ impl wasmtime_environ::Compiler for Compiler {
         types: &ModuleTypesBuilder,
         symbol: &str,
     ) -> Result<CompiledFunctionBody, CompileError> {
+        if let Some(reused) = self.reuse_trampoline(key, types, symbol)? {
+            return Ok(reused);
+        }
         let _timer = Timer::new(self.profile_cache, &stats::TRANSLATE_NS);
         match key {
             FuncKey::ArrayToWasmTrampoline(module_index, def_func_index) => {
@@ -1301,6 +1362,21 @@ impl wasmtime_environ::Compiler for Compiler {
         debug_assert!(func.is::<CompiledFunction>());
         let func = func.downcast_ref::<CompiledFunction>().unwrap();
         Box::new(func.relocations().map(|r| r.reloc_target))
+    }
+
+    fn reuse_trampolines(&self) {
+        // Pulley's trampolines name their host calls, and the others need
+        // debug information, files for each function or another ABI.
+        if self.isa.triple().is_pulley()
+            || self.tunables.winch_callable
+            || self.tunables.debug_native
+            || self.tunables.debug_guest
+            || self.wmemcheck
+            || self.clif_dir.is_some()
+        {
+            return;
+        }
+        self.trampolines.get_or_init(TrampolineCache::new);
     }
 
     fn release_caches(&self) {

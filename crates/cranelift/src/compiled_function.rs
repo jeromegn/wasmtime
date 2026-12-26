@@ -192,6 +192,17 @@ impl CompiledFunction {
         }
     }
 
+    /// Offscript: whether the code and its metadata mean the same in any module
+    /// that this compiler builds. Block counters belong to each copy.
+    pub(crate) fn is_self_contained(&self) -> bool {
+        self.name_map.is_empty()
+            && self.buffer.relocs().iter().all(is_block_counter)
+            && self.metadata.cfa_unwind_info.is_none()
+            && self.metadata.value_labels_ranges.is_empty()
+            && self.debug_slot_descriptor.is_none()
+            && self.breakpoint_patch_points.is_empty()
+    }
+
     /// Returns an iterator to the function's relocation information.
     pub fn relocations(&self) -> impl Iterator<Item = Relocation> + '_ {
         self.buffer

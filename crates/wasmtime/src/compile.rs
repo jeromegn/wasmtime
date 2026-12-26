@@ -190,6 +190,12 @@ pub(crate) fn build_module_artifacts<T: FinishedObject>(
     prepare_translation(engine, compiler, &mut translation, &mut types);
     translation.pretranslation_inlining = code_limit.is_none() && !quick && tunables.inlining != Inlining::No;
     translation.block_profiles = block_profiles;
+    // Offscript: adaptive tiering compiles many small modules with the same
+    // engine, first to count and then to lay them out. Other engines would
+    // rarely profit from retaining trampolines.
+    if translation.block_profiles.is_some() && code_limit.is_none() && !quick {
+        compiler.reuse_trampolines();
+    }
     let functions = mem::take(&mut translation.function_body_inputs);
 
     let host_entries = engine.config().host_entries_for_exports_only;

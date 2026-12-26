@@ -47,7 +47,8 @@ pub fn offscript_with_code_limit<R>(limit: u32, task: impl FnOnce() -> R) -> R {
     task()
 }
 
-pub(crate) fn offscript_code_limit() -> u32 {
+/// The current thread's machine-code size ceiling, or `u32::MAX` without one.
+pub fn offscript_code_limit() -> u32 {
     #[cfg(feature = "std")] {OFFSCRIPT_CODE_LIMIT.with(|s|s.get())}
     #[cfg(not(feature = "std"))] {u32::MAX}
 }

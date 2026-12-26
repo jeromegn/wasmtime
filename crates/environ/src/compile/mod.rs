@@ -506,6 +506,11 @@ pub trait Compiler: Send + Sync {
     /// Invoked at the end of a module or component compilation and signals
     /// that any transient caches across functions can now be dropped.
     fn release_caches(&self);
+
+    /// Offscript: from now on, this compiler may keep a small, bounded set of
+    /// finished trampolines for later compilations. `release_caches` does not
+    /// drop them. This affects only the time that compiling takes.
+    fn reuse_trampolines(&self) {}
 }
 
 /// An inlining compiler.
