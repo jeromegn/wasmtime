@@ -2581,14 +2581,14 @@ struct Forwarding<'h> {
 
 impl<'h> Forwarding<'h> {
     /// The tables of a collection of the objects below `end`.
-    fn new(live: &'h [u64], block_base: &'h [u32], end: u32) -> Self {
+    fn new(live: &'h [u64], block_base: &'h [u32], end: u32, dense_end: u32) -> Self {
         let words = (end as usize).div_ceil(1 << BLOCK_SHIFT);
         assert!(live.len() == words && block_base.len() == words);
         Forwarding {
             live,
             block_base,
             end,
-            dense_end: dense_end(live, end),
+            dense_end,
         }
     }
 
@@ -3399,6 +3399,7 @@ unsafe impl GcHeap for MarkCompactHeap {
             phase: Phase::MarkRoots,
             end: 0,
             new_end: 0,
+            dense_end: 0,
             cursor: 0,
             destination: 0,
             clock: Clock::start(),
@@ -3714,6 +3715,9 @@ struct MarkCompactCollection<'a, 'b> {
     end: u32,
     /// The bump pointer after the collection: the end of the live objects.
     new_end: u32,
+    /// End of the initial run of live granules. Mark bits stay fixed during
+    /// forwarding and sliding, so scan it once, regardless of slide count.
+    dense_end: u32,
     /// Where the slide continues: the end of the last object it moved.
     cursor: u32,
     /// Where the slide moves the next object.
@@ -3974,7 +3978,8 @@ impl MarkCompactCollection<'_, '_> {
             None
         } else {
             self.new_end = block_bases(&heap.live, &mut heap.block_base);
-            Some(Forwarding::new(&heap.live, &heap.block_base, self.end))
+            self.dense_end = dense_end(&heap.live, self.end);
+            Some(Forwarding::new(&heap.live, &heap.block_base, self.end, self.dense_end))
         };
         let live = &heap.live;
         let forward = |at: u32| match &forwarding {
@@ -4138,7 +4143,7 @@ impl MarkCompactCollection<'_, '_> {
         let raw = heap.raw_heap(self.end);
         let mut updater = Updater {
             heap: raw,
-            forwarding: Forwarding::new(&heap.live, &heap.block_base, self.end),
+            forwarding: Forwarding::new(&heap.live, &heap.block_base, self.end, self.dense_end),
         };
         let live = updater.forwarding.live;
         let mut at = self.cursor;
@@ -4585,7 +4590,8 @@ mod tests {
             block_base.push(next);
             next += bits.count_ones() << GRANULE_SHIFT;
         }
-        let forwarding = Forwarding::new(&live, &block_base, 3 * 64 * ALIGN);
+        let end = 3 * 64 * ALIGN;
+        let forwarding = Forwarding::new(&live, &block_base, end, dense_end(&live, end));
         assert_eq!(forwarding.dense_end, 4 * ALIGN);
         let address = |granule: u32| granule << GRANULE_SHIFT;
         assert_eq!(forwarding.forward(address(1)).unwrap(), ALIGN);
