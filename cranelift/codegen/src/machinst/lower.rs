@@ -11,8 +11,8 @@ use crate::inst_predicates::{
 };
 use crate::ir::{
     ArgumentPurpose, Block, BlockArg, Constant, ConstantData, DataFlowGraph, ExternalName,
-    Function, GlobalValue, GlobalValueData, Immediate, Inst, InstructionData, RelSourceLoc, SigRef,
-    Signature, Type, Value, ValueDef, ValueLabelAssignments, ValueLabelStart,
+    Function, GlobalValue, GlobalValueData, Immediate, Inst, InstructionData, Opcode, RelSourceLoc,
+    SigRef, Signature, Type, Value, ValueDef, ValueLabelAssignments, ValueLabelStart,
 };
 use crate::machinst::valueregs::InvalidSentinel;
 use crate::machinst::{
@@ -150,6 +150,17 @@ pub trait LowerBackend {
     fn maybe_pinned_reg(&self) -> Option<Reg> {
         None
     }
+
+    /// Offscript: may `lower_branch` sink a load into the code it generates
+    /// for a branch with this opcode?
+    ///
+    /// A backend may return `true` only if every lowering of such a branch
+    /// sinks at most one load, and emits the terminator as its last
+    /// instruction. When this returns `false`, no load is offered for sinking
+    /// while the branch is lowered.
+    fn can_sink_load_into_branch(&self, _opcode: Opcode) -> bool {
+        false
+    }
 }
 
 /// Offscript: `OFFSCRIPT_COLD_PRESERVE_ALL=0` gives calls in cold blocks
@@ -230,6 +241,10 @@ pub struct Lower<'func, I: VCodeInst> {
     /// Effectful instructions that have been sunk; they are not codegen'd at
     /// their original locations.
     inst_sunk: FxHashSet<Inst>,
+
+    /// The instruction most recently passed to `sink_inst`, reset before each
+    /// branch is lowered.
+    last_sunk_inst: Option<Inst>,
 
     /// Instructions collected for the CLIF inst in progress, in forward order.
     ir_insts: Vec<I>,
@@ -515,6 +530,7 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
             value_lowered_uses: SecondaryMap::default(),
             opportunistic_defs: FxHashMap::default(),
             inst_sunk: FxHashSet::default(),
+            last_sunk_inst: None,
             cur_scan_entry_color: None,
             cur_inst: None,
             ir_insts: vec![],
@@ -851,7 +867,12 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
         block: Block,
         ctrl_plane: &mut ControlPlane,
     ) -> CodegenResult<()> {
-        self.cur_scan_entry_color = Some(self.block_end_colors[block]);
+        // Offscript: `lower_clif_branch` left the color from before the branch
+        // and before any load sunk into it. A block without a branch starts at
+        // its end.
+        if self.cur_scan_entry_color.is_none() {
+            self.cur_scan_entry_color = Some(self.block_end_colors[block]);
+        }
         // Lowering loop:
         // - For each non-branch instruction, in reverse order:
         //   - If side-effecting (load, store, branch/call/return,
@@ -901,9 +922,9 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
             );
 
             // Update scan state to color prior to this inst (as we are scanning
-            // backward).
+            // backward). `lower_clif_branch` already did so for a branch.
             self.cur_inst = Some(inst);
-            if has_side_effect {
+            if has_side_effect && !data.opcode().is_branch() {
                 self.cur_scan_entry_color = Some(entry_color);
             }
 
@@ -1154,6 +1175,20 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
         // program point to be this branch.
         self.cur_inst = Some(branch);
 
+        // Offscript: if the backend allows it, scan from the color at entry to
+        // the branch, so that a load used only by the branch's condition can
+        // sink into its compare (`cmp mem, reg; jcc`). The use counts, which
+        // include the branch's block-call arguments, and the adjacent-color
+        // test of `get_value_as_source_or_const` apply as for any consumer.
+        let entry_color = self.side_effect_inst_entry_colors[branch];
+        debug_assert!(entry_color.get() != 0);
+        debug_assert!(self.cur_scan_entry_color.is_none());
+        let opcode = self.f.dfg.insts[branch].opcode();
+        if backend.can_sink_load_into_branch(opcode) {
+            self.cur_scan_entry_color = Some(entry_color);
+        }
+        self.last_sunk_inst = None;
+
         // Lower the branch in ISLE.
         backend
             .lower_branch(self, branch, targets)
@@ -1163,7 +1198,24 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
                     self.f.dfg.display_inst(branch),
                 )
             });
-        let loc = self.srcloc(branch);
+        // `lower_clif_block` continues the scan from here.
+        if self.cur_scan_entry_color.is_none() {
+            self.cur_scan_entry_color = Some(entry_color);
+        }
+
+        let mut loc = self.srcloc(branch);
+        if let Some(load) = self.last_sunk_inst.take() {
+            // Offscript: the compare now performs the load, and may trap for
+            // it. Keep reporting the load's source location there, and the
+            // branch's own location on the jump.
+            let jump = self
+                .ir_insts
+                .pop()
+                .expect("a branch lowering emits a terminator");
+            debug_assert!(!self.ir_insts.is_empty());
+            self.vcode.push(jump, loc);
+            loc = self.srcloc(load);
+        }
         self.finish_ir_inst(loc);
         // Add block param outputs for current block.
         self.lower_branch_blockparam_args(bindex);
@@ -1784,6 +1836,7 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
         assert!(sunk_inst_exit_color == self.cur_scan_entry_color.unwrap());
         self.cur_scan_entry_color = Some(sunk_inst_entry_color);
         self.inst_sunk.insert(ir_inst);
+        self.last_sunk_inst = Some(ir_inst);
     }
 
     /// Retrieve immediate data given a handle.

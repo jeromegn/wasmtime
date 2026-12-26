@@ -335,4 +335,85 @@ impl LowerBackend for X64Backend {
     fn maybe_pinned_reg(&self) -> Option<Reg> {
         Some(regs::pinned_reg())
     }
+
+    /// Only `brif`: each of its lowerings has at most one memory operand, in
+    /// the instructions before the jump.
+    fn can_sink_load_into_branch(&self, opcode: Opcode) -> bool {
+        opcode == Opcode::Brif
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Context;
+    use crate::cursor::{Cursor, FuncCursor};
+    use crate::ir::condcodes::IntCC;
+    use crate::ir::{
+        AbiParam, Function, InstBuilder, MemFlagsData, Signature, SourceLoc, TrapCode, types,
+    };
+    use crate::isa::{CallConv, lookup};
+    use crate::settings::{Flags, builder};
+    use alloc::vec::Vec;
+    use target_lexicon::triple;
+
+    /// A load sunk into a branch's compare still traps at the load's own
+    /// source location, and the jump keeps the branch's.
+    #[test]
+    fn load_sunk_into_branch_keeps_srcloc() {
+        let mut sig = Signature::new(CallConv::SystemV);
+        sig.params.push(AbiParam::new(types::I64));
+        sig.params.push(AbiParam::new(types::I32));
+        let mut func = Function::with_name_signature(Default::default(), sig);
+        let block0 = func.dfg.make_block();
+        let block1 = func.dfg.make_block();
+        let block2 = func.dfg.make_block();
+        let addr = func.dfg.append_block_param(block0, types::I64);
+        let rhs = func.dfg.append_block_param(block0, types::I32);
+
+        let mut pos = FuncCursor::new(&mut func);
+        pos.insert_block(block0);
+        pos.set_srcloc(SourceLoc::new(10));
+        let lhs = pos.ins().load(types::I32, MemFlagsData::new(), addr, 0);
+        pos.set_srcloc(SourceLoc::new(20));
+        let cond = pos.ins().icmp(IntCC::UnsignedLessThan, lhs, rhs);
+        pos.set_srcloc(SourceLoc::new(30));
+        pos.ins().brif(cond, block1, &[], block2, &[]);
+        pos.insert_block(block1);
+        pos.set_srcloc(SourceLoc::new(40));
+        pos.ins().return_(&[]);
+        pos.insert_block(block2);
+        pos.set_srcloc(SourceLoc::new(50));
+        pos.ins().trap(TrapCode::unwrap_user(1));
+
+        let isa = lookup(triple!("x86_64"))
+            .expect("expect x86 ISA")
+            .finish(Flags::new(builder()))
+            .expect("expect backend creation to succeed");
+        let mut context = Context::for_function(func);
+        context.set_disasm(true);
+        let code = context
+            .compile(&*isa, &mut Default::default())
+            .expect("expected compilation");
+
+        let vcode = code.vcode.as_ref().unwrap();
+        assert!(vcode.contains("cmpl (%rdi), %esi"), "{vcode}");
+
+        let traps: Vec<_> = code
+            .buffer
+            .traps()
+            .iter()
+            .filter(|trap| trap.code == TrapCode::HEAP_OUT_OF_BOUNDS)
+            .collect();
+        assert_eq!(traps.len(), 1);
+        let locs = code.buffer.get_srclocs_sorted();
+        let at_trap = locs
+            .iter()
+            .find(|loc| loc.start <= traps[0].offset && traps[0].offset < loc.end)
+            .expect("the compare has a source location");
+        assert_eq!(at_trap.loc.as_abs(), SourceLoc::new(10));
+        assert!(
+            locs.iter()
+                .any(|loc| loc.loc.as_abs() == SourceLoc::new(30))
+        );
+    }
 }

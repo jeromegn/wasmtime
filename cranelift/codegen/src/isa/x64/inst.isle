@@ -3968,6 +3968,62 @@
 (rule 1 (is_nonzero_cmp (uextend _ (icmp _ cc a b))) (emit_cmp cc a b))
 (rule 0 (is_nonzero_cmp val) (is_nonzero val))
 
+;; Offscript: `is_nonzero_cmp` for `brif`, which can also fold a load on the left
+;; of an integer compare, a narrow load on either side, or a load compared with
+;; an immediate. `X64Backend::can_sink_load_into_branch` lets a load sink here.
+;;
+;; Each rule reads exactly the load's own width, and sinks at most one load.
+;; If both operands are loads, only the later one is next to the branch, so
+;; only that one matches `sinkable_load_N`; the other stays where it is.
+(decl brif_cond (Value) CondResult)
+(rule 0 (brif_cond val) (is_nonzero_cmp val))
+(rule 1 (brif_cond (maybe_uextend (icmp _ cc a @ (value_type ty) b)))
+      (emit_brif_cmp ty cc a b))
+
+;; The loaded value is itself the condition: `cmp $0, mem`.
+(rule 2 (brif_cond (and (value_type $I8) (sinkable_load_8 a)))
+      (CondResult.CC (x64_cmpb_mi a 0) (CC.NZ)))
+(rule 2 (brif_cond (and (value_type $I16) (sinkable_load_16 a)))
+      (CondResult.CC (x64_cmpw_mi_sxb a 0) (CC.NZ)))
+(rule 2 (brif_cond (and (value_type $I32) (sinkable_load_32 a)))
+      (CondResult.CC (x64_cmpl_mi_sxb a 0) (CC.NZ)))
+(rule 2 (brif_cond (and (value_type $I64) (sinkable_load_64 a)))
+      (CondResult.CC (x64_cmpq_mi_sxb a 0) (CC.NZ)))
+
+(decl emit_brif_cmp (Type IntCC Value Value) CondResult)
+(rule 0 (emit_brif_cmp _ cc a b) (emit_cmp cc a b))
+
+;; A narrow load on the right. `emit_cmp` folds 32- and 64-bit ones.
+(rule 1 (emit_brif_cmp $I8 cc a (sinkable_load_8 b))
+      (CondResult.CC (x64_cmpb_rm a b) cc))
+(rule 1 (emit_brif_cmp $I16 cc a (sinkable_load_16 b))
+      (CondResult.CC (x64_cmpw_rm a b) cc))
+
+;; A load on the left: swap the operands, and the condition with them.
+(rule 2 (emit_brif_cmp $I8 cc (sinkable_load_8 a) b)
+      (CondResult.CC (x64_cmpb_rm b a) (intcc_swap_args cc)))
+(rule 2 (emit_brif_cmp $I16 cc (sinkable_load_16 a) b)
+      (CondResult.CC (x64_cmpw_rm b a) (intcc_swap_args cc)))
+(rule 2 (emit_brif_cmp $I32 cc (sinkable_load_32 a) b)
+      (CondResult.CC (x64_cmpl_rm b a) (intcc_swap_args cc)))
+(rule 2 (emit_brif_cmp $I64 cc (sinkable_load_64 a) b)
+      (CondResult.CC (x64_cmpq_rm b a) (intcc_swap_args cc)))
+
+;; A load on the left and an immediate on the right: the operands keep their
+;; order. A 16-bit immediate is left out, for its length-changing prefix.
+(rule 3 (emit_brif_cmp $I8 cc (sinkable_load_8 a) (simm32_from_value (is_imm8 b)))
+      (CondResult.CC (x64_cmpb_mi a b) cc))
+(rule 3 (emit_brif_cmp $I32 cc (sinkable_load_32 a) (simm32_from_value (is_imm32 b)))
+      (CondResult.CC (x64_cmpl_mi a b) cc))
+(rule 3 (emit_brif_cmp $I64 cc (sinkable_load_64 a) (simm32_from_value (is_simm32 b)))
+      (CondResult.CC (x64_cmpq_mi a b) cc))
+(rule 4 (emit_brif_cmp $I16 cc (sinkable_load_16 a) (simm32_from_value (is_simm8 b)))
+      (CondResult.CC (x64_cmpw_mi_sxb a b) cc))
+(rule 4 (emit_brif_cmp $I32 cc (sinkable_load_32 a) (simm32_from_value (is_simm8 b)))
+      (CondResult.CC (x64_cmpl_mi_sxb a b) cc))
+(rule 4 (emit_brif_cmp $I64 cc (sinkable_load_64 a) (simm32_from_value (is_simm8 b)))
+      (CondResult.CC (x64_cmpq_mi_sxb a b) cc))
+
 (decl is_nonzero_band (Type Value Value) CondResult)
 (rule 0 (is_nonzero_band ty a b) (CondResult.CC (x64_test ty a b) (CC.NZ)))
 

@@ -1,0 +1,173 @@
+test compile
+target x86_64
+
+;; A load used only by a `brif`'s condition folds into the compare.
+
+function %rhs(i64, i32) -> i32 {
+block0(v0: i64, v1: i32):
+  v2 = load.i32 v0+12
+  v3 = icmp ult v1, v2
+  brif v3, block1, block2
+block1:
+  return v1
+block2:
+  v20 = iconst.i32 42
+  return v20
+}
+; check: block0:
+; nextln: cmpl 0xc(%rdi), %esi
+; check: jb
+
+;; The operands swap, and `ult` becomes `ugt`.
+function %lhs(i64, i32) -> i32 {
+block0(v0: i64, v1: i32):
+  v2 = load.i32 v0+12
+  v3 = icmp ult v2, v1
+  brif v3, block1, block2
+block1:
+  return v1
+block2:
+  v20 = iconst.i32 42
+  return v20
+}
+; check: block0:
+; nextln: cmpl 0xc(%rdi), %esi
+; check: jnbe
+
+function %lhs_narrow(i64, i8) -> i8 {
+block0(v0: i64, v1: i8):
+  v2 = load.i8 v0
+  v3 = icmp eq v2, v1
+  brif v3, block1, block2
+block1:
+  return v1
+block2:
+  v20 = iconst.i8 42
+  return v20
+}
+; check: block0:
+; nextln: cmpb (%rdi), %sil
+
+function %imm(i64) {
+block0(v0: i64):
+  v1 = load.i64 v0
+  v2 = iconst.i64 5
+  v3 = icmp ult v1, v2
+  brif v3, block1, block2
+block1:
+  return
+block2:
+  return
+}
+; check: block0:
+; nextln: cmpq $$0x5, (%rdi)
+; check: jb
+
+function %nonzero(i64) {
+block0(v0: i64):
+  v1 = load.i32 v0
+  brif v1, block1, block2
+block1:
+  return
+block2:
+  return
+}
+; check: block0:
+; nextln: cmpl $$0x0, (%rdi)
+; check: jnz
+
+function %complex_address(i64, i64, i32) {
+block0(v0: i64, v1: i64, v2: i32):
+  v3 = iconst.i8 2
+  v4 = ishl v1, v3
+  v5 = iadd v0, v4
+  v6 = load.i32 v5+12
+  v7 = icmp eq v6, v2
+  brif v7, block1, block2
+block1:
+  return
+block2:
+  return
+}
+; check: block0:
+; nextln: cmpl 0xc(%rdi, %rsi, 4), %edx
+
+;; Only the later of two loads is next to the branch. The earlier one still
+;; comes first, whichever side it is on.
+function %two_loads(i64, i64) {
+block0(v0: i64, v1: i64):
+  v2 = load.i32 v0
+  v3 = load.i32 v1
+  v4 = icmp ult v2, v3
+  brif v4, block1, block2
+block1:
+  return
+block2:
+  return
+}
+; check: block0:
+; nextln: movl (%rdi), %
+; nextln: cmpl (%rsi), %
+; check: jb
+
+function %two_loads_swapped(i64, i64) {
+block0(v0: i64, v1: i64):
+  v2 = load.i32 v0
+  v3 = load.i32 v1
+  v4 = icmp ult v3, v2
+  brif v4, block1, block2
+block1:
+  return
+block2:
+  return
+}
+; check: block0:
+; nextln: movl (%rdi), %
+; nextln: cmpl (%rsi), %
+; check: jnbe
+
+;; Not across a store.
+function %store_between(i64, i32) {
+block0(v0: i64, v1: i32):
+  v2 = load.i32 v0
+  store.i32 v1, v0
+  v3 = icmp eq v2, v1
+  brif v3, block1, block2
+block1:
+  return
+block2:
+  return
+}
+; check: block0:
+; nextln: movl (%rdi), %
+; nextln: movl %esi, (%rdi)
+; nextln: cmpl %
+
+;; Not when a block-call argument also uses the loaded value.
+function %loaded_value_on_edge(i64, i32) -> i32 {
+block0(v0: i64, v1: i32):
+  v2 = load.i32 v0
+  v3 = icmp eq v2, v1
+  brif v3, block1(v1), block1(v2)
+block1(v4: i32):
+  return v4
+}
+; check: block0:
+; nextln: movl (%rdi), %
+; not: (%rdi)
+
+;; Nor when one uses the condition, which is then computed twice.
+function %condition_on_edge(i64, i32) -> i8 {
+block0(v0: i64, v1: i32):
+  v2 = load.i32 v0
+  v3 = icmp eq v2, v1
+  brif v3, block1(v3), block2
+block1(v4: i8):
+  return v4
+block2:
+  v20 = iconst.i8 42
+  return v20
+}
+; check: block0:
+; nextln: movl (%rdi), %
+; not: (%rdi)

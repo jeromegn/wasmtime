@@ -1,0 +1,155 @@
+test run
+target x86_64
+target aarch64
+target s390x
+target riscv64
+
+;; Branches on a comparison with a value just loaded from memory, which a
+;; backend may fold into the compare. A wrong operand order, condition,
+;; signedness or access width changes a result.
+
+function %ult_i8_lhs(i8, i8) -> i8 {
+    ss0 = explicit_slot 16
+block0(v0: i8, v1: i8):
+    v10 = stack_addr.i64 ss0
+    v11 = iconst.i64 -1
+    store.i64 v11, v10
+    store.i64 v11, v10+8
+    store.i8 v0, v10+4
+    v12 = load.i8 v10+4
+    v13 = icmp ult v12, v1
+    brif v13, block1, block2
+block1:
+    v14 = iconst.i8 1
+    return v14
+block2:
+    v15 = iconst.i8 0
+    return v15
+}
+; run: %ult_i8_lhs(1, 2) == 1
+; run: %ult_i8_lhs(2, 1) == 0
+; run: %ult_i8_lhs(2, 2) == 0
+; run: %ult_i8_lhs(-1, 1) == 0
+; run: %ult_i8_lhs(1, -1) == 1
+
+function %sgt_i16_imm_m3(i16) -> i8 {
+    ss0 = explicit_slot 16
+block0(v0: i16):
+    v10 = stack_addr.i64 ss0
+    v11 = iconst.i64 -1
+    store.i64 v11, v10
+    store.i64 v11, v10+8
+    store.i16 v0, v10+4
+    v12 = load.i16 v10+4
+    v16 = iconst.i16 -3
+    v13 = icmp sgt v12, v16
+    brif v13, block1, block2
+block1:
+    v14 = iconst.i8 1
+    return v14
+block2:
+    v15 = iconst.i8 0
+    return v15
+}
+; run: %sgt_i16_imm_m3(0) == 1
+; run: %sgt_i16_imm_m3(1) == 1
+; run: %sgt_i16_imm_m3(-1) == 1
+; run: %sgt_i16_imm_m3(-3) == 0
+; run: %sgt_i16_imm_m3(-4) == 0
+; run: %sgt_i16_imm_m3(-2) == 1
+
+function %nonzero_i16(i16) -> i8 {
+    ss0 = explicit_slot 16
+block0(v0: i16):
+    v10 = stack_addr.i64 ss0
+    v11 = iconst.i64 -1
+    store.i64 v11, v10
+    store.i64 v11, v10+8
+    store.i16 v0, v10+4
+    v12 = load.i16 v10+4
+    brif v12, block1, block2
+block1:
+    v14 = iconst.i8 1
+    return v14
+block2:
+    v15 = iconst.i8 0
+    return v15
+}
+; run: %nonzero_i16(0) == 0
+; run: %nonzero_i16(1) == 1
+; run: %nonzero_i16(-1) == 1
+; run: %nonzero_i16(16384) == 1
+
+function %ult_i32_rhs(i32, i32) -> i8 {
+    ss0 = explicit_slot 16
+block0(v0: i32, v1: i32):
+    v10 = stack_addr.i64 ss0
+    v11 = iconst.i64 -1
+    store.i64 v11, v10
+    store.i64 v11, v10+8
+    store.i32 v0, v10+4
+    v12 = load.i32 v10+4
+    v13 = icmp ult v1, v12
+    brif v13, block1, block2
+block1:
+    v14 = iconst.i8 1
+    return v14
+block2:
+    v15 = iconst.i8 0
+    return v15
+}
+; run: %ult_i32_rhs(1, 2) == 0
+; run: %ult_i32_rhs(2, 1) == 1
+; run: %ult_i32_rhs(2, 2) == 0
+; run: %ult_i32_rhs(-1, 1) == 1
+; run: %ult_i32_rhs(1, -1) == 0
+
+function %sgt_i32_lhs(i32, i32) -> i8 {
+    ss0 = explicit_slot 16
+block0(v0: i32, v1: i32):
+    v10 = stack_addr.i64 ss0
+    v11 = iconst.i64 -1
+    store.i64 v11, v10
+    store.i64 v11, v10+8
+    store.i32 v0, v10+4
+    v12 = load.i32 v10+4
+    v13 = icmp sgt v12, v1
+    brif v13, block1, block2
+block1:
+    v14 = iconst.i8 1
+    return v14
+block2:
+    v15 = iconst.i8 0
+    return v15
+}
+; run: %sgt_i32_lhs(1, 2) == 0
+; run: %sgt_i32_lhs(2, 1) == 1
+; run: %sgt_i32_lhs(2, 2) == 0
+; run: %sgt_i32_lhs(-1, 1) == 0
+; run: %sgt_i32_lhs(1, -1) == 1
+
+function %sgt_i64_imm_100000(i64) -> i8 {
+    ss0 = explicit_slot 16
+block0(v0: i64):
+    v10 = stack_addr.i64 ss0
+    v11 = iconst.i64 -1
+    store.i64 v11, v10
+    store.i64 v11, v10+8
+    store.i64 v0, v10+4
+    v12 = load.i64 v10+4
+    v16 = iconst.i64 100000
+    v13 = icmp sgt v12, v16
+    brif v13, block1, block2
+block1:
+    v14 = iconst.i8 1
+    return v14
+block2:
+    v15 = iconst.i8 0
+    return v15
+}
+; run: %sgt_i64_imm_100000(0) == 0
+; run: %sgt_i64_imm_100000(1) == 0
+; run: %sgt_i64_imm_100000(-1) == 0
+; run: %sgt_i64_imm_100000(100000) == 0
+; run: %sgt_i64_imm_100000(99999) == 0
+; run: %sgt_i64_imm_100000(100001) == 1
