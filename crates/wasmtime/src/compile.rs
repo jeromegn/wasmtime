@@ -1112,10 +1112,11 @@ the use case.
         // (because they either do not call each other or are part of a
         // mutual-recursion cycle; either way we won't inline members of the
         // same layer into each other).
-        let strata = stratify::Strata::<OutputIndex>::new(&call_graph.filter_nodes(|f| {
+        let inline_graph = (&call_graph).filter_nodes(|f| {
             let key = outputs[*f].as_ref().unwrap().key;
             is_inlining_function(key)
-        }));
+        });
+        let strata = stratify::Strata::<OutputIndex>::new(&inline_graph);
         let mut layer_outputs = vec![];
         let mut taken = vec![];
         for layer in strata.layers() {
@@ -1165,6 +1166,18 @@ the use case.
                     let caller_key = output.key;
                     let caller_needs_gc_heap =
                         output.translation.is_some_and(|t| t.module.needs_gc_heap);
+                    // Offscript lowers a large async body to a family of
+                    // continuations passing a typed frame. Copying property
+                    // and coercion helpers into every part multiplies compile
+                    // work. Keep the ordinary budget for resume entries, loops
+                    // and recursive parts with a call to another body
+                    // (edges within the active layer).
+                    let frame = continuation_frame(output, types).filter(|_| {
+                        !call_graph
+                            .successors(key_to_output[&caller_key])
+                            .any(|to| outputs[to].is_none())
+                            && output.func_body.as_ref().is_some_and(loop_free)
+                    });
                     let caller = &mut output.function;
 
                     let mut caller_size = inlining_compiler.size(caller);
@@ -1187,13 +1200,7 @@ the use case.
                         // helper calls many times per invocation. Preserve the
                         // ordinary inlining budget for loops. Only scan the
                         // otherwise eligible roots, after body validation.
-                        && output.func_body.as_ref().is_some_and(|body| {
-                            body.get_operators_reader().is_ok_and(|ops| {
-                                ops.into_iter().all(|op| {
-                                    !matches!(op, Ok(wasmparser::Operator::Loop { .. }) | Err(_))
-                                })
-                            })
-                        });
+                        && output.func_body.as_ref().is_some_and(loop_free);
 
                     // A linked GC module can have hundreds of lazy accessors.
                     // Calls inside them occur only on the initialization path.
@@ -1226,6 +1233,14 @@ the use case.
 
                         let callee = &callee_output.function;
                         let callee_size = inlining_compiler.size(callee);
+                        // Keep folding neighboring parts of the same
+                        // continuation and small helpers into their caller.
+                        if callee_size > tunables.inlining_small_callee_size
+                            && frame.is_some()
+                            && continuation_frame(callee_output, types) != frame
+                        {
+                            return None;
+                        }
                         if limit_growth
                             && callee_size > tunables.inlining_small_callee_size
                             && matches!(
@@ -1479,6 +1494,48 @@ the use case.
         log::trace!("  --> inlining = {inline}: callee-size ceiling of {INLINING_CALLEE_CEILING}");
         inline
     }
+}
+
+/// A private continuation takes its frame as its final, non-null struct
+/// argument and returns a JS value. This is only a profitability hint:
+/// another function with this shape may also get a smaller inline budget.
+fn continuation_frame(
+    output: &CompileOutput<'_>,
+    types: &ModuleTypesBuilder,
+) -> Option<wasmtime_environ::EngineOrModuleTypeIndex> {
+    use wasmtime_environ::{WasmHeapType, WasmRefType, WasmValType::Ref};
+    let FuncKey::DefinedWasmFunction(_, def) = output.key else {
+        return None;
+    };
+    let module = &output.translation?.module;
+    if !module.needs_gc_heap || module.num_imported_tables == 0 {
+        return None;
+    }
+    let function = &module.functions[module.func_index(def)];
+    if function.is_escaping() {
+        return None;
+    }
+    let ty = types[function.signature.unwrap_module_type_index()].as_func()?;
+    match (ty.params().last()?, ty.results()) {
+        (
+            Ref(WasmRefType {
+                nullable: false,
+                heap_type: WasmHeapType::ConcreteStruct(frame),
+            }),
+            [Ref(WasmRefType {
+                nullable: true,
+                heap_type: WasmHeapType::Any,
+            })],
+        ) => Some(*frame),
+        _ => None,
+    }
+}
+
+fn loop_free(body: &wasmparser::FunctionBody<'_>) -> bool {
+    body.get_operators_reader().is_ok_and(|ops| {
+        ops.into_iter()
+            .all(|op| !matches!(op, Ok(wasmparser::Operator::Loop { .. }) | Err(_)))
+    })
 }
 
 /// Recognize an early return of a non-null global. This only influences

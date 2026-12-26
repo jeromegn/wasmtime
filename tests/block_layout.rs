@@ -648,3 +648,62 @@ fn recorded_bounded_call_in_handler() -> Result<()> {
     check(&counted)?;
     check(&recording.unwrap().compile_layout(&caller, &counted, None)?)
 }
+
+#[test]
+fn private_frame_parts_keep_medium_helpers_shared() -> Result<()> {
+    let mut cfg = config();
+    cfg.offscript_host_entries_for_exports_only(true)
+        .compiler_inlining(Inlining::Yes)
+        .wasm_gc(true);
+    let engine = Engine::new(&cfg)?;
+    // Two private continuations operate on a non-null frame. The helper
+    // exceeds the small-callee limit, even before the optimizer folds it.
+    let wasm = wat::parse_str(format!(
+        r#"(module
+            (import "" "table" (table 1 funcref))
+            (type $frame (struct (field i32)))
+            (func $medium (param i32) (result i32)
+                local.get 0 {})
+            (func $next (param (ref $frame)) (result anyref)
+                (ref.i31 (call $medium (struct.get $frame 0 (local.get 0)))))
+            (func $part (param (ref $frame)) (result anyref)
+                (call $next (struct.new $frame
+                    (call $medium (struct.get $frame 0 (local.get 0))))))
+            (func (export "run") (param i32) (result i32)
+                (i31.get_s (ref.cast (ref i31)
+                    (call $part (struct.new $frame (local.get 0)))))))"#,
+        "i32.const 1 i32.add ".repeat(48)
+    ))?;
+    let (code, recording) = OffscriptTrainer::new(&engine)?.precompile(&wasm, 1 << 20)?;
+    let counted = unsafe { Module::deserialize(&engine, &code)? };
+    let run = |module: &Module| -> Result<()> {
+        let mut store = Store::new(&engine, ());
+        let table = Table::new(
+            &mut store,
+            TableType::new(RefType::FUNCREF, 1, None),
+            Ref::Func(None),
+        )?;
+        let instance = Instance::new(&mut store, module, &[table.into()])?;
+        let f = instance.get_typed_func::<i32, i32>(&mut store, "run")?;
+        assert_eq!(f.call(&mut store, -54)?, 42);
+        Ok(())
+    };
+    run(&counted)?;
+    #[cfg(target_arch = "x86_64")]
+    {
+        // A fully inlined private helper would have a trap stub here.
+        let helper = counted
+            .functions()
+            .find(|f| f.name.as_deref() == Some("medium"))
+            .unwrap();
+        assert!(!counted.text()[helper.offset..helper.offset + helper.len].ends_with(&[0x0f, 0x0b]));
+    }
+    let normal = Module::new_with_block_layout(&engine, &wasm, &counted)?;
+    run(&normal)?;
+    if let Some(recording) = recording {
+        let replay = recording.compile_layout(&wasm, &counted, None)?;
+        run(&replay)?;
+        assert!(normal.serialize()? == replay.serialize()?);
+    }
+    Ok(())
+}
