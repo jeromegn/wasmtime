@@ -41,6 +41,10 @@ pub fn compile<B: LowerBackend + TargetIsa>(
         lower.lower(b, ctrl_plane)?
     };
     vcode.block_profile = f.params.block_profile.clone();
+    #[cfg(feature = "incremental-cache")]
+    {
+        vcode.record_block_emission = f.params.record_block_emission;
+    }
 
     log::debug!(
         "Number of lowered vcode instructions: {}",

@@ -261,6 +261,8 @@ pub mod abi;
 pub use abi::*;
 pub mod block_counters;
 pub mod block_layout;
+#[cfg(feature = "incremental-cache")]
+pub(crate) mod emission;
 pub mod buffer;
 pub use buffer::*;
 pub mod helpers;
@@ -433,6 +435,22 @@ pub trait MachInstLabelUse: Clone + Copy + Debug + Eq {
     /// Whether this ISA can shorten branches with a four-byte displacement
     /// to a one-byte opcode and a signed one-byte displacement.
     const HAS_REL8_BRANCHES: bool = false;
+
+    /// True only for backends with position-independent emission records.
+    #[cfg(feature = "incremental-cache")]
+    const CAN_RECORD_BLOCKS: bool = false;
+
+    /// Compact label-use identifiers private to one compilation.
+    #[cfg(feature = "incremental-cache")]
+    fn replay_tag(self) -> Option<u8> {
+        None
+    }
+
+    /// Inverse of `replay_tag` for a backend that supports recording.
+    #[cfg(feature = "incremental-cache")]
+    fn from_replay_tag(_tag: u8) -> Option<Self> {
+        None
+    }
 
     /// For a relaxable branch, return its start and the short-form opcode.
     /// `offset` points to the four-byte displacement in the original code.

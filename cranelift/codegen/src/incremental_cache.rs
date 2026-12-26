@@ -44,7 +44,7 @@ impl Context {
     ) -> CompileResult<'_, (&CompiledCode, bool)> {
         // Offscript: the key does not cover the profile. A hit would ignore
         // it, and an insertion would give its layout to other compilations.
-        if self.func.params.block_profile.is_some() {
+        if self.func.params.block_profile.is_some() || self.func.params.record_block_emission {
             return Ok((self.compile(isa, ctrl_plane)?, false));
         }
 

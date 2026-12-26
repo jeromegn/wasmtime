@@ -1660,6 +1660,25 @@ impl MachInstLabelUse for LabelUse {
 
     const HAS_REL8_BRANCHES: bool = true;
 
+    #[cfg(feature = "incremental-cache")]
+    const CAN_RECORD_BLOCKS: bool = true;
+
+    #[cfg(feature = "incremental-cache")]
+    fn replay_tag(self) -> Option<u8> {
+        Some(match self {
+            Self::JmpRel32 => 0,
+            Self::BranchRel32 => 1,
+            Self::PCRel32 => 2,
+        })
+    }
+
+    #[cfg(feature = "incremental-cache")]
+    fn from_replay_tag(tag: u8) -> Option<Self> {
+        [Self::JmpRel32, Self::BranchRel32, Self::PCRel32]
+            .get(tag as usize)
+            .copied()
+    }
+
     fn rel8_branch(self, code: &[u8], offset: CodeOffset) -> Option<(CodeOffset, u8)> {
         if self != Self::BranchRel32 {
             return None;

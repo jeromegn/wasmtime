@@ -85,6 +85,12 @@ pub struct FunctionParameters {
     /// not use the cache for a function that has them.
     #[cfg_attr(feature = "enable-serde", serde(skip))]
     pub block_profile: Option<crate::BlockProfile>,
+
+    /// Retain the machine blocks of a counted function for one later layout.
+    /// Recordings belong to this compilation and never enter the disk cache.
+    #[cfg(feature = "incremental-cache")]
+    #[cfg_attr(feature = "enable-serde", serde(skip))]
+    pub record_block_emission: bool,
 }
 
 impl FunctionParameters {
@@ -95,6 +101,8 @@ impl FunctionParameters {
             user_named_funcs: Default::default(),
             user_ext_name_to_ref: Default::default(),
             block_profile: None,
+            #[cfg(feature = "incremental-cache")]
+            record_block_emission: false,
         }
     }
 
@@ -150,6 +158,10 @@ impl FunctionParameters {
         self.user_named_funcs.clear();
         self.user_ext_name_to_ref.clear();
         self.block_profile = None;
+        #[cfg(feature = "incremental-cache")]
+        {
+            self.record_block_emission = false;
+        }
     }
 }
 

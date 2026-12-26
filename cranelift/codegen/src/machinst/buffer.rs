@@ -222,6 +222,33 @@ use cranelift_control::ControlPlane;
 use cranelift_entity::{PrimaryMap, SecondaryMap, entity_impl};
 use smallvec::SmallVec;
 
+#[cfg(feature = "incremental-cache")]
+mod replay;
+#[cfg(feature = "incremental-cache")]
+pub(crate) use replay::BlockRecording;
+
+/// Offscript: report an operation to the block recorder, if there is one.
+/// This must run before the operation changes any bytes already emitted.
+macro_rules! record {
+    ($buffer:expr, $event:expr) => {
+        #[cfg(feature = "incremental-cache")]
+        {
+            $buffer.record_event($event);
+        }
+    };
+}
+
+/// Offscript: give up on recording, for an operation that `replay` cannot
+/// reproduce in another block order.
+macro_rules! stop_recording {
+    ($buffer:expr) => {
+        #[cfg(feature = "incremental-cache")]
+        {
+            $buffer.recorder = None;
+        }
+    };
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ForceVeneers {
     Yes,
@@ -384,6 +411,9 @@ pub struct MachBuffer<I: VCodeInst> {
     // Once an island has patched a displacement in place we no longer
     // have all the fixups needed to change the code layout.
     emitted_island: bool,
+    /// Offscript: records the operations of each block, for `replay_blocks`.
+    #[cfg(feature = "incremental-cache")]
+    recorder: Option<Box<replay::Recorder>>,
 }
 
 /// Bulk data that is common between `MachBuffer` and
@@ -485,6 +515,10 @@ impl MachBufferFinalized {
     derive(serde_derive::Serialize, serde_derive::Deserialize)
 )]
 pub struct MachBufferFinalized {
+    /// Transient input for a later layout. Never part of the native cache.
+    #[cfg(feature = "incremental-cache")]
+    #[serde(skip)]
+    pub(crate) emission: Option<crate::BlockEmission>,
     /// The raw data and finalization-invariant metadata attached to it.
     pub(crate) inner: Box<MachBufferInner>,
     /// The means by which to NOP out patchable call sites.
@@ -593,6 +627,8 @@ impl<I: VCodeInst> MachBuffer<I> {
             used_constants: Default::default(),
             open_patchable: false,
             emitted_island: false,
+            #[cfg(feature = "incremental-cache")]
+            recorder: None,
         }
     }
 
@@ -663,6 +699,10 @@ impl<I: VCodeInst> MachBuffer<I> {
             align_to.is_power_of_two(),
             "{align_to} is not a power of two"
         );
+        if align_to > 1 {
+            // The padding depends on where the code is placed.
+            stop_recording!(self);
+        }
         while self.cur_offset() & (align_to - 1) != 0 {
             self.put1(0);
         }
@@ -678,6 +718,7 @@ impl<I: VCodeInst> MachBuffer<I> {
     /// [`MachBuffer::end_patchable`].
     pub fn start_patchable(&mut self) -> OpenPatchRegion {
         assert!(!self.open_patchable, "Patchable regions may not be nested");
+        stop_recording!(self);
         self.open_patchable = true;
         OpenPatchRegion(usize::try_from(self.cur_offset()).unwrap())
     }
@@ -696,6 +737,13 @@ impl<I: VCodeInst> MachBuffer<I> {
     /// Allocate a `Label` to refer to some offset. May not be bound to a fixed
     /// offset yet.
     pub fn get_label(&mut self) -> MachLabel {
+        let label = self.new_label();
+        record!(self, |recorder, _| recorder.new_label(label));
+        label
+    }
+
+    /// `get_label`, for operations that are themselves recorded.
+    fn new_label(&mut self) -> MachLabel {
         let l = self.label_offsets.len() as u32;
         self.label_offsets.push(UNKNOWN_LABEL_OFFSET);
         self.label_aliases.push(UNKNOWN_LABEL);
@@ -731,6 +779,7 @@ impl<I: VCodeInst> MachBuffer<I> {
     /// situations where not all constants are known at the time of
     /// emission.
     pub fn register_constant(&mut self, constant: &VCodeConstant, data: &VCodeConstantData) {
+        stop_recording!(self);
         let c2 = self.constants.push(MachBufferConstant {
             upcoming_label: None,
             align: data.alignment(),
@@ -768,18 +817,23 @@ impl<I: VCodeInst> MachBuffer<I> {
             size,
             upcoming_label,
         } = self.constants[constant];
-        if let Some(label) = upcoming_label {
-            return label;
-        }
-
-        let label = self.get_label();
-        trace!(
-            "defer constant: eventually emit {size} bytes aligned \
-             to {align} at label {label:?}",
-        );
-        self.pending_constants.push(constant);
-        self.pending_constants_size += size as u32;
-        self.constants[constant].upcoming_label = Some(label);
+        let label = match upcoming_label {
+            Some(label) => label,
+            None => {
+                let label = self.new_label();
+                trace!(
+                    "defer constant: eventually emit {size} bytes aligned \
+                     to {align} at label {label:?}",
+                );
+                self.pending_constants.push(constant);
+                self.pending_constants_size += size as u32;
+                self.constants[constant].upcoming_label = Some(label);
+                label
+            }
+        };
+        // Even for a known label: in another block order, this may be the
+        // first use, which decides where the constant goes in the pool.
+        record!(self, |recorder, _| recorder.constant(constant, label));
         label
     }
 
@@ -792,6 +846,7 @@ impl<I: VCodeInst> MachBuffer<I> {
         );
         debug_assert_eq!(self.label_offsets[label.0 as usize], UNKNOWN_LABEL_OFFSET);
         debug_assert_eq!(self.label_aliases[label.0 as usize], UNKNOWN_LABEL);
+        record!(self, |recorder, _| recorder.bind_label(label));
         let offset = self.cur_offset();
         self.label_offsets[label.0 as usize] = offset;
         self.lazily_clear_labels_at_tail();
@@ -803,7 +858,17 @@ impl<I: VCodeInst> MachBuffer<I> {
         // offset and added it to the list (which contains all labels at the
         // current offset).
 
+        // The recorder has every byte up to here. Set it aside while they
+        // are edited: replaying the label repeats the edits.
+        #[cfg(feature = "incremental-cache")]
+        let recorder = self.recorder.take();
+
         self.optimize_branches(ctrl_plane);
+
+        #[cfg(feature = "incremental-cache")]
+        if let Some(recorder) = recorder {
+            self.reattach_recorder(recorder);
+        }
 
         // Post-invariant: by `optimize_branches()` (see argument there).
     }
@@ -852,6 +917,11 @@ impl<I: VCodeInst> MachBuffer<I> {
             "MachBuffer: use_label_at_offset: offset {} label {:?} kind {:?}",
             offset, label, kind
         );
+        record!(self, |recorder, _| recorder.use_label(
+            offset,
+            label,
+            kind.replay_tag()
+        ));
 
         // Add the fixup, and update the worst-case island size based on a
         // veneer for this label use.
@@ -893,6 +963,8 @@ impl<I: VCodeInst> MachBuffer<I> {
         assert!(self.cur_offset() == start);
         debug_assert!(end > start);
         assert!(!self.pending_fixup_records.is_empty());
+        record!(self, |recorder, _| recorder
+            .uncond_branch(end - start, target));
         let fixup = self.pending_fixup_records.len() - 1;
         self.lazily_clear_labels_at_tail();
         self.latest_branches.push(MachBranch {
@@ -934,6 +1006,11 @@ impl<I: VCodeInst> MachBuffer<I> {
             end - start,
             inverted.len()
         );
+        record!(self, |recorder, _| recorder.cond_branch(
+            end - start,
+            target,
+            inverted
+        ));
         let fixup = self.pending_fixup_records.len() - 1;
         let inverted = Some(SmallVec::from(inverted));
         self.lazily_clear_labels_at_tail();
@@ -1058,6 +1135,10 @@ impl<I: VCodeInst> MachBuffer<I> {
 
     /// Performs various optimizations on branches pointing at the current label.
     pub fn optimize_branches(&mut self, ctrl_plane: &mut ControlPlane) {
+        // `bind_label` sets the recorder aside, so this is a call from
+        // elsewhere, which is not recorded and may edit recorded bytes.
+        stop_recording!(self);
+
         if ctrl_plane.get_decision() {
             return;
         }
@@ -1482,7 +1563,8 @@ impl<I: VCodeInst> MachBuffer<I> {
     ///
     /// This will batch all traps into the end of the function.
     pub fn defer_trap(&mut self, code: TrapCode) -> MachLabel {
-        let label = self.get_label();
+        let label = self.new_label();
+        record!(self, |recorder, _| recorder.defer_trap(label, code));
         self.pending_traps.push(MachLabelTrap {
             label,
             code,
@@ -1556,6 +1638,7 @@ impl<I: VCodeInst> MachBuffer<I> {
             "emitting island at {}, distance = {distance}",
             self.cur_offset()
         );
+        stop_recording!(self);
 
         // We're going to purge fixups, so no latest-branch editing can happen
         // anymore.
@@ -1838,6 +1921,8 @@ impl<I: VCodeInst> MachBuffer<I> {
         MachBufferFinalized {
             inner: self.inner,
             nop_units: I::gen_nop_units(),
+            #[cfg(feature = "incremental-cache")]
+            emission: None,
         }
     }
 
@@ -1850,6 +1935,8 @@ impl<I: VCodeInst> MachBuffer<I> {
         addend: Addend,
     ) {
         let target: RelocTarget = target.clone().into();
+        record!(self, |recorder, _| recorder
+            .reloc(offset, kind, &target, addend));
         // FIXME(#3277): This should use `I::LabelUse::from_reloc` to optionally
         // generate a label-use statement to track whether an island is possibly
         // needed to escape this function to actually get to the external name.
@@ -1903,6 +1990,7 @@ impl<I: VCodeInst> MachBuffer<I> {
 
     /// Add a trap record at the current offset.
     pub fn add_trap(&mut self, code: TrapCode) {
+        record!(self, |recorder, _| recorder.trap(code));
         self.inner.traps.push(MachTrap {
             offset: self.inner.data.len() as CodeOffset,
             code,
@@ -1925,6 +2013,10 @@ impl<I: VCodeInst> MachBuffer<I> {
         self.exception_handlers.extend(exception_handlers);
         let end = u32::try_from(self.exception_handlers.len()).unwrap();
         let exception_handler_range = start..end;
+        record!(self, |recorder, inner| recorder.call_site(
+            frame_offset,
+            &inner.exception_handlers[start as usize..]
+        ));
 
         self.inner.call_sites.push(MachCallSite {
             ret_addr: self.inner.data.len() as CodeOffset,
@@ -1938,6 +2030,7 @@ impl<I: VCodeInst> MachBuffer<I> {
     /// specifies how to NOP it out, and we carry that information to
     /// the finalized Machbuffer.
     pub fn add_patchable_call_site(&mut self, len: u32) {
+        stop_recording!(self);
         self.inner.patchable_call_sites.push(MachPatchableCallSite {
             ret_addr: self.cur_offset(),
             len,
@@ -1946,6 +2039,7 @@ impl<I: VCodeInst> MachBuffer<I> {
 
     /// Add an unwind record at the current offset.
     pub fn add_unwind(&mut self, unwind: UnwindInst) {
+        record!(self, |recorder, _| recorder.unwind(&unwind));
         self.inner.unwind_info.push((self.cur_offset(), unwind));
     }
 
@@ -1953,6 +2047,7 @@ impl<I: VCodeInst> MachBuffer<I> {
     /// next call to `end_srcloc()`.
     /// Returns the current [CodeOffset] and [RelSourceLoc].
     pub fn start_srcloc(&mut self, loc: RelSourceLoc) -> (CodeOffset, RelSourceLoc) {
+        record!(self, |recorder, _| recorder.start_srcloc(loc));
         let cur = (self.cur_offset(), loc);
         self.cur_srcloc = Some(cur);
         cur
@@ -1961,6 +2056,7 @@ impl<I: VCodeInst> MachBuffer<I> {
     /// Mark the end of the `SourceLoc` segment started at the last
     /// `start_srcloc()` call.
     pub fn end_srcloc(&mut self) {
+        record!(self, |recorder, _| recorder.end_srcloc());
         let (start, loc) = self
             .cur_srcloc
             .take()
@@ -2005,6 +2101,11 @@ impl<I: VCodeInst> MachBuffer<I> {
         );
 
         stack_map.finalize(emit_state.frame_layout().sp_to_sized_stack_slots());
+        record!(self, |recorder, _| recorder.stack_map(
+            return_addr,
+            span,
+            &stack_map
+        ));
         self.user_stack_maps.push((return_addr, span, stack_map));
     }
 
@@ -2021,6 +2122,11 @@ impl<I: VCodeInst> MachBuffer<I> {
                 .last()
                 .map_or(true, |(prev_addr, _, _)| *prev_addr < return_addr),
         );
+        record!(self, |recorder, _| recorder.stack_map(
+            return_addr,
+            frame_size,
+            &stack_map
+        ));
         self.user_stack_maps
             .push((return_addr, frame_size, stack_map));
     }
@@ -2028,6 +2134,7 @@ impl<I: VCodeInst> MachBuffer<I> {
     /// Push a debug tag associated with the current buffer offset.
     pub fn push_debug_tags(&mut self, pos: MachDebugTagPos, tags: &[DebugTag]) {
         trace!("debug tags at offset {}: {tags:?}", self.cur_offset());
+        stop_recording!(self);
         let start = u32::try_from(self.debug_tag_pool.len()).unwrap();
         self.debug_tag_pool.extend(tags.iter().cloned());
         let end = u32::try_from(self.debug_tag_pool.len()).unwrap();

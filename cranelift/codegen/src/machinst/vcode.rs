@@ -207,6 +207,8 @@ pub struct VCode<I: VCodeInst> {
 
     /// Offscript: counts from an earlier compilation, to order the blocks by.
     pub(crate) block_profile: Option<crate::BlockProfile>,
+    #[cfg(feature = "incremental-cache")]
+    pub(crate) record_block_emission: bool,
 }
 
 /// The result of `VCode::emit`. Contains all information computed
@@ -655,6 +657,8 @@ impl<I: VCodeInst> VCode<I> {
             debug_value_labels: vec![],
             log2_min_function_alignment,
             block_profile: None,
+            #[cfg(feature = "incremental-cache")]
+            record_block_emission: false,
         }
     }
 
@@ -1015,6 +1019,8 @@ impl<I: VCodeInst> VCode<I> {
 
         // Value-label ranges and the CFG info assume today's order, so leave
         // functions compiled with those alone.
+        #[cfg(feature = "incremental-cache")]
+        let had_profile = self.block_profile.is_some();
         let block_profile = self.block_profile.take().filter(|_| {
             self.debug_value_labels.is_empty() && !flags.machine_code_cfg_info()
         });
@@ -1057,7 +1063,32 @@ impl<I: VCodeInst> VCode<I> {
         };
         let mut total_bb_padding = 0;
 
+        // Capture only unpadded, ordinary x64 functions. A capped compile,
+        // debug metadata or instruction offsets require the full emitter.
+        #[cfg(feature = "incremental-cache")]
+        // Ties in a new profile must always start in the default order.
+        let record = self.record_block_emission
+            && !had_profile
+            && I::LabelUse::CAN_RECORD_BLOCKS
+            && !BOUNDED
+            && block_counters.is_some()
+            && !want_disasm
+            && !flags.machine_code_cfg_info()
+            && self.debug_value_labels.is_empty()
+            && self.debug_tags.is_empty()
+            && bb_padding.is_empty()
+            && self.num_blocks() <= 64 * 1024
+            && self.block_succs.len() <= 128 * 1024;
+        #[cfg(feature = "incremental-cache")]
+        if record {
+            buffer.start_recording(self.num_blocks());
+        }
+
         for &block in final_order.iter() {
+            #[cfg(feature = "incremental-cache")]
+            if record {
+                buffer.record_block(block.index());
+            }
             trace!("emitting block {:?}", block);
 
             // Call the new block hook for state
@@ -1141,10 +1172,18 @@ impl<I: VCodeInst> VCode<I> {
                 if want_disasm {
                     writeln!(&mut disasm, "  ; block counter {slot}").unwrap();
                 }
+                #[cfg(feature = "incremental-cache")]
+                if record {
+                    buffer.pause_recording();
+                }
                 if !I::emit_block_counter(&mut buffer, slot) {
                     return Err(CodegenError::Unsupported(
                         "block counters on this target".into(),
                     ));
+                }
+                #[cfg(feature = "incremental-cache")]
+                if record {
+                    buffer.resume_recording();
                 }
                 if BOUNDED && buffer.cur_offset() > code_limit {
                     return Err(CodegenError::CodeTooLarge);
@@ -1419,6 +1458,9 @@ impl<I: VCodeInst> VCode<I> {
             self.user_stack_maps,
         );
 
+        #[cfg(feature = "incremental-cache")]
+        let recording = buffer.take_recording();
+
         // Do any optimizations on branches at tail of buffer, as if we had
         // bound one last label.
         buffer.optimize_branches(ctrl_plane);
@@ -1459,7 +1501,24 @@ impl<I: VCodeInst> VCode<I> {
         // Store metadata about frame layout in the MachBuffer.
         buffer.set_frame_layout(self.abi.frame_slot_metadata());
 
-        let buffer=buffer.finish(&self.constants, ctrl_plane);
+        let buffer = buffer.finish(&self.constants, ctrl_plane);
+        #[cfg(feature = "incremental-cache")]
+        let buffer = if let Some(recording) = recording {
+            let mut buffer = buffer;
+            buffer.emission = crate::BlockEmission::capture(
+                recording,
+                self.entry,
+                final_order.into_vec(),
+                self.block_succ_range,
+                self.block_succs,
+                self.log2_min_function_alignment,
+                &self.constants,
+                &buffer,
+            );
+            buffer
+        } else {
+            buffer
+        };
         if BOUNDED && buffer.data().len()>code_limit as usize {return Err(CodegenError::CodeTooLarge);}
         Ok(EmitResult {
             buffer,

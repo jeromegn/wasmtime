@@ -92,6 +92,8 @@ pub mod write;
 pub use crate::entity::packed_option;
 pub use crate::machinst::block_counters::{BlockCounterInfo, BlockCounterPlan};
 pub use crate::machinst::block_layout::BlockProfile;
+#[cfg(feature = "incremental-cache")]
+pub use crate::machinst::emission::BlockEmission;
 pub use crate::machinst::buffer::{
     ExceptionContextLoc, MachCallSite, MachCallSiteItem, MachExceptionHandler, MachReloc,
     MachSrcLoc, MachTextSectionBuilder, MachTrap, OpenPatchRegion, PatchRegion, RelocTarget,
