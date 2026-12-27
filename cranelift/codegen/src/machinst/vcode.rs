@@ -1029,15 +1029,20 @@ impl<I: VCodeInst> VCode<I> {
                 self.block_succs(block)
             })
         });
+        let mut weights = None;
         if let (Some(profile), Some(plan)) = (block_profile, &block_plan) {
             let succs = |block| self.block_succs(block);
-            let order = plan
+            let layout = plan
                 .expand(profile.fingerprint(), profile.counts(), succs)
                 .and_then(|weights| {
                     crate::machinst::block_layout::order(&final_order, self.entry, &weights, succs)
+                        .map(|order| (order, weights))
                 });
-            match order {
-                Some(order) => final_order = SmallVec::from_vec(order),
+            match layout {
+                Some((order, counts)) => {
+                    final_order = SmallVec::from_vec(order);
+                    weights = Some(counts);
+                }
                 None => log::debug!("block profile does not apply; keeping the default order"),
             }
         }
@@ -1084,7 +1089,9 @@ impl<I: VCodeInst> VCode<I> {
             buffer.start_recording(self.num_blocks());
         }
 
+        let mut executed_relocs = Vec::new();
         for &block in final_order.iter() {
+            let first_reloc = buffer.relocs.len();
             #[cfg(feature = "incremental-cache")]
             if record {
                 buffer.record_block(block.index());
@@ -1430,6 +1437,16 @@ impl<I: VCodeInst> VCode<I> {
                 cur_srcloc = None;
             }
 
+            if weights
+                .as_ref()
+                .is_some_and(|weights| weights[block.index()] > 0)
+            {
+                crate::machinst::block_layout::push_executed(
+                    &mut executed_relocs,
+                    first_reloc..buffer.relocs.len(),
+                );
+            }
+
             // Insert padding, if configured, to stress the `MachBuffer`'s
             // relocation and island calculations.
             //
@@ -1509,7 +1526,8 @@ impl<I: VCodeInst> VCode<I> {
         // Store metadata about frame layout in the MachBuffer.
         buffer.set_frame_layout(self.abi.frame_slot_metadata());
 
-        let buffer = buffer.finish(&self.constants, ctrl_plane);
+        let mut buffer = buffer.finish(&self.constants, ctrl_plane);
+        buffer.executed_relocs = executed_relocs;
         #[cfg(feature = "incremental-cache")]
         let buffer = if let Some(recording) = recording {
             let mut buffer = buffer;

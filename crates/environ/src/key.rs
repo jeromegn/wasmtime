@@ -286,6 +286,23 @@ impl PartialOrd for FuncKey {
 }
 
 impl FuncKey {
+    /// Offscript: `DefinedWasmFunction(this, slot)` names no compiled body. It
+    /// is a direct call to the import whose `VMFunctionImport` lies `slot`
+    /// bytes into the caller's vmctx, bound first to a stub in the same text.
+    pub const OFFSCRIPT_IMPORT_MODULE: u32 = Self::MODULE_MASK;
+
+    /// The slot of an [`Self::OFFSCRIPT_IMPORT_MODULE`] key.
+    pub fn offscript_import_slot(&self) -> Option<u32> {
+        match self {
+            Self::DefinedWasmFunction(module, slot)
+                if module.as_u32() == Self::OFFSCRIPT_IMPORT_MODULE =>
+            {
+                Some(slot.as_u32())
+            }
+            _ => None,
+        }
+    }
+
     const KIND_BITS: u32 = 4;
     const KIND_OFFSET: u32 = 32 - Self::KIND_BITS;
     const KIND_MASK: u32 = ((1 << Self::KIND_BITS) - 1) << Self::KIND_OFFSET;

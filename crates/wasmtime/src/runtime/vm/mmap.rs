@@ -242,11 +242,15 @@ impl Mmap<UnalignedLength> {
 
     /// On Unix keep the cache record after the native image out of the
     /// mapping. Other hosts can map the file and expose only the prefix.
-    pub(crate) fn from_file_prefix(file: Arc<File>, len: usize) -> Result<Self> {
+    /// `hint` is a preferred address, or 0. Only Unix hosts look at it.
+    pub(crate) fn from_file_prefix(file: Arc<File>, len: usize, hint: usize) -> Result<Self> {
         #[cfg(all(unix, not(miri)))]
-        let sys = mmap::Mmap::from_file_prefix(&file, Some(len))?;
+        let sys = mmap::Mmap::from_file_prefix(&file, Some(len), hint)?;
         #[cfg(not(all(unix, not(miri))))]
-        let sys = mmap::Mmap::from_file(&file)?;
+        let sys = {
+            let _ = hint;
+            mmap::Mmap::from_file(&file)?
+        };
         let mmap = Mmap {
             sys,
             data: UnalignedLength { file: Some(file) },

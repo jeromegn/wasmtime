@@ -809,3 +809,493 @@ fn recorded_wide_catch_after_collection() -> Result<()> {
     run(&counted)?;
     run(&recording.unwrap().compile_layout(&wasm, &counted, None)?)
 }
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+mod import_links {
+    use super::*;
+    use wasmtime::offscript::replace_instance_module;
+
+    const RUNTIME: &str = r#"(module
+        (tag $error (export "error"))
+        (func (export "hot") (param i32) (result i32)
+            (i32.add (local.get 0) (i32.const STEP)))
+        (func (export "cold") (param i32) (result i32)
+            (i32.const -STEP))
+        (func (export "fail") (param i32) (result i32)
+            (if (i32.eq (local.get 0) (i32.const 1)) (then unreachable))
+            (if (i32.eq (local.get 0) (i32.const 2)) (then (throw $error)))
+            (local.get 0)))"#;
+
+    const UNIT: &str = r#"(module
+        (import "shared:1" "error" (tag $error))
+        (import "shared:1" "hot" (func $hot (param i32) (result i32)))
+        (import "shared:1" "cold" (func $cold (param i32) (result i32)))
+        (import "shared:1" "fail" (func $fail (param i32) (result i32)))
+        (func (export "run") (param $n i32) (param $cold i32) (result i32)
+            (local $sum i32)
+            (loop $next
+                (if (local.get $cold)
+                    (then (local.set $sum (call $cold (local.get $sum))))
+                    (else (local.set $sum (call $hot (local.get $sum)))))
+                (br_if $next (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+            (local.get $sum))
+        (func (export "tail") (param i32) (result i32)
+            (return_call $hot (local.get 0)))
+        (func (export "catch") (param i32) (result i32)
+            (block $caught
+                (return (try_table (result i32) (catch $error $caught)
+                    (call $fail (local.get 0)))))
+            (i32.const 77)))"#;
+
+    fn engine(limit: usize) -> Result<Engine> {
+        let mut config = config();
+        config
+            .compiler_inlining(Inlining::Yes)
+            .wasm_gc(true)
+            .wasm_exceptions(true)
+            .wasm_tail_call(true)
+            .offscript_link_imports("shared:", limit);
+        Engine::new(&config)
+    }
+
+    #[test]
+    fn wide_result_import_uses_the_indirect_abi() -> Result<()> {
+        let engine = engine(1 << 20)?;
+        let runtime = Module::new(
+            &engine,
+            r#"(module
+            (func (export "wide") (result i32 i32 i32 i32 i32 i32 i32 i32 i32)
+            i32.const 42 i32.const 2 i32.const 3 i32.const 4 i32.const 5
+            i32.const 6 i32.const 7 i32.const 8 i32.const 9))"#,
+        )?;
+        let wasm = wat::parse_str(
+            r#"(module
+            (import "shared:1" "wide" (func $wide (result i32 i32 i32 i32 i32 i32 i32 i32 i32)))
+            (func (export "run") (result i32)
+                call $wide drop drop drop drop drop drop drop drop))"#,
+        )?;
+        let trainer = OffscriptTrainer::new(&engine)?;
+        let (bytes, _) = trainer.precompile(&wasm, usize::MAX)?;
+        let module = unsafe { Module::deserialize(&engine, bytes)? };
+        let mut store = Store::new(&engine, ());
+        let import = Instance::new(&mut store, &runtime, &[])?
+            .get_func(&mut store, "wide")
+            .unwrap();
+        let inst = Instance::new(&mut store, &module, &[import.into()])?;
+        let run = inst.get_typed_func::<(), i32>(&mut store, "run")?;
+        assert_eq!(run.call(&mut store, ())?, 42);
+        Ok(())
+    }
+
+    fn runtime(engine: &Engine, step: i32) -> Result<Module> {
+        Module::new(engine, RUNTIME.replace("STEP", &step.to_string()))
+    }
+
+    fn start(store: &mut Store<()>, runtime: &Module, unit: &Module) -> Result<Instance> {
+        let runtime = Instance::new(&mut *store, runtime, &[])?;
+        let mut linker = Linker::new(store.engine());
+        linker.instance(&mut *store, "shared:1", runtime)?;
+        linker.instantiate(store, unit)
+    }
+
+    fn call(store: &mut Store<()>, unit: Instance, name: &str, value: i32) -> Result<i32> {
+        unit.get_typed_func::<i32, i32>(&mut *store, name)?
+            .call(store, value)
+    }
+
+    fn check(store: &mut Store<()>, unit: Instance, step: i32) -> Result<()> {
+        let run = unit.get_typed_func::<(i32, i32), i32>(&mut *store, "run")?;
+        assert_eq!(run.call(&mut *store, (100, 0))?, 100 * step);
+        assert_eq!(run.call(&mut *store, (100, 1))?, -step);
+        assert_eq!(call(store, unit, "tail", 5)?, 5 + step);
+        assert_eq!(call(store, unit, "catch", 0)?, 0);
+        assert_eq!(call(store, unit, "catch", 2)?, 77);
+        let trap = call(store, unit, "catch", 1).unwrap_err();
+        assert_eq!(trap.downcast::<Trap>()?, Trap::UnreachableCodeReached);
+        Ok(())
+    }
+
+    /// The unit laid out by a run that never takes the path to `cold`.
+    fn learn(engine: &Engine, limit: usize) -> Result<Module> {
+        let wasm = wat::parse_str(UNIT)?;
+        let trainer = OffscriptTrainer::new(engine)?;
+        let (counted, recording) = trainer.precompile(&wasm, limit)?;
+        let counted = unsafe { Module::deserialize(engine, counted)? };
+        let mut store = Store::new(engine, ());
+        let unit = start(&mut store, &runtime(engine, 1)?, &counted)?;
+        let run = unit.get_typed_func::<(i32, i32), i32>(&mut store, "run")?;
+        run.call(&mut store, (100, 0))?;
+        for _ in 0..100 {
+            call(&mut store, unit, "tail", 0)?;
+            call(&mut store, unit, "catch", 0)?;
+        }
+        let full = Module::new_with_block_layout(engine, &wasm, &counted)?;
+        if let Some(recording) = recording {
+            let replay = recording.compile_layout(&wasm, &counted, None)?;
+            assert!(full.serialize()? == replay.serialize()?);
+        }
+        Ok(full)
+    }
+
+    /// A runtime and a unit linked to it, in an engine of their own. Tests in
+    /// other threads may take the address space between the two, so this tries
+    /// again until calls reach.
+    fn linked(image: &[u8], step: i32) -> Result<(Module, Module)> {
+        for _ in 0..50 {
+            let engine = engine(1 << 20)?;
+            let shared = runtime(&engine, step)?;
+            let module = unsafe { Module::offscript_deserialize(&engine, image, &shared)? };
+            let stats = engine.offscript_import_link_stats();
+            if stats.far == 0 {
+                // `run` to `hot`, `tail` and `catch`, but not `run` to `cold`.
+                assert_eq!((stats.modules, stats.bound), (1, 3), "{stats:?}");
+                assert_eq!((stats.over_budget, stats.unmatched), (0, 0));
+                assert!(stats.private_bytes > 0);
+                return Ok((shared, module));
+            }
+        }
+        bail!("the unit was never placed near its runtime")
+    }
+
+    fn rejected<T>(result: Result<T>) {
+        let error = result.err().expect("linked to other functions");
+        let message = format!("{error:?}");
+        assert!(message.contains("this module is linked to"), "{message}");
+    }
+
+    #[test]
+    fn only_calls_that_ran_are_linked() -> Result<()> {
+        // With and without a recording to replay.
+        for recording in [0, 16 << 20] {
+            let image = learn(&engine(1 << 20)?, recording)?.serialize()?;
+            let (shared, module) = linked(&image, 3)?;
+            let engine = shared.engine().clone();
+            for _ in 0..2 {
+                let mut store = Store::new(&engine, ());
+                let unit = start(&mut store, &shared, &module)?;
+                assert!(Module::same(unit.module(&store), &module));
+                check(&mut store, unit, 3)?;
+            }
+            // No address of this process gets into an artifact.
+            assert!(module.serialize()? == image);
+            drop(module);
+            assert_eq!(engine.offscript_import_link_stats().private_bytes, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_ordinary_load_links_nothing() -> Result<()> {
+        let engine = engine(1 << 20)?;
+        let module = learn(&engine, 16 << 20)?;
+        let module = unsafe { Module::deserialize(&engine, module.serialize()?)? };
+        for step in [3, 5] {
+            let mut store = Store::new(&engine, ());
+            let unit = start(&mut store, &runtime(&engine, step)?, &module)?;
+            check(&mut store, unit, step)?;
+        }
+        assert_eq!(engine.offscript_import_link_stats(), Default::default());
+        Ok(())
+    }
+
+    #[test]
+    fn other_imports_are_rejected() -> Result<()> {
+        let image = learn(&engine(1 << 20)?, 16 << 20)?.serialize()?;
+        let (shared, module) = linked(&image, 3)?;
+        let engine = shared.engine().clone();
+        let plain = unsafe { Module::deserialize(&engine, &image)? };
+        // Equal Wasm at another address is not the same function either.
+        for step in [5, 3] {
+            let other = runtime(&engine, step)?;
+            let mut store = Store::new(&engine, ());
+            rejected(start(&mut store, &other, &module));
+            // The store is as good as before, for either module.
+            let unit = start(&mut store, &other, &plain)?;
+            check(&mut store, unit, step)?;
+            let unit = start(&mut store, &shared, &module)?;
+            check(&mut store, unit, 3)?;
+            store.gc(None)?;
+            check(&mut store, unit, 3)?;
+        }
+        // One wrong import is enough, also a host function without a
+        // trampoline and through each way to instantiate.
+        let mut store = Store::new(&engine, ());
+        let instance = Instance::new(&mut store, &shared, &[])?;
+        let host = Func::wrap(&mut store, |value: i32| value);
+        let externs = module
+            .imports()
+            .map(|import| match import.name() {
+                "hot" => host.into(),
+                name => instance.get_export(&mut store, name).unwrap(),
+            })
+            .collect::<Vec<Extern>>();
+        rejected(Instance::new(&mut store, &module, &externs));
+        let mut linker = Linker::new(&engine);
+        linker.instance(&mut store, "shared:1", instance)?;
+        linker.allow_shadowing(true);
+        linker.func_wrap("shared:1", "hot", |value: i32| value)?;
+        rejected(linker.instantiate(&mut store, &module));
+        let unit = start(&mut store, &shared, &module)?;
+        check(&mut store, unit, 3)
+    }
+
+    /// Offscript instantiates units only this way. The private constants are
+    /// imports too, but must not shift the function that a check looks at.
+    #[test]
+    fn links_are_checked_with_i32_imports() -> Result<()> {
+        let wasm = wat::parse_str(
+            r#"(module
+                (import "shared:1" "cold" (func (param i32) (result i32)))
+                (import "shared:1" "base" (global $base i32))
+                (import "shared:1" "hot" (func $hot (param i32) (result i32)))
+                (func (export "run") (param i32) (result i32)
+                    (i32.add (call $hot (local.get 0)) (global.get $base))))"#,
+        )?;
+        let start = |store: &mut Store<()>, runtime: &Module, unit: &Module| {
+            let runtime = Instance::new(&mut *store, runtime, &[])?;
+            let externs =
+                ["cold", "hot"].map(|name| runtime.get_export(&mut *store, name).unwrap());
+            Instance::offscript_new_with_i32_imports(&mut *store, unit, &externs, &[(1, 70)])
+        };
+        let image = {
+            let engine = engine(1 << 20)?;
+            let (counted, _) = OffscriptTrainer::new(&engine)?.precompile(&wasm, 16 << 20)?;
+            let counted = unsafe { Module::deserialize(&engine, counted)? };
+            let mut store = Store::new(&engine, ());
+            let unit = start(&mut store, &runtime(&engine, 1)?, &counted)?;
+            for _ in 0..100 {
+                assert_eq!(call(&mut store, unit, "run", 0)?, 71);
+            }
+            Module::new_with_block_layout(&engine, &wasm, &counted)?.serialize()?
+        };
+        for _ in 0..50 {
+            let engine = engine(1 << 20)?;
+            let shared = runtime(&engine, 3)?;
+            let module = unsafe { Module::offscript_deserialize(&engine, &image, &shared)? };
+            if engine.offscript_import_link_stats().far > 0 {
+                continue;
+            }
+            assert_eq!(engine.offscript_import_link_stats().bound, 1);
+            let mut store = Store::new(&engine, ());
+            rejected(start(&mut store, &runtime(&engine, 5)?, &module));
+            let unit = start(&mut store, &shared, &module)?;
+            assert_eq!(call(&mut store, unit, "run", 1)?, 74);
+            return Ok(());
+        }
+        bail!("the unit was never placed near its runtime")
+    }
+
+    #[test]
+    fn a_dropped_runtime_keeps_its_addresses() -> Result<()> {
+        let image = learn(&engine(1 << 20)?, 16 << 20)?.serialize()?;
+        let (shared, module) = linked(&image, 3)?;
+        let engine = shared.engine().clone();
+        drop(shared);
+        // Without the reference in `module`, one of these could be mapped
+        // where the first runtime was.
+        for _ in 0..8 {
+            let mut store = Store::new(&engine, ());
+            rejected(start(&mut store, &runtime(&engine, 5)?, &module));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_functions_that_the_runtime_defines_are_linked() -> Result<()> {
+        let engine = engine(1 << 20)?;
+        let image = learn(&engine, 16 << 20)?.serialize()?;
+        // Exports the right names, but another module's functions.
+        let reexports = Module::new(
+            &engine,
+            r#"(module
+                (import "" "hot" (func $hot (param i32) (result i32)))
+                (import "" "fail" (func $fail (param i32) (result i32)))
+                (export "hot" (func $hot))
+                (export "fail" (func $fail)))"#,
+        )?;
+        let module = unsafe { Module::offscript_deserialize(&engine, &image, &reexports)? };
+        let stats = engine.offscript_import_link_stats();
+        assert_eq!((stats.bound, stats.unmatched), (0, 3), "{stats:?}");
+        assert_eq!(stats.private_bytes, 0);
+        let mut store = Store::new(&engine, ());
+        let unit = start(&mut store, &runtime(&engine, 5)?, &module)?;
+        check(&mut store, unit, 5)?;
+
+        let other = Engine::new(&config())?;
+        let foreign = Module::new(&other, "(module)")?;
+        assert!(unsafe { Module::offscript_deserialize(&engine, &image, &foreign) }.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn without_a_budget_calls_keep_their_stubs() -> Result<()> {
+        let engine = engine(1)?;
+        let module = learn(&engine, 16 << 20)?;
+        let image = module.serialize()?;
+        let shared = runtime(&engine, 3)?;
+        let module = unsafe { Module::offscript_deserialize(&engine, &image, &shared)? };
+        let stats = engine.offscript_import_link_stats();
+        assert_eq!((stats.bound, stats.private_bytes), (0, 0));
+        assert_eq!(stats.over_budget + stats.far, 3);
+        // Nothing is linked, so any runtime will do.
+        for step in [3, 5] {
+            let mut store = Store::new(&engine, ());
+            let unit = start(&mut store, &runtime(&engine, step)?, &module)?;
+            check(&mut store, unit, step)?;
+        }
+        // The artifact also runs where the option is off.
+        let plain = {
+            let mut config = config();
+            config
+                .compiler_inlining(Inlining::Yes)
+                .wasm_gc(true)
+                .wasm_exceptions(true)
+                .wasm_tail_call(true);
+            Engine::new(&config)?
+        };
+        let shared = runtime(&plain, 4)?;
+        let module = unsafe { Module::offscript_deserialize(&plain, &image, &shared)? };
+        let mut store = Store::new(&plain, ());
+        let unit = start(&mut store, &shared, &module)?;
+        check(&mut store, unit, 4)
+    }
+
+    #[test]
+    fn a_linked_file_stays_as_it_is() -> Result<()> {
+        use std::io::{Read, Seek, Write};
+
+        let image = learn(&engine(1 << 20)?, 16 << 20)?.serialize()?;
+        let path = std::env::temp_dir().join(format!("offscript-linked-{}", std::process::id()));
+        let mut file = std::fs::File::options()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)?;
+        std::fs::remove_file(path)?;
+        file.write_all(&image)?;
+        file.write_all(&[123; 8192])?;
+
+        let mut bound = 0;
+        for _ in 0..50 {
+            let engine = engine(1 << 20)?;
+            let shared = runtime(&engine, 3)?;
+            engine.offscript_reserve_near(&shared);
+            // SAFETY: the prefix is the complete image from above, and nothing
+            // writes to the file any more.
+            let module = unsafe {
+                Module::offscript_deserialize_open_file_prefix(
+                    &engine,
+                    file.try_clone()?,
+                    image.len(),
+                    &shared,
+                )?
+            };
+            // The same file at the same time, for any runtime.
+            let plain = unsafe {
+                Module::deserialize_open_file_prefix(&engine, file.try_clone()?, image.len())?
+            };
+            for (module, step) in [(&module, 3), (&plain, 5)] {
+                let other = runtime(&engine, step)?;
+                let shared = if step == 3 { &shared } else { &other };
+                let mut store = Store::new(&engine, ());
+                let unit = start(&mut store, shared, module)?;
+                check(&mut store, unit, step)?;
+                assert!(module.serialize()? == image);
+            }
+            bound = engine.offscript_import_link_stats().bound;
+            if bound > 0 {
+                break;
+            }
+        }
+        assert_eq!(bound, 3);
+        let mut bytes = Vec::new();
+        file.rewind()?;
+        file.read_to_end(&mut bytes)?;
+        assert!(bytes[..image.len()] == image && bytes[image.len()..] == [123; 8192]);
+        Ok(())
+    }
+
+    /// A counted and a learned image of `UNIT`. The first has to be loaded
+    /// into the engine of the linked module that replaces it.
+    fn images() -> Result<(Vec<u8>, Vec<u8>)> {
+        let wasm = wat::parse_str(UNIT)?;
+        let (counted, _) = OffscriptTrainer::new(&engine(1 << 20)?)?.precompile(&wasm, 16 << 20)?;
+        let learned = learn(&engine(1 << 20)?, 16 << 20)?.serialize()?;
+        Ok((counted, learned))
+    }
+
+    #[test]
+    fn stores_can_share_a_linked_replacement() -> Result<()> {
+        let (counted, image) = images()?;
+        let (shared, module) = linked(&image, 3)?;
+        let engine = shared.engine().clone();
+        let loaded = engine.offscript_import_link_stats();
+
+        let mut workers = Vec::new();
+        for _ in 0..2 {
+            // Each worker counts in its own mapping.
+            let counted = unsafe { Module::deserialize(&engine, &counted)? };
+            let mut store = Store::new(&engine, ());
+            let unit = start(&mut store, &shared, &counted)?;
+            check(&mut store, unit, 3)?;
+            workers.push((store, unit));
+        }
+        for at in 0..2 {
+            let (store, unit) = &mut workers[at];
+            // SAFETY: both modules come from `UNIT` and this engine.
+            assert!(unsafe { replace_instance_module(&mut *store, *unit, &module)? });
+            // The other worker runs on, whether or not it was replaced yet.
+            for (store, unit) in &mut workers {
+                check(store, *unit, 3)?;
+            }
+        }
+        for (store, unit) in &workers {
+            assert!(Module::same(unit.module(store), &module));
+        }
+        assert_eq!(engine.offscript_import_link_stats(), loaded);
+
+        // The code stays registered, with its traps and its charge, while
+        // either store runs it.
+        drop(module);
+        let (mut store, unit) = workers.pop().unwrap();
+        drop(workers);
+        store.gc(None)?;
+        check(&mut store, unit, 3)?;
+        assert_eq!(engine.offscript_import_link_stats(), loaded);
+        drop(store);
+        assert_eq!(engine.offscript_import_link_stats().private_bytes, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn replacing_a_counted_module_checks_its_links() -> Result<()> {
+        let (counted, image) = images()?;
+        let (shared, module) = linked(&image, 3)?;
+        let engine = shared.engine().clone();
+        let counted = unsafe { Module::deserialize(&engine, counted)? };
+        let plain = unsafe { Module::deserialize(&engine, &image)? };
+
+        let mut store = Store::new(&engine, ());
+        let unit = start(&mut store, &shared, &counted)?;
+        check(&mut store, unit, 3)?;
+        // SAFETY: all these modules come from `UNIT` and this engine.
+        assert!(unsafe { replace_instance_module(&mut store, unit, &module)? });
+        assert!(Module::same(unit.module(&store), &module));
+        check(&mut store, unit, 3)?;
+        store.gc(None)?;
+        check(&mut store, unit, 3)?;
+
+        // Another store cannot use these links. Its instance stays as it was,
+        // and still takes the module without links.
+        let mut store = Store::new(&engine, ());
+        let unit = start(&mut store, &runtime(&engine, 5)?, &counted)?;
+        check(&mut store, unit, 5)?;
+        rejected(unsafe { replace_instance_module(&mut store, unit, &module) });
+        assert!(Module::same(unit.module(&store), &counted));
+        check(&mut store, unit, 5)?;
+        assert!(unsafe { replace_instance_module(&mut store, unit, &plain)? });
+        check(&mut store, unit, 5)?;
+        store.gc(None)?;
+        check(&mut store, unit, 5)
+    }
+}

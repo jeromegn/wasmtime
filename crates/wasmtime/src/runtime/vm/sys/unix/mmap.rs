@@ -114,11 +114,13 @@ impl Mmap {
 
     #[cfg(feature = "std")]
     pub fn from_file(file: &File) -> Result<Self> {
-        Self::from_file_prefix(file, None)
+        Self::from_file_prefix(file, None, 0)
     }
 
+    /// `hint` is where the kernel should put the mapping if that range is
+    /// free (never `MAP_FIXED`), or 0.
     #[cfg(feature = "std")]
-    pub fn from_file_prefix(file: &File, prefix: Option<usize>) -> Result<Self> {
+    pub fn from_file_prefix(file: &File, prefix: Option<usize>, hint: usize) -> Result<Self> {
         let len = file
             .metadata()
             .context("failed to get file metadata")?
@@ -130,7 +132,7 @@ impl Mmap {
         };
         let ptr = unsafe {
             rustix::mm::mmap(
-                ptr::null_mut(),
+                ptr::without_provenance_mut(hint),
                 len,
                 rustix::mm::ProtFlags::READ | rustix::mm::ProtFlags::WRITE,
                 rustix::mm::MapFlags::PRIVATE,
@@ -143,6 +145,23 @@ impl Mmap {
         let memory = SendSyncPtr::new(NonNull::new(memory).unwrap());
 
         Ok(Mmap { memory })
+    }
+
+    /// Offscript: unmaps the first `len` bytes and returns their address, or
+    /// changes nothing and returns `None`.
+    ///
+    /// # Safety
+    ///
+    /// Nothing may use that part of the mapping any more.
+    #[cfg(has_near_code)]
+    pub unsafe fn release_front(&mut self, len: HostAlignedByteCount) -> Option<usize> {
+        let start = self.memory.as_ptr().cast::<u8>();
+        let left = self.len().checked_sub(len.byte_count())?;
+        // The kernel refuses an empty range.
+        unsafe { rustix::mm::munmap(start.cast(), len.byte_count()).ok()? };
+        let rest = ptr::slice_from_raw_parts_mut(start.wrapping_add(len.byte_count()), left);
+        self.memory = SendSyncPtr::new(NonNull::new(rest).unwrap());
+        Some(start.addr())
     }
 
     pub unsafe fn make_accessible(

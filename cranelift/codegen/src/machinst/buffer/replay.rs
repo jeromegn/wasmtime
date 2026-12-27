@@ -664,11 +664,24 @@ impl<I: VCodeInst> MachBuffer<I> {
     ///
     /// Returns `None` if the recording does not fit the buffer or the order.
     /// The buffer may then have some of the code already; discard it.
+    #[cfg(test)]
     pub(crate) fn replay_blocks(
         &mut self,
         recording: &BlockRecording,
         order: &[BlockIndex],
         ctrl_plane: &mut ControlPlane,
+    ) -> Option<()> {
+        self.replay_blocks_with(recording, order, ctrl_plane, |_, _| {})
+    }
+
+    /// As `replay_blocks`, and tells `emitted` which relocations came from
+    /// each block.
+    pub(crate) fn replay_blocks_with(
+        &mut self,
+        recording: &BlockRecording,
+        order: &[BlockIndex],
+        ctrl_plane: &mut ControlPlane,
+        mut emitted: impl FnMut(BlockIndex, core::ops::Range<usize>),
     ) -> Option<()> {
         let blocks = recording.starts.len();
         if self.recorder.is_some()
@@ -694,7 +707,9 @@ impl<I: VCodeInst> MachBuffer<I> {
             labels.clear();
             let start = recording.starts[block.index()] as usize;
             let mut events = Events(recording.events.get(start..)?);
+            let first_reloc = self.inner.relocs.len();
             while self.replay_event(&mut events, blocks, &mut labels, ctrl_plane)? {}
+            emitted(*block, first_reloc..self.inner.relocs.len());
         }
         Some(())
     }

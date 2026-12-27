@@ -199,10 +199,11 @@ impl MmapVec {
     }
 
     /// Map a native image at the beginning of a file with an optional trailer.
+    /// `hint` is a preferred address, or 0.
     #[cfg(feature = "std")]
-    pub(crate) fn from_file_prefix(file: File, len: usize) -> Result<Self> {
+    pub(crate) fn from_file_prefix(file: File, len: usize, hint: usize) -> Result<Self> {
         ensure!(len != 0 && len <= isize::MAX as usize, "invalid artifact size");
-        let mmap = Mmap::from_file_prefix(Arc::new(file), len)?;
+        let mmap = Mmap::from_file_prefix(Arc::new(file), len, hint)?;
         Ok(MmapVec::new_mmap(mmap, len))
     }
 

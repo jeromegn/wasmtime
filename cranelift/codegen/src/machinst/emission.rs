@@ -246,12 +246,14 @@ impl Emission {
         use crate::BlockCounterPlan;
         use cranelift_control::ControlPlane;
 
-        let order = profile.and_then(|profile| {
+        let layout = profile.and_then(|profile| {
             let succs = |block: BlockIndex| &self.successors[self.succ_ranges.get(block.index())];
             let plan = BlockCounterPlan::new(self.entry, self.order.len(), succs);
             let weights = plan.expand(profile.fingerprint(), profile.counts(), succs)?;
-            block_layout::order(&self.order, self.entry, &weights, succs)
+            let order = block_layout::order(&self.order, self.entry, &weights, succs)?;
+            Some((order, weights))
         });
+        let (order, weights) = layout.unzip();
 
         let mut constants = VCodeConstants::with_capacity(self.ends.len());
         let mut start = 0;
@@ -265,18 +267,29 @@ impl Emission {
         buffer.set_log2_min_function_alignment(self.alignment);
         buffer.reserve_labels_for_blocks(self.order.len());
         buffer.register_constants(&constants);
-        buffer.replay_blocks(
+        let mut executed = Vec::new();
+        buffer.replay_blocks_with(
             &self.recording,
             order.as_deref().unwrap_or(&self.order),
             &mut ctrl,
+            |block, relocs| {
+                if weights
+                    .as_ref()
+                    .is_some_and(|weights| weights[block.index()] > 0)
+                {
+                    block_layout::push_executed(&mut executed, relocs);
+                }
+            },
         )?;
         buffer.optimize_branches(&mut ctrl);
         if Inst::LabelUse::HAS_REL8_BRANCHES {
             buffer.shorten_branches(&mut [], &mut []);
         }
         buffer.set_frame_layout(self.frame.clone());
+        let mut buffer = buffer.finish(&constants, &mut ctrl);
+        buffer.executed_relocs = executed;
         Some(CompiledCodeStencil(CompiledCode {
-            buffer: buffer.finish(&constants, &mut ctrl),
+            buffer,
             vcode: None,
             value_labels_ranges: Default::default(),
             bb_starts: Vec::new(),

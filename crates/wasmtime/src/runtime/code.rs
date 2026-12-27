@@ -2,6 +2,7 @@ use crate::Engine;
 use crate::Module;
 use crate::Result;
 use crate::module::ModuleRegistry;
+use crate::runtime::import_links::ImportLinks;
 use crate::vm::ModuleMemoryImageSource;
 use crate::{code_memory::CodeMemory, type_registry::TypeCollection};
 #[cfg(feature = "debug")]
@@ -288,6 +289,19 @@ impl EngineCode {
 
     pub fn text(&self) -> &[u8] {
         &self.original_code.text()
+    }
+
+    /// See [`CodeMemory::offscript_import_links`].
+    #[inline]
+    pub(crate) fn offscript_import_links(&self) -> Option<&ImportLinks> {
+        self.original_code.offscript_import_links()
+    }
+
+    /// Offscript: keeps this code mapped, so that nothing else can have its
+    /// addresses. It gives no access to the code.
+    #[cfg(has_import_links)]
+    pub(crate) fn offscript_pin(&self) -> Arc<dyn core::any::Any + Send + Sync> {
+        self.original_code.clone()
     }
 
     /// Returns the concatenated list of all data associated with this wasm

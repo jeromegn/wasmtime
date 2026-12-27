@@ -203,6 +203,15 @@ impl CompiledFunction {
             && self.breakpoint_patch_points.is_empty()
     }
 
+    /// Offscript: the relocations in blocks that ran, according to the block
+    /// profile this function was laid out by. None without a profile.
+    pub fn executed_relocations(&self) -> impl Iterator<Item = Relocation> + '_ {
+        self.buffer
+            .executed_relocs()
+            .filter(|r| !is_block_counter(r))
+            .map(|r| mach_reloc_to_reloc(r, &self.name_map))
+    }
+
     /// Returns an iterator to the function's relocation information.
     pub fn relocations(&self) -> impl Iterator<Item = Relocation> + '_ {
         self.buffer

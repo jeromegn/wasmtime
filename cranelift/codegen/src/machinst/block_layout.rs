@@ -47,6 +47,18 @@ impl BlockProfile {
     }
 }
 
+/// Add the relocations of a block that ran to the ranges of earlier ones.
+pub(crate) fn push_executed(executed: &mut Vec<Range<u32>>, relocs: Range<usize>) {
+    if relocs.is_empty() {
+        return;
+    }
+    let (start, end) = (relocs.start as u32, relocs.end as u32);
+    match executed.last_mut() {
+        Some(last) if last.end == start => last.end = end,
+        _ => executed.push(start..end),
+    }
+}
+
 /// Join blocks into chains along the heaviest edges first, so that the most
 /// frequent successor falls through wherever possible. Chains that ran come
 /// first and then those that did not, both in the order `current` has them.
@@ -182,6 +194,15 @@ mod tests {
         // A branch back to the entry must not displace it.
         assert_eq!(run(&[0, 1], &[50, 49], &[&[1], &[0]]).unwrap(), [0, 1]);
         assert_eq!(run(&[0, 1], &[1, 9], &[&[1], &[1, 1]]).unwrap(), [0, 1]);
+    }
+
+    #[test]
+    fn executed_relocations_merge() {
+        let mut executed = Vec::new();
+        for range in [0..0, 0..2, 2..3, 3..3, 5..6] {
+            push_executed(&mut executed, range);
+        }
+        assert_eq!(executed, [0..3, 5..6]);
     }
 
     #[test]

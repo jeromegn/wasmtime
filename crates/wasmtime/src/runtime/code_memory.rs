@@ -3,6 +3,9 @@
 use crate::Engine;
 use crate::error::OutOfMemory;
 use crate::prelude::*;
+use crate::runtime::import_links::ImportLinks;
+#[cfg(has_import_links)]
+use crate::runtime::import_links::{ImportLinkBudget, Plan};
 use crate::runtime::vm::MmapVec;
 use alloc::sync::Arc;
 use core::ops::Range;
@@ -58,6 +61,11 @@ pub struct CodeMemory {
     /// Offscript: the index section, and the writable pages after `text`.
     block_counter_index: Range<usize>,
     block_counters: Range<usize>,
+    /// Offscript: the section of calls that can bypass their import slot.
+    import_link_rows: Range<usize>,
+    /// Offscript: what such calls were bound to before this was published.
+    /// Declared after `mmap`, so it outlives the mapping.
+    import_links: Option<ImportLinks>,
 }
 
 impl Drop for CodeMemory {
@@ -171,6 +179,7 @@ impl CodeMemory {
         let mut wasm_bytecode = 0..0;
         let mut wasm_bytecode_ends = 0..0;
         let mut block_counter_index = 0..0;
+        let mut import_link_rows = 0..0;
         for section_header in sections.iter() {
             let data = section_header
                 .data(endian, mmap_data)
@@ -238,6 +247,7 @@ impl CodeMemory {
                 obj::ELF_WASMTIME_WASM_BYTECODE => wasm_bytecode = range,
                 obj::ELF_WASMTIME_WASM_BYTECODE_ENDS => wasm_bytecode_ends = range,
                 obj::ELF_WASMTIME_BLOCK_COUNTERS => block_counter_index = range,
+                obj::ELF_WASMTIME_IMPORT_LINKS => import_link_rows = range,
 
                 #[cfg(feature = "debug-builtins")]
                 ".debug_info" => has_native_debug_info = true,
@@ -286,6 +296,8 @@ impl CodeMemory {
 
         Ok(Self {
             mmap,
+            import_link_rows,
+            import_links: None,
             #[cfg(has_host_compiler_backend)]
             unwind_registration: None,
             #[cfg(feature = "debug-builtins")]
@@ -382,6 +394,9 @@ impl CodeMemory {
 
     /// Copies the image as it was compiled. Use this to store it: block
     /// counters change while code runs, and are zero in every artifact.
+    ///
+    /// Calls linked to another module are also restored: their distances mean
+    /// nothing in another image or process.
     pub fn pristine_image(&self) -> Result<Vec<u8>, OutOfMemory> {
         let counters = &self.block_counters;
         let len = self.mmap.len();
@@ -392,7 +407,94 @@ impl CodeMemory {
         image.extend_from_slice(self.section(&(0..counters.start)));
         image.resize(counters.end, 0);
         image.extend_from_slice(self.section(&(counters.end..len)));
+        if self.import_links.is_some() {
+            for (site, stub, _) in self.import_link_rows() {
+                let at = self.text.start + site;
+                image[at..at + 4].copy_from_slice(&stub_distance(site, stub));
+            }
+        }
         Ok(image)
+    }
+
+    /// Each call that can bypass its import slot: the text offsets of its
+    /// distance field and of its stub, and the vmctx offset of the slot.
+    fn import_link_rows(&self) -> impl Iterator<Item = (usize, usize, u32)> + '_ {
+        let rows = self.section(&self.import_link_rows).chunks_exact(12);
+        rows.map(|row| {
+            let word = |i: usize| u32::from_le_bytes(row[i..i + 4].try_into().unwrap());
+            (word(0) as usize, word(4) as usize, word(8))
+        })
+    }
+
+    /// Offscript: the functions that calls in this image go straight to. `None`
+    /// if all go through the import slots, so that it suits any instance.
+    #[inline]
+    pub(crate) fn offscript_import_links(&self) -> Option<&ImportLinks> {
+        self.import_links.as_ref()
+    }
+
+    /// Offscript: whether `offscript_link_imports` may be used. Counting code is
+    /// about to be replaced, and an engine for debugging runs private copies.
+    #[cfg(has_import_links)]
+    pub(crate) fn offscript_can_link(&self, engine: &Engine) -> bool {
+        !self.published
+            && self.import_links.is_none()
+            && !self.import_link_rows.is_empty()
+            && self.block_counter_index.is_empty()
+            && self.needs_executable
+            && self.custom_code_memory.is_none()
+            && !engine.tunables().debug_guest
+            && self.mmap.supports_virtual_memory()
+    }
+
+    /// Offscript: let calls that have a row in the image go straight to
+    /// `callees`, the code address of each function import where it is known.
+    /// `first_slot` is the vmctx offset of the first import, and `pin` keeps
+    /// the code at those addresses mapped.
+    ///
+    /// Requires `offscript_can_link`. The image is not executable yet and
+    /// nothing else has seen it, so these are ordinary writes. If this fails,
+    /// discard the image.
+    #[cfg(has_import_links)]
+    pub(crate) fn offscript_link_imports(
+        &mut self,
+        budget: &Arc<ImportLinkBudget>,
+        first_slot: u32,
+        callees: &[Option<usize>],
+        pin: Arc<dyn core::any::Any + Send + Sync>,
+    ) -> Result<Plan> {
+        assert!(!self.published && self.import_links.is_none());
+        let len = self.text.len();
+        let stride = core::mem::size_of::<crate::runtime::vm::VMFunctionImport>() as u32;
+        let mut rows = Vec::new();
+        for (site, stub, slot) in self.import_link_rows() {
+            let offset = slot.wrapping_sub(first_slot);
+            let import = offset / stride;
+            ensure!(
+                site + 4 <= len
+                    && stub < len
+                    && slot >= first_slot
+                    && offset % stride == 0
+                    && (import as usize) < callees.len(),
+                "malformed import link"
+            );
+            rows.push((site, stub, import));
+        }
+        let page = crate::runtime::vm::host_page_size();
+        let base = self.text().as_ptr().addr();
+        let mut plan = Plan::new(&rows, base, page, callees, budget);
+        // From here on dropping the image also returns the charge.
+        self.import_links = plan.take_links(page, budget, pin);
+        if plan.writes.is_empty() {
+            return Ok(plan);
+        }
+        let text = self.text_mut();
+        for &(site, stub, distance) in &plan.writes {
+            let field = &mut text[site..site + 4];
+            ensure!(*field == stub_distance(site, stub), "malformed import link");
+            field.copy_from_slice(&distance.to_le_bytes());
+        }
+        Ok(plan)
     }
 
     /// Offscript: the live block counters, if this code has any.
@@ -792,6 +894,10 @@ impl CodeMemory {
             self.block_counters.is_empty(),
             "code with block counters cannot be copied for debugging"
         );
+        ensure!(
+            self.import_links.is_none(),
+            "linked code cannot be copied for debugging"
+        );
         let mmap = self.mmap.deep_clone()?;
         let copy = Self::new(engine, mmap)?;
         use core::sync::atomic::Ordering::Relaxed;
@@ -815,6 +921,12 @@ impl CodeMemory {
             )
         }
     }
+}
+
+/// The distance field at `site` of a call to the stub at `stub`, both offsets
+/// in the text. The field ends the instruction.
+fn stub_distance(site: usize, stub: usize) -> [u8; 4] {
+    (stub as i32).wrapping_sub(site as i32 + 4).to_le_bytes()
 }
 
 /// The pages of block counters at the end of `text`, once it is certain that

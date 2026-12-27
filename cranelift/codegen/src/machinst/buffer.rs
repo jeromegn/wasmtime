@@ -519,6 +519,11 @@ pub struct MachBufferFinalized {
     #[cfg(feature = "incremental-cache")]
     #[serde(skip)]
     pub(crate) emission: Option<crate::BlockEmission>,
+    /// Offscript: indices of the relocations in blocks that the applied block
+    /// profile saw running, ascending. Empty without one. Functions with a
+    /// profile bypass the native cache, so this never has to be stored.
+    #[cfg_attr(feature = "enable-serde", serde(skip))]
+    pub(crate) executed_relocs: Vec<Range<u32>>,
     /// The raw data and finalization-invariant metadata attached to it.
     pub(crate) inner: Box<MachBufferInner>,
     /// The means by which to NOP out patchable call sites.
@@ -1927,6 +1932,7 @@ impl<I: VCodeInst> MachBuffer<I> {
         MachBufferFinalized {
             inner: self.inner,
             nop_units: I::gen_nop_units(),
+            executed_relocs: Vec::new(),
             #[cfg(feature = "incremental-cache")]
             emission: None,
         }
@@ -2235,6 +2241,14 @@ impl MachBufferFinalized {
     /// Get the list of external relocations for this code.
     pub fn relocs(&self) -> &[MachReloc] {
         &self.relocs[..]
+    }
+
+    /// Offscript: which of [`Self::relocs`] are in blocks that ran, according
+    /// to the block profile this code was laid out by.
+    pub fn executed_relocs(&self) -> impl Iterator<Item = &MachReloc> {
+        self.executed_relocs
+            .iter()
+            .flat_map(move |range| &self.relocs[range.start as usize..range.end as usize])
     }
 
     /// Get the list of trap records for this code.

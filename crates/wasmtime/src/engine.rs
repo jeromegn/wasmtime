@@ -84,8 +84,14 @@ struct EngineInner {
     profiler: Box<dyn crate::profiling_agent::ProfilingAgent>,
     #[cfg(feature = "runtime")]
     signatures: TypeRegistry,
+    /// Offscript: see `Config::offscript_link_imports`.
+    #[cfg(feature = "runtime")]
+    import_links: Arc<crate::runtime::import_links::ImportLinkBudget>,
     #[cfg(all(feature = "runtime", target_has_atomic = "64"))]
     epoch: AtomicU64,
+    /// Offscript: see `Engine::offscript_reserve_near`.
+    #[cfg(has_near_code)]
+    near_code: crate::runtime::vm::near_code::NearCode,
 
     /// One-time check of whether the compiler's settings, if present, are
     /// compatible with the native host.
@@ -222,8 +228,16 @@ impl Engine {
                 profiler: config.build_profiler()?,
                 #[cfg(feature = "runtime")]
                 signatures: TypeRegistry::new(),
+                #[cfg(feature = "runtime")]
+                import_links: try_new::<Arc<_>>(
+                    crate::runtime::import_links::ImportLinkBudget::new(
+                        config.import_links.as_ref().map_or(0, |(_, limit)| *limit),
+                    ),
+                )?,
                 #[cfg(all(feature = "runtime", target_has_atomic = "64"))]
                 epoch: AtomicU64::new(0),
+                #[cfg(has_near_code)]
+                near_code: Default::default(),
                 compatible_with_native_host: Default::default(),
                 config,
                 tunables,
@@ -807,6 +821,25 @@ impl Engine {
         self.inner.quick_compiler.is_some()
     }
 
+    /// Offscript: whether `Config::offscript_link_imports` is on. Artifacts
+    /// with a block layout differ by it.
+    pub fn offscript_links_imports(&self) -> bool {
+        self.config().import_links.is_some()
+    }
+
+    /// Offscript: what `Config::offscript_link_imports` has done so far.
+    #[cfg(feature = "runtime")]
+    pub fn offscript_import_link_stats(&self) -> crate::OffscriptImportLinkStats {
+        self.inner.import_links.stats()
+    }
+
+    #[cfg(all(feature = "runtime", has_import_links))]
+    pub(crate) fn import_link_budget(
+        &self,
+    ) -> &Arc<crate::runtime::import_links::ImportLinkBudget> {
+        &self.inner.import_links
+    }
+
     /// Offscript: whether this engine can load and run modules compiled for its
     /// target with the Cranelift setting `enable_block_counters`. Check this
     /// before compiling one: on other targets that fails, and only after
@@ -1070,7 +1103,7 @@ impl Engine {
     /// Returns the required alignment for a code image, if we
     /// allocate in a way that is not a system `mmap()` that naturally
     /// aligns it.
-    fn required_code_alignment(&self) -> usize {
+    pub(crate) fn required_code_alignment(&self) -> usize {
         self.custom_code_memory()
             .map(|c| c.required_alignment())
             .unwrap_or(1)
@@ -1134,18 +1167,62 @@ impl Engine {
         )
     }
 
+    /// Offscript: asks the kernel to keep modules that this engine later loads
+    /// with `Module::deserialize_open_file_prefix`, or its variant that links
+    /// calls, within a direct call's reach of `module`, normally the runtime
+    /// that they all import. Call it right after loading `module`, while there
+    /// is still room beside it.
+    ///
+    /// Returns whether it reserved address space for this. Only the first call
+    /// on an engine does anything. This is only a preference: once the space
+    /// runs out, or if another thread takes a piece of it, a module goes
+    /// wherever the kernel puts it. Hosts other than x86-64 Linux ignore it.
+    pub fn offscript_reserve_near(&self, module: &crate::Module) -> bool {
+        #[cfg(has_near_code)]
+        {
+            let text = module.text().as_ptr_range();
+            return self.inner.near_code.reserve(text.start.addr()..text.end.addr());
+        }
+        #[cfg(not(has_near_code))]
+        {
+            let _ = module;
+            return false;
+        }
+    }
+
+    /// Where to map a module file of `len` bytes, or 0 for anywhere.
+    #[cfg(feature = "std")]
+    pub(crate) fn near_code_hint(&self, len: usize) -> usize {
+        #[cfg(has_near_code)]
+        return self.inner.near_code.take(len);
+        #[cfg(not(has_near_code))]
+        {
+            let _ = len;
+            return 0;
+        }
+    }
+
     pub(crate) fn load_code(
         &self,
         mmap: crate::runtime::vm::MmapVec,
         expected: ObjectKind,
     ) -> Result<Arc<crate::CodeMemory>> {
+        let mut code = self.load_unpublished(mmap, expected)?;
+        code.publish()?;
+        Ok(try_new(code)?)
+    }
+
+    /// Everything of `load_code` that comes before the image is executable.
+    pub(crate) fn load_unpublished(
+        &self,
+        mmap: crate::runtime::vm::MmapVec,
+        expected: ObjectKind,
+    ) -> Result<crate::CodeMemory> {
         self.check_compatible_with_native_host()
             .context("compilation settings are not compatible with the native host")?;
 
         serialization::check_compatible(self, &mmap, expected)?;
-        let mut code = crate::CodeMemory::new(self, mmap)?;
-        code.publish()?;
-        Ok(try_new(code)?)
+        crate::CodeMemory::new(self, mmap)
     }
 
     /// Unload process-related trap/signal handlers and destroy this engine.

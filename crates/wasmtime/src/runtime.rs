@@ -46,6 +46,7 @@ pub(crate) mod externals;
 #[cfg(feature = "async")]
 pub(crate) mod fiber;
 pub(crate) mod gc;
+pub(crate) mod import_links;
 pub(crate) mod instance;
 pub(crate) mod instantiate;
 pub(crate) mod limits;
@@ -103,12 +104,13 @@ pub use exception::*;
 pub use externals::*;
 pub use func::*;
 pub use gc::*;
+pub use import_links::OffscriptImportLinkStats;
 pub use instance::{ExportKey, Instance, InstancePre};
 pub use instantiate::CompiledModule;
 pub use limits::*;
 pub use linker::*;
 pub use memory::*;
-pub use module::{Module, ModuleExport, ModuleFunction};
+pub use module::{Module, ModuleExport, ModuleFunction, OffscriptWeakModule};
 pub use resources::*;
 #[cfg(all(feature = "async", feature = "call-hook"))]
 pub use store::CallHookHandler;

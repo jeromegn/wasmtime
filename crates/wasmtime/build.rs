@@ -44,10 +44,23 @@ fn main() {
     let has_custom_sync = !cfg!(feature = "std")
         && cfg!(feature = "custom-sync-primitives")
         && cfg!(feature = "runtime");
+    // Offscript: Linux honors a free address hint without `MAP_FIXED`, and only
+    // x86-64 calls reach far enough for `runtime/vm/near_code.rs` to matter.
+    let has_near_code = cfg!(feature = "runtime")
+        && cfg!(feature = "std")
+        && cfg_is("target_os", "linux")
+        && target_arch == "x86_64"
+        && !miri;
+    // Offscript: the stubs of `runtime/import_links.rs` are x86-64 code, and
+    // linking past them needs memory that Wasmtime protects itself.
+    let has_import_links =
+        cfg!(feature = "std") && has_virtual_memory && unix && target_arch == "x86_64";
     let has_custom_fiber = !has_builtin_stackswitch && cfg!(feature = "custom-fiber");
 
     custom_cfg("has_native_signals", has_native_signals);
     custom_cfg("has_virtual_memory", has_virtual_memory);
+    custom_cfg("has_near_code", has_near_code);
+    custom_cfg("has_import_links", has_import_links);
     custom_cfg("has_custom_fiber", has_custom_fiber);
     custom_cfg("has_custom_sync", has_custom_sync);
     custom_cfg("has_host_compiler_backend", has_host_compiler_backend);

@@ -1,4 +1,5 @@
 use crate::prelude::*;
+use crate::runtime::import_links::ImportLinks;
 #[cfg(feature = "std")]
 use crate::runtime::vm::open_file_for_mmap;
 use crate::runtime::vm::{CompiledModuleId, MmapVec, ModuleMemoryImages, VMWasmCallFunction};
@@ -556,9 +557,94 @@ impl Module {
         file: File,
         len: usize,
     ) -> Result<Module> {
-        let image = MmapVec::from_file_prefix(file, len)?;
+        let image = MmapVec::from_file_prefix(file, len, engine.near_code_hint(len))?;
         let code = engine.load_code(image, ObjectKind::Module)?;
         Module::from_parts(engine, code, None)
+    }
+
+    /// Offscript: as [`Module::deserialize_open_file_prefix`], but calls that
+    /// ran while the module was measured go straight to `runtime` instead of
+    /// through a pointer, as far as
+    /// [`Config::offscript_link_imports`](crate::Config::offscript_link_imports)
+    /// allows.
+    ///
+    /// An import with the configured prefix is linked to the function that
+    /// `runtime` exports under the import's field name. The import's module name
+    /// is not compared with anything else. `runtime` must define the function
+    /// itself. All other calls keep going through their import slots: those to
+    /// other imports, beyond a direct call's reach of 2 GiB, or over the budget.
+    /// Without any linked call this is an ordinary module. That includes hosts
+    /// and engines that do not support linking.
+    ///
+    /// Calls are linked before the code becomes executable, and it never changes
+    /// afterwards. The file is not written. [`Module::serialize`] gives the
+    /// portable artifact without links.
+    ///
+    /// A module with linked calls only runs in instances that import those very
+    /// functions, that is, from an instance of `runtime` or a clone of it.
+    /// Another `Module` made from the same Wasm or artifact does not count.
+    /// Instantiation and
+    /// [`replace_instance_module`](crate::offscript::replace_instance_module)
+    /// fail otherwise. They change neither this module nor, for that reason, the
+    /// store; load the artifact with `deserialize_open_file_prefix` for such a
+    /// store. The module keeps the code of `runtime` mapped.
+    ///
+    /// # Errors
+    ///
+    /// Besides the errors of `deserialize_open_file_prefix`, fails if `runtime`
+    /// belongs to another engine, or if the system refuses to execute a private
+    /// page of a file that was written to. The ordinary load may still work then.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Module::deserialize_open_file_prefix`]. A wrong `runtime` is
+    /// not a safety problem.
+    #[cfg(feature = "std")]
+    pub unsafe fn offscript_deserialize_open_file_prefix(
+        engine: &Engine,
+        file: File,
+        len: usize,
+        runtime: &Module,
+    ) -> Result<Module> {
+        let image = MmapVec::from_file_prefix(file, len, engine.near_code_hint(len))?;
+        Module::offscript_load_linked(engine, image, runtime)
+    }
+
+    /// Offscript: [`Module::offscript_deserialize_open_file_prefix`] for an
+    /// artifact in memory, which is copied as by [`Module::deserialize`].
+    ///
+    /// The copy is private memory in any case, but its linked pages are charged
+    /// to the same budget. `Engine::offscript_reserve_near` does not place it.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Module::deserialize`].
+    pub unsafe fn offscript_deserialize(
+        engine: &Engine,
+        bytes: impl AsRef<[u8]>,
+        runtime: &Module,
+    ) -> Result<Module> {
+        let image =
+            MmapVec::from_slice_with_alignment(bytes.as_ref(), engine.required_code_alignment())?;
+        Module::offscript_load_linked(engine, image, runtime)
+    }
+
+    fn offscript_load_linked(engine: &Engine, image: MmapVec, runtime: &Module) -> Result<Module> {
+        ensure!(
+            Engine::same(engine, runtime.engine()),
+            "runtime module from another engine"
+        );
+        let mut code = engine.load_unpublished(image, ObjectKind::Module)?;
+        let parts: (CompiledModuleInfo, CompiledFunctionsTable, ModuleTypes) =
+            postcard::from_bytes(code.wasmtime_info())?;
+        #[cfg(has_import_links)]
+        let plan = crate::runtime::import_links::link(engine, &mut code, &parts.0.module, runtime)?;
+        code.publish()?;
+        #[cfg(has_import_links)]
+        if let Some(plan) = plan {
+            engine.import_link_budget().record(&plan);
+        }
+        Module::from_parts(engine, try_new(code)?, Some(parts))
     }
 
     /// Entrypoint for creating a `Module` for all above functions, both
@@ -1280,6 +1366,14 @@ impl Module {
         })
     }
 
+    /// Offscript: what the import slots of every instance of this module must
+    /// hold, because calls bypass them. Check it before a store takes the
+    /// module.
+    #[inline]
+    pub(crate) fn offscript_import_links(&self) -> Option<&ImportLinks> {
+        self.engine_code().offscript_import_links()
+    }
+
     pub(crate) fn id(&self) -> CompiledModuleId {
         self.inner.module.unique_id()
     }
@@ -1371,8 +1465,43 @@ impl Module {
         Arc::ptr_eq(&a.inner, &b.inner)
     }
 
+    /// Offscript: a reference that keeps neither this module's code nor its
+    /// engine alive.
+    pub fn offscript_weak(&self) -> OffscriptWeakModule {
+        OffscriptWeakModule {
+            inner: Arc::downgrade(&self.inner),
+        }
+    }
+
     pub(crate) fn index(&self) -> &Arc<CompiledFunctionsTable> {
         &self.inner.module.index()
+    }
+}
+
+/// Offscript: a weak reference to a [`Module`], from
+/// [`Module::offscript_weak`]. It retains only the module's own allocation,
+/// whose contents are dropped with the last [`Module`].
+#[derive(Clone)]
+pub struct OffscriptWeakModule {
+    inner: alloc::sync::Weak<ModuleInner>,
+}
+
+impl OffscriptWeakModule {
+    /// The module, or `None` once its last strong reference is gone. The
+    /// result can itself become the last one, and then dropping it unmaps code.
+    pub fn upgrade(&self) -> Option<Module> {
+        self.inner.upgrade().map(|inner| Module { inner })
+    }
+
+    /// Whether `upgrade` can only return `None` from now on.
+    pub fn is_expired(&self) -> bool {
+        self.inner.strong_count() == 0
+    }
+
+    /// As [`Module::same`], also for modules that are gone: their identity is
+    /// not reused while a weak reference exists.
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        self.inner.ptr_eq(&other.inner)
     }
 }
 
@@ -1483,5 +1612,34 @@ mod tests {
         let len = image_range.end.addr() - image_range.start.addr();
         // Length may be strictly greater if it becomes page-aligned.
         assert!(len >= bytes.len());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn weak_module_keeps_nothing_alive() {
+        fn shareable<T: Send + Sync>(_: &T) {}
+
+        let engine = Engine::default();
+        let module = Module::new(&engine, "(module (func))").unwrap();
+        let other = Module::new(&engine, "(module (func))").unwrap();
+        let weak = module.offscript_weak();
+        shareable(&weak);
+        assert!(weak.ptr_eq(&module.clone().offscript_weak()));
+        assert!(!weak.ptr_eq(&other.offscript_weak()));
+
+        let upgraded = weak.upgrade().unwrap();
+        assert!(Module::same(&upgraded, &module));
+        drop(module);
+        assert!(!weak.is_expired());
+        drop(upgraded);
+        assert!(weak.is_expired() && weak.upgrade().is_none());
+        assert!(weak.ptr_eq(&weak.clone()));
+
+        let weak = other.offscript_weak();
+        let engine_weak = engine.weak();
+        drop(engine);
+        assert!(engine_weak.upgrade().is_some());
+        drop(other);
+        assert!(weak.is_expired() && engine_weak.upgrade().is_none());
     }
 }

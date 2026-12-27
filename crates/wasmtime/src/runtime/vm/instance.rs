@@ -542,6 +542,15 @@ impl Instance {
         old
     }
 
+    /// Offscript: the code address in the slot of this function import.
+    #[cfg(feature = "gc")]
+    pub(crate) fn offscript_import_code(&self, import: u32) -> usize {
+        self.imported_function(FuncIndex::from_u32(import))
+            .wasm_call
+            .as_ptr()
+            .addr()
+    }
+
     pub(crate) fn offscript_allocation_bytes(&self) -> usize {
         Self::alloc_layout(self.runtime_info.offsets()).size()
     }

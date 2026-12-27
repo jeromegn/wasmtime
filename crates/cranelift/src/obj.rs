@@ -279,6 +279,19 @@ impl<'a> ModuleTextBuilder<'a> {
         Ok(())
     }
 
+    /// Offscript: append `jmp qword ptr [rsi + slot]` and return its offset.
+    ///
+    /// `rsi` holds the caller's vmctx in the Wasm calling convention. The
+    /// caller is always code of this module, so this reads the module's own
+    /// import slot. It changes no register, stack or flag. The return address
+    /// on the stack stays the caller's, which keys its stack map and handlers.
+    pub fn append_import_stub(&mut self, slot: u32) -> u32 {
+        let [a, b, c, d] = i32::try_from(slot).unwrap().to_le_bytes();
+        let code = [0xff, 0xa6, a, b, c, d, 0xcc, 0xcc];
+        let offset = self.text.append(true, &code, 8, &mut self.ctrl_plane);
+        u32::try_from(offset).unwrap()
+    }
+
     /// Forces "veneers" to be used for inter-function calls in the text
     /// section which means that in-bounds optimized addresses are never used.
     ///

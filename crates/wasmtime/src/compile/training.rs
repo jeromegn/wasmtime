@@ -94,6 +94,15 @@ impl OffscriptTrainer {
                 Architecture::X86_64 | Architecture::X86_64h | Architecture::Aarch64(_)
             )
         {
+            // The layout made from these counts will call imports directly.
+            // Compile alike here, or inlining could choose another graph.
+            if self.counting.offscript_links_imports() {
+                builder.block_profiles = Some(Arc::new(BlockProfiles::new(core::iter::empty::<(
+                    DefinedFuncIndex,
+                    u64,
+                    Vec<u32>,
+                )>())));
+            }
             return Ok((finish(&builder)?, None));
         }
         let templates = Arc::new(BlockTemplates::new(available));

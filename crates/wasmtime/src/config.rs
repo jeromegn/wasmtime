@@ -196,6 +196,7 @@ pub struct Config {
     pub(crate) wmemcheck: bool,
     pub(crate) host_entries_for_exports_only: bool,
     pub(crate) accept_block_counters: bool,
+    pub(crate) import_links: Option<(Arc<str>, usize)>,
     pub(crate) quick_compiler: Option<(OptLevel, RegallocAlgorithm)>,
     #[cfg(feature = "coredump")]
     pub(crate) coredump_on_trap: bool,
@@ -312,6 +313,7 @@ impl Config {
             wmemcheck: false,
             host_entries_for_exports_only: false,
             accept_block_counters: false,
+            import_links: None,
             quick_compiler: None,
             #[cfg(feature = "coredump")]
             coredump_on_trap: false,
@@ -2319,6 +2321,31 @@ impl Config {
     /// not part of the engine's compatibility hash. The default is `false`.
     pub fn offscript_accept_block_counters(&mut self, accept: bool) -> &mut Self {
         self.accept_block_counters = accept;
+        self
+    }
+
+    /// Offscript: compile modules with a block layout
+    /// ([`CodeBuilder::offscript_block_layout`](crate::CodeBuilder::offscript_block_layout))
+    /// so that they can call imported functions directly instead of through a
+    /// pointer.
+    ///
+    /// This covers imports whose module name starts with `prefix`, which
+    /// should name functions of one long-lived module that stores share. By
+    /// itself it links nothing: every load gives a module that calls through
+    /// its import slots and suits any store. Only
+    /// `Module::offscript_deserialize_open_file_prefix` and
+    /// `Module::offscript_deserialize` link the calls that ran while the module
+    /// was measured, to a runtime module that the caller names.
+    ///
+    /// Linking makes code pages private to the process. `limit` bounds those
+    /// pages, in bytes, over all living modules of the engine, and zero turns
+    /// this off, which is the default. Only x86-64 Unix has an effect.
+    ///
+    /// Artifacts compiled either way are correct in any engine and never
+    /// contain a linked address, so this is not part of the compatibility
+    /// hash. An embedder that compares both must keep them apart itself.
+    pub fn offscript_link_imports(&mut self, prefix: &str, limit: usize) -> &mut Self {
+        self.import_links = (limit > 0).then(|| (prefix.into(), limit));
         self
     }
 

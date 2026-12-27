@@ -46,7 +46,7 @@ use wasmtime_environ::{
     Abi, AddressMapSection, BlockReuse, BuiltinFunctionIndex, CacheStore, CompileError, CompiledFunctionBody,
     DefinedFuncIndex, FlagValue, FrameInstPos, FrameStackShape, FrameStateSlotBuilder,
     FrameTableBuilder, FuncKey, FunctionBodyData, FunctionLoc, GetPtrSize, HostCall,
-    InliningCompiler, ModulePC, ModuleStartup, ModuleTranslation, ModuleTypesBuilder, PtrSize,
+    InliningCompiler, KnownFunc, ModulePC, ModuleStartup, ModuleTranslation, ModuleTypesBuilder, PtrSize,
     StackMapSection, StaticModuleIndex, TrapEncodingBuilder, TrapSentinel, TripleExt, Tunables,
     WasmFuncType, WasmValType, prelude::*,
 };
@@ -1112,8 +1112,28 @@ impl wasmtime_environ::Compiler for Compiler {
             funcs.iter().map(|(sym, _, _)| sym).collect::<Vec<_>>()
         );
 
-        let mut builder =
-            ModuleTextBuilder::new(obj, self, self.isa.text_section_builder(funcs.len()));
+        // Offscript: one stub for each import that is called directly, labeled
+        // after all the functions.
+        let mut stubs = std::collections::BTreeMap::<u32, usize>::new();
+        for (_, _, func) in funcs {
+            let func = func.downcast_ref::<CompiledFunction>().unwrap();
+            for r in func.relocations() {
+                if let Some(slot) = r.reloc_target.offscript_import_slot() {
+                    stubs.insert(slot, 0);
+                }
+            }
+        }
+        for (i, label) in stubs.values_mut().enumerate() {
+            *label = funcs.len() + i;
+        }
+        // The calls that ran: where their distance is, and the import's slot.
+        let mut link_sites: Vec<(u32, u32)> = Vec::new();
+
+        let mut builder = ModuleTextBuilder::new(
+            obj,
+            self,
+            self.isa.text_section_builder(funcs.len() + stubs.len()),
+        );
         if self.linkopts.force_jump_veneers {
             builder.force_veneers();
         }
@@ -1151,7 +1171,19 @@ impl wasmtime_environ::Compiler for Compiler {
 
         let mut ret = Vec::with_capacity(funcs.len());
         for (i, (sym, key, func)) in funcs.iter().enumerate() {
-            let (sym_id, range) = builder.append_func(&sym, func, |idx| resolve_reloc(i, idx));
+            let (sym_id, range) =
+                builder.append_func(&sym, func, |key| match key.offscript_import_slot() {
+                    Some(slot) => stubs[&slot],
+                    None => resolve_reloc(i, key),
+                });
+            if !stubs.is_empty() {
+                for r in func.executed_relocations() {
+                    if let Some(slot) = r.reloc_target.offscript_import_slot() {
+                        let site = u32::try_from(range.start).unwrap() + r.offset;
+                        link_sites.push((site, slot));
+                    }
+                }
+            }
             log::trace!("symbol id {sym_id:?} = {sym:?}");
             builder.append_block_counters(*key, range.start, func)?;
 
@@ -1209,6 +1241,13 @@ impl wasmtime_environ::Compiler for Compiler {
         // together for breakpoint metadata indexed by that PC.
         breakpoint_table.sort_by_key(|(wasm_pc, _text_range)| *wasm_pc);
 
+        // In the order of their labels.
+        let wasm_call = u32::from(self.isa.pointer_bytes().vm_function_import().wasm_call());
+        let stub_offsets: HashMap<u32, u32> = stubs
+            .keys()
+            .map(|&slot| (slot, builder.append_import_stub(slot + wasm_call)))
+            .collect();
+
         let mut native_len = 0;
         builder.finish(|text| {
             native_len = text.len();
@@ -1242,6 +1281,20 @@ impl wasmtime_environ::Compiler for Compiler {
         }
         stack_maps.append_to(obj);
         traps.append_to(obj);
+        if !link_sites.is_empty() {
+            let section = obj.add_section(
+                obj.segment_name(StandardSegment::Data).to_vec(),
+                wasmtime_environ::obj::ELF_WASMTIME_IMPORT_LINKS.as_bytes().to_vec(),
+                SectionKind::ReadOnlyData,
+            );
+            let mut data = Vec::with_capacity(link_sites.len() * 12);
+            for (site, slot) in link_sites {
+                for word in [site, stub_offsets[&slot], slot] {
+                    data.extend_from_slice(&word.to_le_bytes());
+                }
+            }
+            obj.set_section_data(section, data, 4);
+        }
 
         let exception_section = obj.add_section(
             obj.segment_name(StandardSegment::Data).to_vec(),
@@ -1430,10 +1483,22 @@ fn loop_first_order(
     threshold: u32,
 ) -> Option<Vec<std::collections::HashSet<ir::Inst>>> {
     fn direct_call(func: &ir::Function, inst: ir::Inst) -> bool {
-        matches!(
-            func.dfg.insts[inst],
-            ir::InstructionData::Call { .. } | ir::InstructionData::TryCall { .. }
-        )
+        let (ir::InstructionData::Call { func_ref, .. }
+        | ir::InstructionData::TryCall { func_ref, .. }) = func.dfg.insts[inst]
+        else {
+            return false;
+        };
+        // A call to an import's stub can never be inlined. Counting it would
+        // change which calls are, compared with an indirect import call.
+        match func.dfg.ext_funcs[func_ref].name {
+            ir::ExternalName::User(name) => {
+                let name = &func.params.user_named_funcs()[name];
+                FuncKey::from_raw_parts(name.namespace, name.index)
+                    .offscript_import_slot()
+                    .is_none()
+            }
+            _ => true,
+        }
     }
     if !loop_first_inlining() {
         return None;
@@ -1521,8 +1586,14 @@ impl InliningCompiler for Compiler {
                 let func = wasmtime_environ::FuncIndex::from_u32(function_index);
                 if let Some(def) = translation.module.defined_func_index(func) {
                     calls.insert(FuncKey::DefinedWasmFunction(module, def));
-                } else if translation.known_imported_functions[func].is_some() {
-                    return None;
+                } else {
+                    // Offscript: a direct call to an import's stub names no
+                    // body either.
+                    match &translation.known_imported_functions[func] {
+                        None => {}
+                        Some(KnownFunc::FuncKey(key)) if key.offscript_import_slot().is_some() => {}
+                        Some(_) => return None,
+                    }
                 }
             }
         }
@@ -1544,6 +1615,7 @@ impl InliningCompiler for Compiler {
                 .user_named_funcs()
                 .values()
                 .map(|name| FuncKey::from_raw_parts(name.namespace, name.index))
+                .filter(|key| key.offscript_import_slot().is_none())
                 .filter(|key| match key {
                     FuncKey::DefinedWasmFunction(..) => true,
                     FuncKey::UnsafeIntrinsic(..) => true,
@@ -1625,6 +1697,9 @@ impl InliningCompiler for Compiler {
                 };
                 let callee = &caller.params.user_named_funcs()[callee];
                 let callee = FuncKey::from_raw_parts(callee.namespace, callee.index);
+                if callee.offscript_import_slot().is_some() {
+                    return InlineCommand::KeepCall;
+                }
                 match callee {
                     FuncKey::DefinedWasmFunction(..) => {}
                     FuncKey::UnsafeIntrinsic(..) => {}
@@ -1659,7 +1734,9 @@ impl InliningCompiler for Compiler {
     ) -> bool {
         if let Some(code) = body.code.downcast_ref::<CompiledFunction>() {
             for relocation in code.relocations() {
-                visit(relocation.reloc_target);
+                if relocation.reloc_target.offscript_import_slot().is_none() {
+                    visit(relocation.reloc_target);
+                }
             }
             return true;
         }
@@ -1674,7 +1751,10 @@ impl InliningCompiler for Compiler {
         let mut keep = |name: &ir::ExternalName| {
             if let ir::ExternalName::User(id) = name {
                 let name = &func.params.user_named_funcs()[*id];
-                visit(FuncKey::from_raw_parts(name.namespace, name.index));
+                let key = FuncKey::from_raw_parts(name.namespace, name.index);
+                if key.offscript_import_slot().is_none() {
+                    visit(key);
+                }
             }
         };
         for global in func.global_values.values() {

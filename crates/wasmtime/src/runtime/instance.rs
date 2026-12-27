@@ -238,7 +238,7 @@ impl Instance {
                     ensure!(item.comes_from_same_store(store.0), "cross-`Store` import");
                     cx.definition(ty, &DefinitionType::from(store.0, item))?;
                     if let Extern::Func(function) = item {
-                        check_non_collecting_import(store.0, module, function_index, function)?;
+                        check_function_import(store.0, module, function_index, function)?;
                         function_index += 1;
                     }
                     Ok(())
@@ -428,7 +428,7 @@ impl Instance {
         let mut function_index = 0;
         for import in imports {
             if let Extern::Func(function) = import {
-                check_non_collecting_import(store, module, function_index, function)?;
+                check_function_import(store, module, function_index, function)?;
                 function_index += 1;
             }
         }
@@ -515,6 +515,11 @@ impl Instance {
             {
                 bail!("function import {index} requires a proven non-collecting callee");
             }
+        }
+        // Offscript: calls that bypass the import slots must go where the slots
+        // say. This covers every way to instantiate a module.
+        if let Some(links) = module.offscript_import_links() {
+            links.check(|import| imports.functions[import as usize].wasm_call.as_ptr().addr())?;
         }
         store.bump_resource_counts(module)?;
 
@@ -1259,6 +1264,10 @@ fn pre_instantiate_raw(
                 if module.env_module().functions[FuncIndex::from_u32(function_index)].non_collecting {
                     bail!("function import {function_index} requires a proven non-collecting callee");
                 }
+                // A host function is never the one a call is linked to.
+                if let Some(links) = module.offscript_import_links() {
+                    links.check_one(function_index, 0)?;
+                }
                 function_index += 1;
             }
             Definition::Extern { item, .. } => {
@@ -1266,7 +1275,7 @@ fn pre_instantiate_raw(
                     bail!("cross-`Store` instantiation is not currently supported");
                 }
                 if let Extern::Func(function) = item {
-                    check_non_collecting_import(store, module, function_index, function)?;
+                    check_function_import(store, module, function_index, function)?;
                     function_index += 1;
                 }
             }
@@ -1433,11 +1442,23 @@ where
 // Must run while borrowing the owning Store and after ordinary import type
 // validation. Never dereference a Func stored in a Linker without that borrow:
 // its original store may already have been dropped.
-fn check_non_collecting_import(store: &StoreOpaque, module: &Module, index: u32, function: &crate::Func) -> Result<()> {
+fn check_function_import(
+    store: &StoreOpaque,
+    module: &Module,
+    index: u32,
+    function: &crate::Func,
+) -> Result<()> {
     if module.env_module().functions[FuncIndex::from_u32(index)].non_collecting {
         // The store ownership and lifetime were checked by the caller.
         let effect = unsafe { function.vm_func_ref(store).as_ref().non_collecting };
         if effect == 0 { bail!("function import {index} requires a proven non-collecting callee"); }
+    }
+    // Offscript: `new_raw` checks this again, but only after the store has
+    // registered the module. Without a trampoline yet it is a host function.
+    if let Some(links) = module.offscript_import_links() {
+        // SAFETY: as above.
+        let callee = unsafe { function.vm_func_ref(store).as_ref().wasm_call };
+        links.check_one(index, callee.map_or(0, |code| code.as_ptr().addr()))?;
     }
     Ok(())
 }

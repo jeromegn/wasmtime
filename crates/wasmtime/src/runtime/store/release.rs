@@ -469,6 +469,11 @@ impl StoreOpaque {
                     == module.compiled_module().try_function_range(key).is_some()
             });
         ensure!(same, "replacement module does not match its instance");
+        // Calls that bypass the import slots must go where the slots say.
+        if let Some(links) = module.offscript_import_links() {
+            let handle = self.instances[id].handle.get();
+            links.check(|import| handle.offscript_import_code(import))?;
+        }
         // As for release: what else a memory, table or tag needs is unproven.
         if a.num_defined_memories() > 0 || a.num_defined_tables() > 0 || a.num_defined_tags() > 0 {
             return Ok(false);

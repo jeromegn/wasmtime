@@ -97,7 +97,10 @@ pub unsafe fn release_instances(
 ///   language trap marks, or the engine compiles for guest debugging;
 /// - the collector cannot forget where it found the old module's type data.
 ///
-/// Fails when the modules visibly differ. A `ModuleExport` of the old module no
+/// Fails when the modules visibly differ, or when `module` has calls linked to
+/// other functions than the instance imports
+/// ([`Module::offscript_deserialize_open_file_prefix`](crate::Module::offscript_deserialize_open_file_prefix)).
+/// The instance then also stays as it was. A `ModuleExport` of the old module no
 /// longer resolves in the instance; an `ExportKey` still does.
 ///
 /// # Safety

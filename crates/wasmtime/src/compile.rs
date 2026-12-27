@@ -190,6 +190,9 @@ pub(crate) fn build_module_artifacts<T: FinishedObject>(
     prepare_translation(engine, compiler, &mut translation, &mut types);
     translation.pretranslation_inlining = code_limit.is_none() && !quick && tunables.inlining != Inlining::No;
     translation.block_profiles = block_profiles;
+    if code_limit.is_none() {
+        offscript_link_imports(engine, compiler, &mut translation, &types);
+    }
     // Offscript: tiering compiles many small modules with the same engine,
     // and most of their trampolines are the same. The quick compiler is a
     // separate `Compiler`, so it never shares code with the ordinary one.
@@ -411,6 +414,60 @@ fn prepare_translation(
     // Attempt to convert table initializer segments to FuncTable
     // representation where possible, to enable table lazy init.
     translation.finalize_table_init(engine.tunables(), types);
+}
+
+/// Offscript: call the imports that `Config::offscript_link_imports` names
+/// through stubs of this module, which the runtime can bypass.
+///
+/// Only modules in training or with a layout do this. They skip every
+/// compilation cache, so no key has to tell the two forms apart, and their
+/// counting and final versions have to be compiled alike.
+fn offscript_link_imports(
+    engine: &Engine,
+    compiler: &dyn Compiler,
+    translation: &mut ModuleTranslation<'_>,
+    types: &ModuleTypesBuilder,
+) {
+    use target_lexicon::Architecture;
+    use wasmtime_environ::{Initializer, KnownFunc, VMOffsets};
+    let Some((prefix, _)) = &engine.config().import_links else {
+        return;
+    };
+    if !cfg!(has_import_links)
+        || translation.block_profiles.is_none()
+        || engine.tunables().debug_guest
+        || !matches!(
+            compiler.triple().architecture,
+            Architecture::X86_64 | Architecture::X86_64h
+        )
+    {
+        return;
+    }
+    let module = &translation.module;
+    let offsets = VMOffsets::new(8u8, module);
+    for init in module.initializers.iter() {
+        let Initializer::Import { name, index, .. } = init;
+        let EntityIndex::Function(func) = *index else {
+            continue;
+        };
+        if !module.strings[*name].starts_with(&**prefix)
+            || translation.known_imported_functions[func].is_some()
+        {
+            continue;
+        }
+        // With a hidden return area the caller vmctx no longer lives in
+        // rsi. Restrict stubs to the single-result Offscript ABI.
+        let ty = module.functions[func].signature.unwrap_module_type_index();
+        if types[ty].unwrap_func().results().len() > 1 {
+            continue;
+        }
+        let slot = offsets.imported_functions().at(func);
+        translation.known_imported_functions[func] =
+            Some(KnownFunc::FuncKey(FuncKey::DefinedWasmFunction(
+                StaticModuleIndex::from_u32(FuncKey::OFFSCRIPT_IMPORT_MODULE),
+                DefinedFuncIndex::from_u32(slot),
+            )));
+    }
 }
 
 type CompileInput<'a> = Box<dyn FnOnce(&dyn Compiler) -> Result<CompileOutput<'a>> + Send + 'a>;

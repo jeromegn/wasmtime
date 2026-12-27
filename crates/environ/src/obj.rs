@@ -187,5 +187,10 @@ pub const ELF_WASMTIME_FUNC_LOCS: &str = ".wasmtime.func_locs";
 /// (`BlockCounterIndex`).
 pub const ELF_WASMTIME_BLOCK_COUNTERS: &str = ".wasmtime.block_counters";
 
+/// Direct calls to imports that ran while the module was profiled: triples of
+/// little-endian `u32`s, namely the text offset of the call's distance field,
+/// the text offset of its default stub, and the vmctx offset of the import.
+pub const ELF_WASMTIME_IMPORT_LINKS: &str = ".wasmtime.import_links";
+
 /// Immutable core-module names in Atom order.
 pub const ELF_WASMTIME_MODULE_NAMES: &str = ".wasmtime.module_names";
