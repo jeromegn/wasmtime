@@ -18,6 +18,7 @@ pub struct BlockProfile {
     fingerprint: u64,
     counts: Arc<[u32]>,
     range: Range<usize>,
+    executed_relocs: bool,
 }
 
 impl BlockProfile {
@@ -33,7 +34,19 @@ impl BlockProfile {
             fingerprint,
             counts,
             range,
+            executed_relocs: false,
         }
+    }
+
+    /// Whether to collect `MachBufferFinalized::executed_relocs`, which is off
+    /// by default. It does not affect the code.
+    pub fn with_executed_relocs(mut self, collect: bool) -> Self {
+        self.executed_relocs = collect;
+        self
+    }
+
+    pub(crate) fn collects_executed_relocs(&self) -> bool {
+        self.executed_relocs
     }
 
     /// `BlockCounterInfo::fingerprint` of the compilation that was counted.

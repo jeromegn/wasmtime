@@ -1041,7 +1041,7 @@ impl<I: VCodeInst> VCode<I> {
             match layout {
                 Some((order, counts)) => {
                     final_order = SmallVec::from_vec(order);
-                    weights = Some(counts);
+                    weights = profile.collects_executed_relocs().then_some(counts);
                 }
                 None => log::debug!("block profile does not apply; keeping the default order"),
             }

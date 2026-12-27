@@ -251,9 +251,10 @@ impl Emission {
             let plan = BlockCounterPlan::new(self.entry, self.order.len(), succs);
             let weights = plan.expand(profile.fingerprint(), profile.counts(), succs)?;
             let order = block_layout::order(&self.order, self.entry, &weights, succs)?;
-            Some((order, weights))
+            Some((order, profile.collects_executed_relocs().then_some(weights)))
         });
         let (order, weights) = layout.unzip();
+        let weights = weights.flatten();
 
         let mut constants = VCodeConstants::with_capacity(self.ends.len());
         let mut start = 0;

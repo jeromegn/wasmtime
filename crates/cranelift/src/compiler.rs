@@ -1104,6 +1104,7 @@ impl wasmtime_environ::Compiler for Compiler {
         &self,
         obj: &mut Object<'static>,
         funcs: &[(String, FuncKey, Box<dyn Any + Send + Sync>)],
+        import_stubs: bool,
         resolve_reloc: &dyn Fn(usize, FuncKey) -> usize,
     ) -> Result<(Vec<(Option<SymbolId>, FunctionLoc)>, usize)> {
         let _timer = Timer::new(self.profile_cache, &stats::LINK_NS);
@@ -1113,13 +1114,15 @@ impl wasmtime_environ::Compiler for Compiler {
         );
 
         // Offscript: one stub for each import that is called directly, labeled
-        // after all the functions.
+        // after all the functions. Skip the search in modules without any.
         let mut stubs = std::collections::BTreeMap::<u32, usize>::new();
-        for (_, _, func) in funcs {
-            let func = func.downcast_ref::<CompiledFunction>().unwrap();
-            for r in func.relocations() {
-                if let Some(slot) = r.reloc_target.offscript_import_slot() {
-                    stubs.insert(slot, 0);
+        if import_stubs {
+            for (_, _, func) in funcs {
+                let func = func.downcast_ref::<CompiledFunction>().unwrap();
+                for r in func.relocations() {
+                    if let Some(slot) = r.reloc_target.offscript_import_slot() {
+                        stubs.insert(slot, 0);
+                    }
                 }
             }
         }
@@ -1466,7 +1469,10 @@ fn block_profile(
     function: DefinedFuncIndex,
 ) -> Option<BlockProfile> {
     let (fingerprint, counts, range) = translation.block_profiles.as_ref()?.get(function)?;
-    Some(BlockProfile::new(fingerprint, counts.clone(), range))
+    Some(
+        BlockProfile::new(fingerprint, counts.clone(), range)
+            .with_executed_relocs(translation.offscript_import_stubs),
+    )
 }
 
 fn loop_first_inlining() -> bool {

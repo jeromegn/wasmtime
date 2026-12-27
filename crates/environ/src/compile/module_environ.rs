@@ -103,6 +103,10 @@ pub struct ModuleTranslation<'data> {
     pub pretranslation_inlining: bool,
     /// Offscript: block counts to lay this module's functions out by.
     pub block_profiles: Option<std::sync::Arc<crate::BlockProfiles>>,
+    /// Offscript: whether `known_imported_functions` has a key with an
+    /// `offscript_import_slot`. Only then can code, compiled or replayed, call
+    /// an import's stub.
+    pub offscript_import_stubs: bool,
     /// Compiler-owned immutable per-module metadata. Lives only for this compile;
     /// never retained by the Engine or the host's incremental store.
     pub pretranslation_metadata: std::sync::OnceLock<Box<dyn std::any::Any + Send + Sync>>,
@@ -333,6 +337,7 @@ impl<'data> ModuleTranslation<'data> {
             pretranslation_metadata: Default::default(),
             pretranslation_inlining: false,
             block_profiles: None,
+            offscript_import_stubs: false,
             wasm: &[],
             wasm_module_offset: 0,
             function_body_inputs: PrimaryMap::default(),

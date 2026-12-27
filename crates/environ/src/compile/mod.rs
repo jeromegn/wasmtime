@@ -370,12 +370,17 @@ pub trait Compiler: Send + Sync {
     /// The return value is an index within `funcs` that the relocation points
     /// to.
     ///
+    /// Offscript: `import_stubs` must be true if a function may call the stub
+    /// of an import (`ModuleTranslation::offscript_import_stubs`). Otherwise
+    /// the relocations are not searched for them.
+    ///
     /// The second result is the size of the linked native text, including
     /// veneers and alignment, before any counter pages are appended.
     fn append_code(
         &self,
         obj: &mut Object<'static>,
         funcs: &[(String, FuncKey, Box<dyn Any + Send + Sync>)],
+        import_stubs: bool,
         resolve_reloc: &dyn Fn(usize, FuncKey) -> usize,
     ) -> Result<(Vec<(Option<SymbolId>, FunctionLoc)>, usize)>;
 

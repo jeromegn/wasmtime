@@ -204,7 +204,8 @@ impl CompiledFunction {
     }
 
     /// Offscript: the relocations in blocks that ran, according to the block
-    /// profile this function was laid out by. None without a profile.
+    /// profile this function was laid out by. None without a profile that
+    /// asks for them.
     pub fn executed_relocations(&self) -> impl Iterator<Item = Relocation> + '_ {
         self.buffer
             .executed_relocs()

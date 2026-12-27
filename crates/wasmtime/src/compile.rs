@@ -428,7 +428,7 @@ fn offscript_link_imports(
     translation: &mut ModuleTranslation<'_>,
     types: &ModuleTypesBuilder,
 ) {
-    use target_lexicon::Architecture;
+    use target_lexicon::{Architecture, OperatingSystem};
     use wasmtime_environ::{Initializer, KnownFunc, VMOffsets};
     let Some((prefix, _)) = &engine.config().import_links else {
         return;
@@ -436,6 +436,7 @@ fn offscript_link_imports(
     if !cfg!(has_import_links)
         || translation.block_profiles.is_none()
         || engine.tunables().debug_guest
+        || compiler.triple().operating_system != OperatingSystem::Linux
         || !matches!(
             compiler.triple().architecture,
             Architecture::X86_64 | Architecture::X86_64h
@@ -467,6 +468,7 @@ fn offscript_link_imports(
                 StaticModuleIndex::from_u32(FuncKey::OFFSCRIPT_IMPORT_MODULE),
                 DefinedFuncIndex::from_u32(slot),
             )));
+        translation.offscript_import_stubs = true;
     }
 }
 
@@ -1847,9 +1849,11 @@ impl FunctionIndices {
         // `symbol_ids_and_locs[i]` is the symbol ID and function location of
         // `compiled_funcs[i]`.
         let tunables = engine.tunables();
+        let import_stubs = translations.values().any(|t| t.offscript_import_stubs);
         let (symbol_ids_and_locs, native_len) = compiler.append_code(
             &mut obj,
             &compiled_funcs,
+            import_stubs,
             &|_caller_index: usize, callee: FuncKey| {
                 self.indices.get(&callee).copied().unwrap_or_else(|| {
                     panic!("cannot resolve relocation! no index for callee {callee:?}")

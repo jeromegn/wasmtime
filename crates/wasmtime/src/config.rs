@@ -2339,7 +2339,7 @@ impl Config {
     ///
     /// Linking makes code pages private to the process. `limit` bounds those
     /// pages, in bytes, over all living modules of the engine, and zero turns
-    /// this off, which is the default. Only x86-64 Unix has an effect.
+    /// this off, which is the default. Only x86-64 Linux has an effect.
     ///
     /// Artifacts compiled either way are correct in any engine and never
     /// contain a linked address, so this is not part of the compatibility

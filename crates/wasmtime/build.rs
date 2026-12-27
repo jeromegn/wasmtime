@@ -52,9 +52,12 @@ fn main() {
         && target_arch == "x86_64"
         && !miri;
     // Offscript: the stubs of `runtime/import_links.rs` are x86-64 code, and
-    // linking past them needs memory that Wasmtime protects itself.
-    let has_import_links =
-        cfg!(feature = "std") && has_virtual_memory && unix && target_arch == "x86_64";
+    // linking past them needs memory that Wasmtime protects itself. Only Linux
+    // is tested; other systems may refuse to execute written file pages.
+    let has_import_links = cfg!(feature = "std")
+        && has_virtual_memory
+        && cfg_is("target_os", "linux")
+        && target_arch == "x86_64";
     let has_custom_fiber = !has_builtin_stackswitch && cfg!(feature = "custom-fiber");
 
     custom_cfg("has_native_signals", has_native_signals);

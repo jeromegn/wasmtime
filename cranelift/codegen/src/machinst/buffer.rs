@@ -520,8 +520,9 @@ pub struct MachBufferFinalized {
     #[serde(skip)]
     pub(crate) emission: Option<crate::BlockEmission>,
     /// Offscript: indices of the relocations in blocks that the applied block
-    /// profile saw running, ascending. Empty without one. Functions with a
-    /// profile bypass the native cache, so this never has to be stored.
+    /// profile saw running, ascending. Empty unless a profile asked for them.
+    /// Functions with a profile bypass the native cache, so this never has to
+    /// be stored.
     #[cfg_attr(feature = "enable-serde", serde(skip))]
     pub(crate) executed_relocs: Vec<Range<u32>>,
     /// The raw data and finalization-invariant metadata attached to it.
@@ -2244,7 +2245,8 @@ impl MachBufferFinalized {
     }
 
     /// Offscript: which of [`Self::relocs`] are in blocks that ran, according
-    /// to the block profile this code was laid out by.
+    /// to the block profile this code was laid out by. Empty unless
+    /// `BlockProfile::with_executed_relocs` asked for them.
     pub fn executed_relocs(&self) -> impl Iterator<Item = &MachReloc> {
         self.executed_relocs
             .iter()
