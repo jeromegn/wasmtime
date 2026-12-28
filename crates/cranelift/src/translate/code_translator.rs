@@ -4518,7 +4518,9 @@ fn offscript_snapshot_loop_invariants(
     let Some(summary) = environ.stacks.cast_facts.take_loop_summary() else {
         return invariants;
     };
-    if !environ.stacks.cast_facts.has_any_facts() {
+    if !environ.stacks.cast_facts.has_any_facts()
+        && !environ.stacks.array_lengths.has_fresh_array_lens()
+    {
         return invariants;
     }
     summary
@@ -4534,8 +4536,12 @@ fn offscript_snapshot_loop_invariants(
                     .cast_facts
                     .link_loop_param(outer_header, local_index, v_pre);
             }
-            if environ.stacks.cast_facts.has_facts(v_pre) {
-                let non_null_at_entry = environ.stacks.cast_facts.non_null(v_pre, None);
+            let has_fresh_len = environ
+                .fresh_array_const_len(&builder.func, v_pre)
+                .is_some();
+            if has_fresh_len || environ.stacks.cast_facts.has_facts(v_pre) {
+                let non_null_at_entry =
+                    has_fresh_len || environ.stacks.cast_facts.non_null(v_pre, None);
                 invariants.push((local_index, v_pre, non_null_at_entry));
             }
         });

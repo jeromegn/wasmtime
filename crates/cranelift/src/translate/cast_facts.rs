@@ -678,6 +678,16 @@ impl CastFacts {
         self.for_each_fact(value, |_| true)
     }
 
+    /// Follow one step in the loop-invariant preheader alias chain, if any.
+    #[inline]
+    pub(crate) fn parent_alias(&self, value: Value) -> Option<Value> {
+        if self.aliases.is_empty() {
+            None
+        } else {
+            self.aliases.get(&value).copied()
+        }
+    }
+
     /// Most specific known `RefType` for `value`, bounded above by `res_ty`.
     fn best_type(
         &self,

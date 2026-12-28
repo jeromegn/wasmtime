@@ -899,11 +899,11 @@ pub fn write_field_at_addr(
 }
 
 /// `write_field_at_addr` into a field of `object`, when the caller knows the
-/// object (Offscript: for `elide_fresh_card_marks`).
+/// object and optional slot key (Offscript: for `elide_fresh_card_marks`).
 fn write_field_of(
     func_env: &mut FuncEnvironment<'_>,
     builder: &mut FunctionBuilder<'_>,
-    object: Option<ir::Value>,
+    object: Option<(ir::Value, Option<CardSlotKey>)>,
     field_ty: WasmStorageType,
     field_addr: ir::Value,
     access: GcAccess,
@@ -933,8 +933,16 @@ fn write_field_of(
                     && !offscript_never_heap_reference(builder, r, new_val)
                 {
                     let store = emit_card_mark(func_env, builder, field_addr)?;
-                    if let Some(object) = object {
-                        func_env.stacks.array_lengths.card_marks.push((store, object));
+                    if let Some((object, slot)) = object {
+                        func_env
+                            .stacks
+                            .array_lengths
+                            .card_marks
+                            .push(CardMarkRecord {
+                                store,
+                                object,
+                                slot,
+                            });
                     }
                 }
             }
@@ -1255,7 +1263,10 @@ pub fn translate_struct_set(
     write_field_of(
         func_env,
         builder,
-        Some(struct_ref),
+        Some((
+            struct_ref,
+            Some(CardSlotKey::ConstOffset(u64::from(field_offset))),
+        )),
         field_ty.element_type,
         field_addr,
         GcAccess::StructField {
@@ -1446,6 +1457,12 @@ pub fn translate_array_new(
 
     let (result, object) =
         gc_compiler(func_env)?.alloc_uninit_array_raw(func_env, builder, array_type_index, len)?;
+    if let Some(const_len) = constant_u32_eval(&builder.func, len, 3) {
+        func_env
+            .stacks
+            .array_lengths
+            .record_fresh_array_len(result, const_len);
+    }
     let ty = func_env.module.types[array_type_index].unwrap_module_type_index();
     match object {
         Some(object) if offscript_fresh_array_init() => {
@@ -1489,6 +1506,12 @@ pub fn translate_array_new_default(
     let array_ty = func_env.types.unwrap_array(interned_ty)?;
     let (result, object) =
         gc_compiler(func_env)?.alloc_uninit_array_raw(func_env, builder, array_type_index, len)?;
+    if let Some(const_len) = constant_u32_eval(&builder.func, len, 3) {
+        func_env
+            .stacks
+            .array_lengths
+            .record_fresh_array_len(result, const_len);
+    }
     log::trace!("translate_array_new_default(..) -> {result:?}");
     let elem = default_value(&mut builder.cursor(), func_env, &array_ty.0.element_type);
     match object {
@@ -1526,6 +1549,12 @@ pub fn translate_array_new_fixed(
         .iconst(ir::types::I32, i64::try_from(elems.len()).unwrap());
     let (result, object) =
         gc_compiler(func_env)?.alloc_uninit_array_raw(func_env, builder, array_type_index, len)?;
+    if let Some(const_len) = constant_u32_eval(&builder.func, len, 3) {
+        func_env
+            .stacks
+            .array_lengths
+            .record_fresh_array_len(result, const_len);
+    }
     log::trace!("translate_array_new_fixed(..) -> {result:?}");
     let ty = func_env.module.types[array_type_index].unwrap_module_type_index();
     let array_ty = func_env.types.unwrap_array(ty)?;
@@ -1621,6 +1650,12 @@ pub fn translate_array_len(
 ) -> WasmResult<ir::Value> {
     log::trace!("translate_array_len({array_ref:?})");
 
+    if let Some(const_len) = func_env.fresh_array_const_len(&builder.func, array_ref) {
+        let result = builder.ins().iconst(ir::types::I32, i64::from(const_len));
+        log::trace!("translate_array_len(..) -> const {const_len} ({result:?})");
+        return Ok(result);
+    }
+
     // Offscript: see `translate_struct_get` about the `trapz`.
     trap_null_access(func_env, builder, array_ref);
 
@@ -1651,9 +1686,55 @@ pub fn translate_array_len(
     Ok(result)
 }
 
+/// Slot identifier within a GC object for generational card-mark deduplication.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum CardSlotKey {
+    /// Exact byte offset from the start of the object (`struct.set` or
+    /// constant-index `array.set`).
+    ConstOffset(u64),
+    /// Dynamic-index `array.set` (`base_size + index * elem_size`).
+    DynamicElem {
+        base_size: u32,
+        elem_size: u32,
+        index: ir::Value,
+    },
+}
+
+/// Recorded generational write-barrier card mark.
+#[derive(Clone, Copy)]
+pub(crate) struct CardMarkRecord {
+    pub store: ir::Inst,
+    pub object: ir::Value,
+    pub slot: Option<CardSlotKey>,
+}
+
+/// Metadata for a constant-size inline bump allocation emitted by
+/// `CopyingCompiler::emit_inline_alloc`, used by `coalesce_inline_gc_allocs`.
+#[derive(Clone, Copy)]
+pub(crate) struct InlineGcAlloc {
+    pub entry_block: ir::Block,
+    pub prelude_start_inst: ir::Inst,
+    pub aligned_size_inst: ir::Inst,
+    pub fast_block: ir::Block,
+    pub fast_jump_inst: ir::Inst,
+    pub bump_ptr: ir::Value,
+    pub obj_ptr_fast: ir::Value,
+    pub slow_block: ir::Block,
+    pub slow_call_inst: ir::Inst,
+    pub slow_jump_inst: ir::Inst,
+    pub gc_ref_slow: ir::Value,
+    pub obj_ptr_slow: ir::Value,
+    pub merge_block: ir::Block,
+    pub gc_ref: ir::Value,
+    pub obj_ptr: ir::Value,
+    pub kind: VMGcKind,
+    pub ty: ModuleInternedTypeIndex,
+    pub aligned_size: u32,
+    pub reserved_bits: u32,
+}
+
 /// Offscript: what `hoist_loop_array_lengths` needs, gathered while a
-/// function is translated. Empty unless the function has loops that read an
-/// array-typed local.
+/// function is translated.
 #[derive(Default)]
 pub(crate) struct LoopArrayLengths {
     /// Each reachable Wasm loop's header and its preheader, the block whose
@@ -1671,13 +1752,18 @@ pub(crate) struct LoopArrayLengths {
     /// at entry, load.
     loads: Vec<(ir::Block, ir::Value, bool, ir::Inst)>,
     /// Offscript: the generational collector's card marks of `struct.set`
-    /// and `array.set` (the card's store and the object stored into), for
-    /// `elide_fresh_card_marks`.
-    card_marks: Vec<(ir::Inst, ir::Value)>,
+    /// and `array.set`, for `elide_fresh_card_marks`.
+    card_marks: Vec<CardMarkRecord>,
     /// Offscript: objects allocated inline under the generational
     /// collector, with the block that defines each (its allocation's merge
     /// block, of which the reference is a parameter).
     fresh: std::collections::HashMap<ir::Value, ir::Block>,
+    /// Offscript: arrays allocated in this function with a compile-time
+    /// constant length (`array.new_fixed` or constant-length `array.new*`).
+    fresh_array_lens: std::collections::HashMap<ir::Value, u32>,
+    /// Offscript: constant-size inline bump allocations emitted in this
+    /// function, in translation order, for `coalesce_inline_gc_allocs`.
+    inline_allocs: Vec<InlineGcAlloc>,
 }
 
 impl LoopArrayLengths {
@@ -1687,12 +1773,33 @@ impl LoopArrayLengths {
         self.loads.clear();
         self.card_marks.clear();
         self.fresh.clear();
+        self.fresh_array_lens.clear();
+        self.inline_allocs.clear();
     }
 
     /// Offscript: record an inline allocation's result (see `fresh`).
     pub(crate) fn record_fresh(&mut self, gc_ref: ir::Value, block: ir::Block) {
         if offscript_elide_fresh_card_marks() {
             self.fresh.insert(gc_ref, block);
+        }
+    }
+
+    /// Offscript: record a freshly allocated array's compile-time constant length.
+    pub(crate) fn record_fresh_array_len(&mut self, array_ref: ir::Value, const_len: u32) {
+        if offscript_fresh_array_checks() {
+            self.fresh_array_lens.insert(array_ref, const_len);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn has_fresh_array_lens(&self) -> bool {
+        !self.fresh_array_lens.is_empty()
+    }
+
+    /// Offscript: record a constant-size inline bump allocation candidate.
+    pub(crate) fn record_inline_alloc(&mut self, alloc: InlineGcAlloc) {
+        if offscript_coalesce_gc_allocs() {
+            self.inline_allocs.push(alloc);
         }
     }
 
@@ -1736,6 +1843,22 @@ impl LoopArrayLengths {
         }
         self.params.get(&value).copied()
     }
+}
+
+/// Offscript: whether consecutive constant-size inline bump allocations are
+/// coalesced into a single capacity check and bump store
+/// (`OFFSCRIPT_COALESCE_GC_ALLOCS=0` disables it, for measurement).
+fn offscript_coalesce_gc_allocs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OFFSCRIPT_COALESCE_GC_ALLOCS").as_deref() != Ok("0"))
+}
+
+/// Offscript: whether length loads, null checks, and statically in-bounds
+/// constant index checks are elided on freshly allocated constant-length arrays
+/// (`OFFSCRIPT_FRESH_ARRAY_CHECKS=0` disables it, for measurement).
+fn offscript_fresh_array_checks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OFFSCRIPT_FRESH_ARRAY_CHECKS").as_deref() != Ok("0"))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1796,6 +1919,700 @@ fn offscript_hoist_max_loop_blocks() -> u32 {
     })
 }
 
+/// Visit every SSA `Value` operand referenced by `inst` (instruction operands,
+/// branch block-call arguments, and exception-table context operands).
+fn for_each_inst_value(func: &ir::Function, inst: ir::Inst, mut f: impl FnMut(ir::Value)) {
+    for &arg in func.dfg.inst_args(inst) {
+        f(arg);
+    }
+    for block_call in func.dfg.insts[inst]
+        .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+    {
+        for val in block_call
+            .args(&func.dfg.value_lists)
+            .filter_map(|arg| arg.as_value())
+        {
+            f(val);
+        }
+    }
+    if let Some(et) = func.dfg.insts[inst].exception_table() {
+        for item in func.dfg.exception_tables[et].items() {
+            if let ir::ExceptionTableItem::Context(ctx) = item {
+                f(ctx);
+            }
+        }
+    }
+}
+
+/// Offscript: coalesce chains of 2..=6 consecutive constant-size inline bump
+/// allocations (`total_size <= 4096`) into a single bump-pointer capacity check
+/// and bump store on the fast path, while preserving individual `gc_alloc_raw`
+/// safepoints and stack-map root relocation on the cold slow path.
+fn coalesce_inline_gc_allocs(
+    func_env: &mut FuncEnvironment<'_>,
+    builder: &mut FunctionBuilder<'_>,
+) {
+    use cranelift_codegen::cursor::Cursor;
+
+    const MAX_CHAIN_LEN: usize = 6;
+    const MAX_CHAIN_BYTES: u32 = 4096;
+    const MAX_EXTRA_MERGE_PARAMS: usize = 8;
+
+    if !offscript_coalesce_gc_allocs() || func_env.stacks.array_lengths.inline_allocs.len() < 2 {
+        func_env.stacks.array_lengths.inline_allocs.clear();
+        return;
+    }
+    let allocs = core::mem::take(&mut func_env.stacks.array_lengths.inline_allocs);
+    if !allocs
+        .windows(2)
+        .any(|pair| pair[0].merge_block == pair[1].entry_block)
+    {
+        func_env.stacks.array_lengths.inline_allocs = allocs;
+        func_env.stacks.array_lengths.inline_allocs.clear();
+        return;
+    }
+
+    let mut pred_count =
+        cranelift_entity::SecondaryMap::<ir::Block, u32>::with_default(0);
+    let mut use_count_total =
+        cranelift_entity::SecondaryMap::<ir::Value, u32>::with_default(0);
+    for block in builder.func.layout.blocks() {
+        for inst in builder.func.layout.block_insts(block) {
+            for bc in builder.func.dfg.insts[inst].branch_destination(
+                &builder.func.dfg.jump_tables,
+                &builder.func.dfg.exception_tables,
+            ) {
+                let target = bc.block(&builder.func.dfg.value_lists);
+                pred_count[target] = pred_count[target].saturating_add(1);
+            }
+            for_each_inst_value(&builder.func, inst, |val| {
+                let resolved = builder.func.dfg.resolve_aliases(val);
+                use_count_total[resolved] = use_count_total[resolved].saturating_add(1);
+            });
+        }
+    }
+
+    let is_hoistable_const = |func: &ir::Function, inst: ir::Inst| -> bool {
+        matches!(
+            func.dfg.insts[inst].opcode(),
+            ir::Opcode::Iconst | ir::Opcode::F32const | ir::Opcode::F64const
+        )
+    };
+
+    let alloc_intact = |func: &ir::Function, a: &InlineGcAlloc| -> bool {
+        func.layout.is_block_inserted(a.entry_block)
+            && func.layout.is_block_inserted(a.fast_block)
+            && func.layout.is_block_inserted(a.slow_block)
+            && func.layout.is_block_inserted(a.merge_block)
+            && func.layout.inst_block(a.prelude_start_inst) == Some(a.entry_block)
+            && func.layout.inst_block(a.aligned_size_inst) == Some(a.entry_block)
+            && func.layout.last_inst(a.fast_block) == Some(a.fast_jump_inst)
+            && func.layout.last_inst(a.slow_block) == Some(a.slow_jump_inst)
+            && func.layout.inst_block(a.slow_call_inst) == Some(a.slow_block)
+    };
+
+    let is_generational = func_env.tunables.collector == Some(Collector::Generational);
+
+    let mut start = 0;
+    while start + 1 < allocs.len() {
+        if allocs[start].merge_block != allocs[start + 1].entry_block
+            || allocs[start].aligned_size > MAX_CHAIN_BYTES
+            || !alloc_intact(&builder.func, &allocs[start])
+        {
+            start += 1;
+            continue;
+        }
+
+        let mut total_bytes = allocs[start].aligned_size;
+        let mut step_inits: SmallVec<[Vec<ir::Inst>; 5]> = SmallVec::new();
+        let mut step_raw_ptrs: SmallVec<[SmallVec<[ir::Value; 8]>; 5]> = SmallVec::new();
+        let mut end = start + 1;
+
+        while end < allocs.len() && (end - start) < MAX_CHAIN_LEN {
+            let prev = &allocs[end - 1];
+            let next = &allocs[end];
+            if prev.merge_block != next.entry_block || pred_count[prev.merge_block] != 2 {
+                break;
+            }
+            let Some(next_total) = total_bytes
+                .checked_add(next.aligned_size)
+                .filter(|&sum| sum <= MAX_CHAIN_BYTES)
+            else {
+                break;
+            };
+            if !alloc_intact(&builder.func, next) {
+                break;
+            }
+
+            // Partition `prev.merge_block` into `init_insts` (before
+            // `next.prelude_start_inst`) and `prelude_insts` (from
+            // `next.prelude_start_inst` through the block's `brif`).
+            let func = &builder.func;
+            let mut init_insts = Vec::new();
+            let mut prelude_insts = Vec::new();
+            let mut in_prelude = false;
+            for inst in func.layout.block_insts(prev.merge_block) {
+                if inst == next.prelude_start_inst {
+                    in_prelude = true;
+                }
+                if in_prelude {
+                    prelude_insts.push(inst);
+                } else {
+                    init_insts.push(inst);
+                }
+            }
+            if !in_prelude || prelude_insts.is_empty() {
+                break;
+            }
+
+            // Verify every instruction in `init_insts` is non-trapping,
+            // non-calling, and mutates only `prev.obj_ptr` slots, and that
+            // `prev.obj_ptr` (and derived interior pointers) never escape
+            // `init_insts`.
+            let mut raw_ptrs: SmallVec<[ir::Value; 8]> = smallvec![prev.obj_ptr];
+            let mut raw_ptr_uses: SmallVec<[u32; 8]> = smallvec![0];
+            let mut init_valid = true;
+            for &inst in &init_insts {
+                let data = &func.dfg.insts[inst];
+                let opcode = data.opcode();
+                if opcode.is_call()
+                    || opcode.is_branch()
+                    || opcode.is_terminator()
+                    || opcode.is_return()
+                    || opcode == ir::Opcode::StackSwitch
+                {
+                    init_valid = false;
+                    break;
+                }
+
+                let mut touches_raw_ptr = false;
+                for_each_inst_value(func, inst, |val| {
+                    let resolved = func.dfg.resolve_aliases(val);
+                    if let Some(pos) = raw_ptrs.iter().position(|&p| p == resolved) {
+                        raw_ptr_uses[pos] += 1;
+                        touches_raw_ptr = true;
+                    }
+                });
+
+                if touches_raw_ptr {
+                    let is_iconst = |v: ir::Value| {
+                        func.dfg.value_def(v).inst().is_some_and(|i| {
+                            matches!(
+                                func.dfg.insts[i],
+                                ir::InstructionData::UnaryImm {
+                                    opcode: ir::Opcode::Iconst,
+                                    ..
+                                }
+                            )
+                        })
+                    };
+                    match *data {
+                        ir::InstructionData::Binary {
+                            opcode: ir::Opcode::Iadd,
+                            args: [a, b],
+                        } => {
+                            let ra = func.dfg.resolve_aliases(a);
+                            let rb = func.dfg.resolve_aliases(b);
+                            let valid_add = (raw_ptrs.contains(&ra)
+                                && !raw_ptrs.contains(&rb)
+                                && is_iconst(rb))
+                                || (raw_ptrs.contains(&rb)
+                                    && !raw_ptrs.contains(&ra)
+                                    && is_iconst(ra));
+                            if valid_add {
+                                raw_ptrs.push(func.dfg.first_result(inst));
+                                raw_ptr_uses.push(0);
+                            } else {
+                                init_valid = false;
+                                break;
+                            }
+                        }
+                        ir::InstructionData::Store {
+                            opcode:
+                                ir::Opcode::Store
+                                | ir::Opcode::Istore8
+                                | ir::Opcode::Istore16
+                                | ir::Opcode::Istore32,
+                            args: [val_arg, addr_arg],
+                            ..
+                        } => {
+                            let r_val = func.dfg.resolve_aliases(val_arg);
+                            let r_addr = func.dfg.resolve_aliases(addr_arg);
+                            if !raw_ptrs.contains(&r_addr) || raw_ptrs.contains(&r_val) {
+                                init_valid = false;
+                                break;
+                            }
+                        }
+                        _ => {
+                            init_valid = false;
+                            break;
+                        }
+                    }
+                } else if opcode.can_store() {
+                    init_valid = false;
+                    break;
+                } else if opcode.can_load() {
+                    let notrap = match *data {
+                        ir::InstructionData::Load { flags, .. }
+                        | ir::InstructionData::LoadNoOffset { flags, .. } => {
+                            func.dfg.mem_flags[flags].trap_code().is_none()
+                        }
+                        _ => false,
+                    };
+                    if !notrap {
+                        init_valid = false;
+                        break;
+                    }
+                } else if opcode.can_trap() {
+                    init_valid = false;
+                    break;
+                }
+            }
+            if !init_valid
+                || raw_ptrs
+                    .iter()
+                    .zip(&raw_ptr_uses)
+                    .any(|(&p, &uses)| use_count_total[p] != uses)
+            {
+                break;
+            }
+
+            // Verify `prelude_insts` ends with `next`'s `brif` and none of its
+            // results escape `{prelude_insts, next.fast_block, next.slow_block}`.
+            let last_prelude = *prelude_insts.last().unwrap();
+            let brif_ok = match func.dfg.insts[last_prelude] {
+                ir::InstructionData::Brif {
+                    blocks: [b_then, b_else],
+                    ..
+                } => {
+                    b_then.block(&func.dfg.value_lists) == next.fast_block
+                        && b_else.block(&func.dfg.value_lists) == next.slow_block
+                        && b_then.len(&func.dfg.value_lists) == 0
+                        && b_else.len(&func.dfg.value_lists) == 0
+                }
+                _ => false,
+            };
+            if !brif_ok {
+                break;
+            }
+            let prelude_ops_ok = prelude_insts[..prelude_insts.len() - 1].iter().all(|&inst| {
+                let data = &func.dfg.insts[inst];
+                let op = data.opcode();
+                !op.is_call()
+                    && !op.can_store()
+                    && !op.is_branch()
+                    && !op.is_terminator()
+                    && if op.can_load() {
+                        matches!(
+                            *data,
+                            ir::InstructionData::Load { flags, .. }
+                            if func.dfg.mem_flags[flags].trap_code().is_none()
+                        )
+                    } else {
+                        !op.can_trap()
+                    }
+            });
+            if !prelude_ops_ok {
+                break;
+            }
+            let mut prelude_defs: SmallVec<[(ir::Value, u32); 12]> = SmallVec::new();
+            for &inst in &prelude_insts {
+                for &res in func.dfg.inst_results(inst) {
+                    prelude_defs.push((res, 0));
+                }
+            }
+            for &inst in prelude_insts
+                .iter()
+                .chain(
+                    func.layout
+                        .block_insts(next.fast_block)
+                        .collect::<SmallVec<[_; 16]>>()
+                        .iter(),
+                )
+                .chain(
+                    func.layout
+                        .block_insts(next.slow_block)
+                        .collect::<SmallVec<[_; 16]>>()
+                        .iter(),
+                )
+            {
+                for_each_inst_value(func, inst, |val| {
+                    let resolved = func.dfg.resolve_aliases(val);
+                    if let Some(entry) = prelude_defs.iter_mut().find(|(v, _)| *v == resolved) {
+                        entry.1 += 1;
+                    }
+                });
+            }
+            if prelude_defs
+                .iter()
+                .any(|&(v, local_uses)| use_count_total[v] != local_uses)
+            {
+                break;
+            }
+            // Also verify `next`'s slow-path `size` argument is not a non-constant
+            // value defined inside `merge_0..merge_{end-1}` that would fail to
+            // dominate `slow_0`: `constant_u32` already guarantees `size` is an
+            // `Iconst` (which will be hoisted to `entry_0` if inside `step_inits`).
+            let slow_size_arg =
+                func.dfg.resolve_aliases(func.dfg.inst_args(next.slow_call_inst)[3]);
+            if crate::bounds_checks::constant_u32(func, slow_size_arg).is_none() {
+                break;
+            }
+
+            total_bytes = next_total;
+            step_inits.push(init_insts);
+            step_raw_ptrs.push(raw_ptrs);
+            end += 1;
+        }
+
+        // Trim the chain if needed so `external_vals.len() <= MAX_EXTRA_MERGE_PARAMS`.
+        while end - start >= 2 {
+            let m = end - start;
+            let chain = &allocs[start..end];
+            let func = &builder.func;
+
+            // Candidate values defined in `merge_0..merge_{m-2}` that could be
+            // referenced in/after `merge_{m-1}` (excluding hoistable constants
+            // and raw interior `obj_ptr`s, which already have 0 external uses).
+            let mut candidate_defs: Vec<(ir::Value, u32)> = Vec::new();
+            for j in 0..(m - 1) {
+                candidate_defs.push((chain[j].gc_ref, 0));
+                for &inst in &step_inits[j] {
+                    if is_hoistable_const(func, inst) {
+                        continue;
+                    }
+                    for &res in func.dfg.inst_results(inst) {
+                        if !step_raw_ptrs[j].contains(&res) {
+                            candidate_defs.push((res, 0));
+                        }
+                    }
+                }
+            }
+
+            // Count internal uses across all instructions that will be deleted.
+            if !candidate_defs.is_empty() {
+                let mut count_inst = |inst: ir::Inst| {
+                    for_each_inst_value(func, inst, |val| {
+                        let resolved = func.dfg.resolve_aliases(val);
+                        if let Some(entry) =
+                            candidate_defs.iter_mut().find(|(v, _)| *v == resolved)
+                        {
+                            entry.1 += 1;
+                        }
+                    });
+                };
+                for j in 0..(m - 1) {
+                    for inst in func.layout.block_insts(chain[j].merge_block) {
+                        if !is_hoistable_const(func, inst) {
+                            count_inst(inst);
+                        }
+                    }
+                }
+                for j in 1..m {
+                    for inst in func.layout.block_insts(chain[j].fast_block) {
+                        count_inst(inst);
+                    }
+                    count_inst(chain[j].slow_jump_inst);
+                }
+            }
+
+            let external_vals: SmallVec<[ir::Value; 8]> = candidate_defs
+                .into_iter()
+                .filter(|&(v, deleted_uses)| use_count_total[v] > deleted_uses)
+                .map(|(v, _)| v)
+                .collect();
+
+            if external_vals.len() > MAX_EXTRA_MERGE_PARAMS {
+                total_bytes -= chain[m - 1].aligned_size;
+                step_inits.pop();
+                step_raw_ptrs.pop();
+                end -= 1;
+                continue;
+            }
+
+            // Validated! Perform the coalescing transformation on `chain[0..m]`.
+            let first = chain[0];
+            let last = chain[m - 1];
+
+            // 1. Update `entry_0`'s bump check and `fast_0`'s bump store size
+            //    to `total_bytes`.
+            if let ir::InstructionData::UnaryImm {
+                opcode: ir::Opcode::Iconst,
+                imm,
+            } = &mut builder.func.dfg.insts[first.aligned_size_inst]
+            {
+                *imm = ir::immediates::Imm64::new(i64::from(total_bytes));
+            } else {
+                unreachable!("aligned_size_inst must be iconst");
+            }
+
+            // 2. Hoist constant definitions out of `step_inits[0..m-1]` into
+            //    `first.entry_block` right before `first.prelude_start_inst`.
+            for j in 0..(m - 1) {
+                step_inits[j].retain(|&inst| {
+                    if is_hoistable_const(&builder.func, inst) {
+                        builder.func.layout.remove_inst(inst);
+                        let mut pos = FuncCursor::new(&mut builder.func)
+                            .at_inst(first.prelude_start_inst);
+                        pos.insert_inst(inst);
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+
+            // 3. Append extra block parameters on `last.merge_block` for any
+            //    externally-used values from `merge_0..merge_{m-2}`.
+            let mut merged_params: SmallVec<[ir::Value; 8]> =
+                SmallVec::with_capacity(external_vals.len());
+            for &ext_val in &external_vals {
+                let ty = builder.func.dfg.value_type(ext_val);
+                let param = builder.func.dfg.append_block_param(last.merge_block, ty);
+                if builder.value_needs_stack_map(ext_val) {
+                    builder.declare_value_needs_stack_map(param);
+                }
+                if is_generational {
+                    // On the cold slow path, `gc_alloc_raw` for `chain[j+1..m]`
+                    // runs after `chain[j]` is allocated and can promote
+                    // `chain[j]` to old space, so post-chain `struct.set`
+                    // mutations of `chain[j]` must keep their card mark.
+                    func_env.stacks.array_lengths.fresh.remove(&ext_val);
+                }
+                if let Some(&arr_len) = func_env
+                    .stacks
+                    .array_lengths
+                    .fresh_array_lens
+                    .get(&ext_val)
+                {
+                    func_env
+                        .stacks
+                        .array_lengths
+                        .record_fresh_array_len(param, arr_len);
+                }
+                merged_params.push(param);
+            }
+
+            // 4. Build the coalesced fast path in `first.fast_block` and cold
+            //    slow path in `first.slow_block`.
+            builder.func.layout.remove_inst(first.fast_jump_inst);
+            builder.func.layout.remove_inst(first.slow_jump_inst);
+
+            let mut fast_map: std::collections::HashMap<ir::Value, ir::Value> =
+                std::collections::HashMap::new();
+            let mut slow_map: std::collections::HashMap<ir::Value, ir::Value> =
+                std::collections::HashMap::new();
+
+            fast_map.insert(first.gc_ref, first.bump_ptr);
+            fast_map.insert(first.obj_ptr, first.obj_ptr_fast);
+            slow_map.insert(first.gc_ref, first.gc_ref_slow);
+            slow_map.insert(first.obj_ptr, first.obj_ptr_slow);
+
+            let kind_flags = func_env.gc_memflags(&mut builder.func, GcAccess::HeaderKind);
+            let ty_flags = func_env.gc_memflags(&mut builder.func, GcAccess::HeaderTypeIndex);
+            let size_flags =
+                func_env.gc_memflags(&mut builder.func, GcAccess::CopyingObjectSize);
+            let kind_offset =
+                i32::try_from(wasmtime_environ::VM_GC_HEADER_KIND_OFFSET).unwrap();
+            let ty_offset =
+                i32::try_from(wasmtime_environ::VM_GC_HEADER_TYPE_INDEX_OFFSET).unwrap();
+            let size_offset = i32::try_from(wasmtime_environ::VM_GC_HEADER_SIZE).unwrap();
+
+            let mut byte_offset: u32 = 0;
+            let mut last_fast_gc_ref = first.bump_ptr;
+            let mut last_fast_obj_ptr = first.obj_ptr_fast;
+
+            for j in 0..m {
+                if j > 0 {
+                    let cur = chain[j];
+                    // Fast path: advance `gc_ref` and `obj_ptr` by constant
+                    // `byte_offset` from `first` and write `cur`'s 3 header words.
+                    let (gc_ref_j_fast, obj_ptr_j_fast) = {
+                        let mut pos =
+                            FuncCursor::new(&mut builder.func).at_bottom(first.fast_block);
+                        let gc_ref_j =
+                            pos.ins().iadd_imm_u(first.bump_ptr, i64::from(byte_offset));
+                        let obj_ptr_j = pos
+                            .ins()
+                            .iadd_imm_u(first.obj_ptr_fast, i64::from(byte_offset));
+                        let kind_val = pos.ins().iconst(
+                            ir::types::I32,
+                            i64::from(cur.kind.as_u32() | cur.reserved_bits),
+                        );
+                        pos.ins().store(kind_flags, kind_val, obj_ptr_j, kind_offset);
+                        let shared_ty =
+                            func_env.module_interned_to_shared_ty(&mut pos, cur.ty);
+                        pos.ins().store(ty_flags, shared_ty, obj_ptr_j, ty_offset);
+                        let size_val =
+                            pos.ins().iconst(ir::types::I32, i64::from(cur.aligned_size));
+                        pos.ins().store(size_flags, size_val, obj_ptr_j, size_offset);
+                        (gc_ref_j, obj_ptr_j)
+                    };
+                    fast_map.insert(cur.gc_ref, gc_ref_j_fast);
+                    fast_map.insert(cur.obj_ptr, obj_ptr_j_fast);
+                    last_fast_gc_ref = gc_ref_j_fast;
+                    last_fast_obj_ptr = obj_ptr_j_fast;
+
+                    // Slow path: move `cur.slow_block`'s allocation call and
+                    // pointer calculation into `first.slow_block`.
+                    let mut inst_opt = builder.func.layout.first_inst(cur.slow_block);
+                    while let Some(inst) = inst_opt {
+                        let next_inst = builder.func.layout.next_inst(inst);
+                        if inst == cur.slow_jump_inst {
+                            break;
+                        }
+                        builder.func.layout.remove_inst(inst);
+                        let mut pos =
+                            FuncCursor::new(&mut builder.func).at_bottom(first.slow_block);
+                        pos.insert_inst(inst);
+                        inst_opt = next_inst;
+                    }
+                    slow_map.insert(cur.gc_ref, cur.gc_ref_slow);
+                    slow_map.insert(cur.obj_ptr, cur.obj_ptr_slow);
+                }
+
+                // Emit `init_j` for `j < m - 1` (`init_{m-1}` stays in `last.merge_block`).
+                if j + 1 < m {
+                    for &inst in &step_inits[j] {
+                        let srcloc = builder.func.srcloc(inst);
+                        let resolved_args: SmallVec<[ir::Value; 4]> = builder
+                            .func
+                            .dfg
+                            .inst_args(inst)
+                            .iter()
+                            .map(|&a| builder.func.dfg.resolve_aliases(a))
+                            .collect();
+
+                        let fast_clone = builder.func.dfg.clone_inst(inst);
+                        if !srcloc.is_default() {
+                            builder.func.set_srcloc(fast_clone, srcloc);
+                        }
+                        for (arg, &resolved) in builder
+                            .func
+                            .dfg
+                            .inst_args_mut(fast_clone)
+                            .iter_mut()
+                            .zip(&resolved_args)
+                        {
+                            if let Some(&mapped) = fast_map.get(&resolved) {
+                                *arg = mapped;
+                            }
+                        }
+                        {
+                            let mut pos =
+                                FuncCursor::new(&mut builder.func).at_bottom(first.fast_block);
+                            pos.insert_inst(fast_clone);
+                        }
+
+                        let slow_clone = builder.func.dfg.clone_inst(inst);
+                        if !srcloc.is_default() {
+                            builder.func.set_srcloc(slow_clone, srcloc);
+                        }
+                        for (arg, &resolved) in builder
+                            .func
+                            .dfg
+                            .inst_args_mut(slow_clone)
+                            .iter_mut()
+                            .zip(&resolved_args)
+                        {
+                            if let Some(&mapped) = slow_map.get(&resolved) {
+                                *arg = mapped;
+                            }
+                        }
+                        {
+                            let mut pos =
+                                FuncCursor::new(&mut builder.func).at_bottom(first.slow_block);
+                            pos.insert_inst(slow_clone);
+                        }
+
+                        let orig_results: SmallVec<[ir::Value; 2]> =
+                            builder.func.dfg.inst_results(inst).iter().copied().collect();
+                        let fast_results: SmallVec<[ir::Value; 2]> = builder
+                            .func
+                            .dfg
+                            .inst_results(fast_clone)
+                            .iter()
+                            .copied()
+                            .collect();
+                        let slow_results: SmallVec<[ir::Value; 2]> = builder
+                            .func
+                            .dfg
+                            .inst_results(slow_clone)
+                            .iter()
+                            .copied()
+                            .collect();
+                        for ((orig_r, fast_r), slow_r) in
+                            orig_results.into_iter().zip(fast_results).zip(slow_results)
+                        {
+                            fast_map.insert(orig_r, fast_r);
+                            slow_map.insert(orig_r, slow_r);
+                            if builder.value_needs_stack_map(orig_r) {
+                                builder.declare_value_needs_stack_map(slow_r);
+                            }
+                        }
+                    }
+                    byte_offset += chain[j].aligned_size;
+                }
+            }
+
+            // 5. Terminate `first.fast_block` and `first.slow_block` with jumps
+            //    to `last.merge_block`.
+            let mut fast_args: SmallVec<[BlockArg; 10]> =
+                smallvec![last_fast_gc_ref.into(), last_fast_obj_ptr.into()];
+            let mut slow_args: SmallVec<[BlockArg; 10]> =
+                smallvec![last.gc_ref_slow.into(), last.obj_ptr_slow.into()];
+            for &ext_val in &external_vals {
+                fast_args.push(fast_map[&ext_val].into());
+                slow_args.push(slow_map[&ext_val].into());
+            }
+            {
+                let mut pos = FuncCursor::new(&mut builder.func).at_bottom(first.fast_block);
+                pos.ins().jump(last.merge_block, &fast_args);
+            }
+            {
+                let mut pos = FuncCursor::new(&mut builder.func).at_bottom(first.slow_block);
+                pos.ins().jump(last.merge_block, &slow_args);
+            }
+
+            // 6. Detach definitions, remove intermediate blocks, and alias
+            //    external values to `last.merge_block`'s appended parameters.
+            for j in 0..(m - 1) {
+                builder.func.dfg.detach_block_params(chain[j].merge_block);
+                for &inst in &step_inits[j] {
+                    builder.func.dfg.detach_inst_results(inst);
+                }
+                builder
+                    .func
+                    .layout
+                    .remove_block_and_insts(chain[j].merge_block);
+            }
+            for j in 1..m {
+                builder
+                    .func
+                    .layout
+                    .remove_block_and_insts(chain[j].fast_block);
+                builder
+                    .func
+                    .layout
+                    .remove_block_and_insts(chain[j].slow_block);
+            }
+            for (&ext_val, &param) in external_vals.iter().zip(&merged_params) {
+                builder.func.dfg.change_to_alias(ext_val, param);
+            }
+            break;
+        }
+
+        if end - start >= 2 {
+            start = end;
+        } else {
+            start += 1;
+        }
+    }
+
+    func_env.stacks.array_lengths.inline_allocs = allocs;
+    func_env.stacks.array_lengths.inline_allocs.clear();
+}
+
 /// Offscript: load the length of an array that a loop reads through an
 /// unchanged local once, in the loop's preheader, instead of on every access.
 ///
@@ -1828,8 +2645,10 @@ pub(crate) fn hoist_loop_array_lengths(
     func_env: &mut FuncEnvironment<'_>,
     builder: &mut FunctionBuilder<'_>,
 ) {
+    coalesce_inline_gc_allocs(func_env, builder);
     elide_fresh_card_marks(func_env, builder);
     hoist_gc_metadata(func_env, builder);
+    func_env.stacks.array_lengths.fresh_array_lens.clear();
     if func_env.stacks.array_lengths.loads.is_empty() {
         return;
     }
@@ -1951,41 +2770,69 @@ pub(crate) fn hoist_loop_array_lengths(
 /// at their common dominator removes that duplication without extending its
 /// live range all the way to function entry.
 fn hoist_gc_metadata(func_env: &mut FuncEnvironment<'_>, builder: &mut FunctionBuilder<'_>) {
-    use cranelift_codegen::cursor::Cursor;
-
     if !func_env.needs_gc_heap && func_env.gc_heap.is_none() {
         return;
     }
-    let Some(vmctx) = builder.func.special_param(ir::ArgumentPurpose::VMContext) else {
+    hoist_gc_metadata_func(
+        func_env.tunables,
+        func_env.isa.pointer_bytes(),
+        builder.func,
+        false,
+    );
+}
+
+fn hoist_gc_metadata_func(
+    tunables: &wasmtime_environ::Tunables,
+    ptr_size: u8,
+    func: &mut ir::Function,
+    post_inline: bool,
+) {
+    use cranelift_codegen::cursor::Cursor;
+
+    let Some(vmctx) = func.special_param(ir::ArgumentPurpose::VMContext) else {
         return;
     };
+    let num_blocks = func.layout.blocks().count();
+    // After module-wide inlining, very large functions (`--link whole` megabodies
+    // with 20+ inlined callees and many `tail` calls) saturate all 5 callee-saved
+    // GPRs on x86-64; extending metadata live ranges across the whole megabody
+    // evicts hot JS locals onto stack slots. Keep post-inlining metadata unification
+    // scoped to compact/medium functions (`<= 48` blocks).
+    if post_inline && num_blocks > 48 {
+        return;
+    }
+    let mut alias_regions = crate::alias_region::AliasRegions::new(ptr_size);
 
-    let type_ids = func_env
-        .alias_regions
-        .vmctx()
-        .type_ids()
-        .to_deferred_load(builder.func);
-    let store_context = func_env
-        .alias_regions
-        .vmctx()
-        .store_context()
-        .to_deferred_load(builder.func);
-    let memory_tunables =
-        wasmtime_environ::MemoryTunables::new(func_env.tunables, MemoryKind::GcHeap);
-    let stable_base = !func_env.tunables.unikernel_fixed_gc_heap
-        && !func_env
-            .tunables
+    let type_ids = alias_regions.vmctx().type_ids().to_deferred_load(func);
+    let gc_heap_data = alias_regions.vmctx().gc_heap_data().to_deferred_load(func);
+    let store_context = alias_regions.vmctx().store_context().to_deferred_load(func);
+    let memory_tunables = wasmtime_environ::MemoryTunables::new(tunables, MemoryKind::GcHeap);
+    let stable_base = !tunables.unikernel_fixed_gc_heap
+        && !tunables
             .gc_heap_memory_type()
             .memory_may_move(&memory_tunables);
     let heap_base = stable_base.then(|| {
-        func_env.alias_regions.vmstore_context_gc_heap_base_load(
-            builder.func,
+        alias_regions.vmstore_context_gc_heap_base_load(
+            func,
             ir::MemFlagsData::trusted().with_readonly().with_can_move(),
         )
     });
+    let card_table_biased = stable_base.then(|| {
+        let mut load = alias_regions
+            .vm_copying_heap_data()
+            .card_table_biased()
+            .to_deferred_load(func);
+        load.flags.set_readonly();
+        load.flags.set_can_move();
+        load
+    });
 
-    let func = &builder.func;
-    let matches_load = |inst, load: &Load| -> Option<ir::Value> {
+    let pinned_flags = |load: &Load| {
+        ir::MemFlagsData::trusted()
+            .with_readonly()
+            .with_alias_region(load.flags.alias_region())
+    };
+    let matches_load = |func: &ir::Function, inst, load: &Load| -> Option<ir::Value> {
         let ir::InstructionData::Load {
             opcode: ir::Opcode::Load,
             arg,
@@ -1995,29 +2842,47 @@ fn hoist_gc_metadata(func_env: &mut FuncEnvironment<'_>, builder: &mut FunctionB
         else {
             return None;
         };
+        let f = func.dfg.mem_flags[flags];
         (i32::from(offset) == i32::try_from(load.offset).unwrap()
-            && func.dfg.mem_flags[flags] == load.flags
+            && (f == load.flags || f == pinned_flags(load))
             && func.dfg.value_type(func.dfg.first_result(inst)) == load.ty)
             .then(|| func.dfg.resolve_aliases(arg))
     };
 
     let mut type_id_loads = SmallVec::<[_; 4]>::new();
+    let mut gc_heap_data_loads = SmallVec::<[_; 4]>::new();
     let mut heap_base_loads = SmallVec::<[_; 4]>::new();
+    let mut card_table_loads = SmallVec::<[_; 4]>::new();
     for block in func.layout.blocks() {
         for inst in func.layout.block_insts(block) {
-            if matches_load(inst, &type_ids) == Some(vmctx) {
+            if matches_load(func, inst, &type_ids) == Some(vmctx) {
                 type_id_loads.push((block, inst));
+            } else if matches_load(func, inst, &gc_heap_data) == Some(vmctx) {
+                gc_heap_data_loads.push((block, inst));
             } else if let Some(base) = &heap_base
-                && let Some(arg) = matches_load(inst, base)
+                && let Some(arg) = matches_load(func, inst, base)
                 && let Some(context_inst) = func.dfg.value_def(arg).inst()
-                && matches_load(context_inst, &store_context) == Some(vmctx)
+                && matches_load(func, context_inst, &store_context) == Some(vmctx)
             {
                 heap_base_loads.push((block, inst));
+            } else if let Some(ct) = &card_table_biased
+                && let Some(arg) = matches_load(func, inst, ct)
+                && let Some(hd_inst) = func.dfg.value_def(arg).inst()
+                && matches_load(func, hd_inst, &gc_heap_data) == Some(vmctx)
+            {
+                card_table_loads.push((block, inst));
             }
         }
     }
-    let across_blocks = |loads: &[(ir::Block, ir::Inst)]| matches!((loads.first(), loads.last()), (Some(first), Some(last)) if first.0 != last.0);
-    if !across_blocks(&type_id_loads) && !across_blocks(&heap_base_loads) {
+    let should_hoist = |loads: &[(ir::Block, ir::Inst)]| {
+        (post_inline && loads.len() >= 2)
+            || matches!((loads.first(), loads.last()), (Some(first), Some(last)) if first.0 != last.0)
+    };
+    if !should_hoist(&type_id_loads)
+        && !should_hoist(&gc_heap_data_loads)
+        && !should_hoist(&heap_base_loads)
+        && !should_hoist(&card_table_loads)
+    {
         return;
     }
 
@@ -2026,15 +2891,43 @@ fn hoist_gc_metadata(func_env: &mut FuncEnvironment<'_>, builder: &mut FunctionB
     let mut loops = cranelift_codegen::loop_analysis::LoopAnalysis::new();
     loops.compute(func, &cfg, &domtree);
 
-    for (loads, metadata, context) in [
-        (&mut type_id_loads, Some(type_ids), None),
-        (&mut heap_base_loads, heap_base, Some(store_context)),
+    #[derive(Clone, Copy)]
+    enum BaseKind {
+        Vmctx,
+        GcHeapData,
+        Load(Load),
+        ReuseGcHeapData(Load),
+    }
+
+    let mut hoisted_gc_heap_data: Option<(ir::Block, ir::Value)> = None;
+    for (loads, metadata, base_kind) in [
+        (&mut type_id_loads, Some(type_ids), BaseKind::Vmctx),
+        (
+            &mut gc_heap_data_loads,
+            Some(gc_heap_data),
+            BaseKind::GcHeapData,
+        ),
+        (
+            &mut heap_base_loads,
+            heap_base,
+            BaseKind::Load(store_context),
+        ),
+        (
+            &mut card_table_loads,
+            card_table_biased,
+            BaseKind::ReuseGcHeapData(gc_heap_data),
+        ),
     ] {
         let Some(mut pinned) = metadata else {
             continue;
         };
         loads.retain(|(block, _)| domtree.is_reachable(*block));
-        if !across_blocks(loads) {
+        if !should_hoist(loads) {
+            if matches!(base_kind, BaseKind::GcHeapData)
+                && let Some(&(b, inst)) = loads.first()
+            {
+                hoisted_gc_heap_data = Some((b, func.dfg.first_result(inst)));
+            }
             continue;
         }
         let mut common = loads[0].0;
@@ -2045,11 +2938,25 @@ fn hoist_gc_metadata(func_env: &mut FuncEnvironment<'_>, builder: &mut FunctionB
                     .expect("reachable blocks have a common dominator");
             }
         }
+        let mut hoisted_from_loop = false;
         while let Some(lp) = loops.innermost_loop(common) {
             let Some(parent) = domtree.idom(loops.loop_header(lp)) else {
                 break;
             };
             common = parent;
+            hoisted_from_loop = true;
+        }
+        // Avoid speculatively hoisting `gc_heap_data` or `card_table_biased`
+        // above fast-path SMI / IC early-return guards into an ancestor block
+        // that did not already touch `gc_heap_data` (unless hoisting out of a
+        // loop), and cap function size at 96 blocks to bound GPR pressure.
+        if matches!(
+            base_kind,
+            BaseKind::GcHeapData | BaseKind::ReuseGcHeapData(_)
+        ) && (num_blocks > 96
+            || (!hoisted_from_loop && !loads.iter().any(|&(b, _)| b == common)))
+        {
+            continue;
         }
 
         // The first matching load in this block may have users before the
@@ -2058,22 +2965,1195 @@ fn hoist_gc_metadata(func_env: &mut FuncEnvironment<'_>, builder: &mut FunctionB
             .iter()
             .find(|&&(block, _)| block == common)
             .map(|&(_, inst)| inst)
-            .or_else(|| builder.func.layout.last_inst(common))
+            .or_else(|| func.layout.last_inst(common))
         else {
             continue;
         };
-        let srcloc = builder.func.srcloc(anchor);
-        let mut cursor = FuncCursor::new(builder.func).at_inst(anchor);
+        let srcloc = func.srcloc(anchor);
+        let mut cursor = FuncCursor::new(func).at_inst(anchor);
         cursor.set_srcloc(srcloc);
-        pinned.flags = ir::MemFlagsData::trusted()
-            .with_readonly()
-            .with_alias_region(pinned.flags.alias_region());
-        let arg = context.map_or(vmctx, |load| load.emit(&mut cursor, vmctx));
+        pinned.flags = pinned_flags(&pinned);
+        let arg = match base_kind {
+            BaseKind::Vmctx | BaseKind::GcHeapData => vmctx,
+            BaseKind::Load(load) => load.emit(&mut cursor, vmctx),
+            BaseKind::ReuseGcHeapData(fallback) => match hoisted_gc_heap_data {
+                Some((hd_block, hd_val)) if domtree.block_dominates(hd_block, common) => hd_val,
+                _ => fallback.emit(&mut cursor, vmctx),
+            },
+        };
         let value = pinned.emit(&mut cursor, arg);
+        if matches!(base_kind, BaseKind::GcHeapData) {
+            hoisted_gc_heap_data = Some((common, value));
+        }
         let replacement = cursor.func.dfg.value_def(value).unwrap_inst();
         for &(_, inst) in loads.iter() {
             cursor.func.layout.remove_inst(inst);
             cursor.func.dfg.replace_with_aliases(inst, replacement);
+        }
+    }
+}
+
+/// Offscript: after Wasmtime's function inliner splices GC helper callees
+/// (e.g. `$make_js_array`, boxed-primitive constructors, wrapper helpers)
+/// into a caller, unify duplicate pinned metadata loads across caller and
+/// inlined callees and coalesce newly adjacent constant-size inline bump
+/// allocations across single-predecessor jump bridges.
+pub(crate) fn post_inline_gc_optimize(
+    tunables: &wasmtime_environ::Tunables,
+    ptr_size: u8,
+    pointer_type: ir::Type,
+    func: &mut ir::Function,
+) {
+    alias_single_pred_jump_params(func);
+    hoist_gc_metadata_func(tunables, ptr_size, func, true);
+    if pointer_type == ir::types::I64 && offscript_coalesce_gc_allocs() {
+        coalesce_post_inline_gc_allocs(ptr_size, func);
+    }
+}
+
+/// Cranelift's inliner lowers `call callee(a0, a1, ...)` into
+/// `jump callee_entry(a0, a1, ...)`, leaving `vmctx` and passed GC refs wrapped
+/// in single-predecessor block parameters until egraph runs. Resolving those
+/// trivial parameters in RPO exposes `vmctx` across nested inlined callees to
+/// `hoist_gc_metadata_func` and turns call-entry jumps into 0-arg bridges for
+/// `coalesce_post_inline_gc_allocs`.
+fn alias_single_pred_jump_params(func: &mut ir::Function) {
+    let Some(entry) = func.layout.entry_block() else {
+        return;
+    };
+    let mut pred_count = cranelift_entity::SecondaryMap::<ir::Block, u32>::with_default(0);
+    pred_count[entry] = 2; // Never strip function entry params.
+    for block in func.layout.blocks() {
+        for inst in func.layout.block_insts(block) {
+            for bc in func
+                .dfg
+                .insts[inst]
+                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+            {
+                let target = bc.block(&func.dfg.value_lists);
+                pred_count[target] = pred_count[target].saturating_add(1);
+            }
+        }
+    }
+
+    let mut visited = cranelift_entity::SecondaryMap::<ir::Block, bool>::with_default(false);
+    let mut queue = std::collections::VecDeque::new();
+    visited[entry] = true;
+    queue.push_back(entry);
+
+    while let Some(block) = queue.pop_front() {
+        let Some(term) = func.layout.last_inst(block) else {
+            continue;
+        };
+        if let ir::InstructionData::Jump { destination, .. } = func.dfg.insts[term] {
+            let target = destination.block(&func.dfg.value_lists);
+            let num_params = func.dfg.num_block_params(target);
+            if target != block
+                && pred_count[target] == 1
+                && num_params > 0
+                && destination.len(&func.dfg.value_lists) == num_params
+            {
+                let mut args: SmallVec<[ir::Value; 8]> = SmallVec::with_capacity(num_params);
+                let mut all_values = true;
+                for arg in destination.args(&func.dfg.value_lists) {
+                    if let Some(v) = arg.as_value() {
+                        args.push(v);
+                    } else {
+                        all_values = false;
+                        break;
+                    }
+                }
+                if all_values {
+                    let params: SmallVec<[ir::Value; 8]> =
+                        func.dfg.block_params(target).iter().copied().collect();
+                    let mut cleared = destination;
+                    cleared.clear(&mut func.dfg.value_lists);
+                    if let ir::InstructionData::Jump {
+                        destination: dst_mut,
+                        ..
+                    } = &mut func.dfg.insts[term]
+                    {
+                        *dst_mut = cleared;
+                    }
+                    func.dfg.detach_block_params(target);
+                    for (p, a) in params.into_iter().zip(args) {
+                        let resolved = func.dfg.resolve_aliases(a);
+                        if p != resolved {
+                            func.dfg.change_to_alias(p, resolved);
+                        }
+                    }
+                }
+            }
+        }
+        for bc in func
+            .dfg
+            .insts[term]
+            .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+        {
+            let succ = bc.block(&func.dfg.value_lists);
+            if !visited[succ] {
+                visited[succ] = true;
+                queue.push_back(succ);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PostInlineAlloc {
+    entry_b: ir::Block,
+    fast_b: ir::Block,
+    slow_b: ir::Block,
+    merge_b: ir::Block,
+    heap_data: ir::Value,
+    heap_base: ir::Value,
+    bump_32: ir::Value,
+    bump_64: ir::Value,
+    bump_32_inst: ir::Inst,
+    end_32_inst: ir::Inst,
+    bump_64_inst: ir::Inst,
+    new_bump_inst: ir::Inst,
+    end_64_inst: ir::Inst,
+    cond_inst: ir::Inst,
+    brif_inst: ir::Inst,
+    fast_bump_store_inst: ir::Inst,
+    obj_ptr_fast: ir::Value,
+    obj_ptr_fast_inst: ir::Inst,
+    fast_jump_inst: ir::Inst,
+    slow_jump_inst: ir::Inst,
+    total_size: u32,
+    chain_len: usize,
+}
+
+fn remap_inst_operands(
+    dfg: &mut ir::DataFlowGraph,
+    inst: ir::Inst,
+    map: &std::collections::HashMap<ir::Value, ir::Value>,
+) {
+    let resolved_args: SmallVec<[ir::Value; 6]> = dfg
+        .inst_args(inst)
+        .iter()
+        .map(|&a| dfg.resolve_aliases(a))
+        .collect();
+    for (slot, &resolved) in dfg.inst_args_mut(inst).iter_mut().zip(&resolved_args) {
+        if let Some(&mapped) = map.get(&resolved) {
+            *slot = mapped;
+        }
+    }
+    let mut tmp_bcs: SmallVec<[ir::BlockCall; 2]> = dfg.insts[inst]
+        .branch_destination(&dfg.jump_tables, &dfg.exception_tables)
+        .iter()
+        .copied()
+        .collect();
+    let mut changed_bc = false;
+    for bc in &mut tmp_bcs {
+        let orig: SmallVec<[ir::BlockArg; 8]> = bc.args(&dfg.value_lists).collect();
+        let mut any = false;
+        let mut updated: SmallVec<[ir::BlockArg; 8]> = SmallVec::with_capacity(orig.len());
+        for arg in orig {
+            if let ir::BlockArg::Value(v) = arg {
+                let rv = dfg.resolve_aliases(v);
+                if let Some(&mapped) = map.get(&rv) {
+                    updated.push(ir::BlockArg::Value(mapped));
+                    any = true;
+                    continue;
+                }
+            }
+            updated.push(arg);
+        }
+        if any {
+            bc.clear(&mut dfg.value_lists);
+            bc.extend(updated, &mut dfg.value_lists);
+            changed_bc = true;
+        }
+    }
+    if changed_bc {
+        for (dst, src) in dfg.insts[inst]
+            .branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables)
+            .iter_mut()
+            .zip(tmp_bcs)
+        {
+            *dst = src;
+        }
+    }
+}
+
+fn coalesce_post_inline_gc_allocs(ptr_size: u8, func: &mut ir::Function) {
+    use cranelift_codegen::cursor::Cursor;
+
+    const MAX_CHAIN_LEN: usize = 6;
+    const MAX_CHAIN_BYTES: u32 = 4096;
+    const MAX_BETWEEN_INSTS: usize = 36;
+
+    let Some(vmctx) = func.special_param(ir::ArgumentPurpose::VMContext) else {
+        return;
+    };
+    let mut alias_regions = crate::alias_region::AliasRegions::new(ptr_size);
+    let gc_heap_data_meta = alias_regions.vmctx().gc_heap_data().to_deferred_load(func);
+    let store_ctx_meta = alias_regions.vmctx().store_context().to_deferred_load(func);
+    let heap_base_meta = alias_regions.vmstore_context_gc_heap_base_load(
+        func,
+        ir::MemFlagsData::trusted().with_readonly().with_can_move(),
+    );
+    let bump_load = alias_regions
+        .vm_copying_heap_data()
+        .bump_ptr()
+        .to_deferred_load(func);
+    let end_load = alias_regions
+        .vm_copying_heap_data()
+        .active_space_end()
+        .to_deferred_load(func);
+    let bump_region = bump_load.flags.alias_region();
+    let end_region = end_load.flags.alias_region();
+    let bump_off = i32::try_from(bump_load.offset).unwrap();
+    let end_off = i32::try_from(end_load.offset).unwrap();
+
+    let recompute_counts = |func: &ir::Function,
+                            pred_count: &mut cranelift_entity::SecondaryMap<ir::Block, u32>,
+                            use_count: &mut cranelift_entity::SecondaryMap<ir::Value, u32>| {
+        pred_count.clear();
+        use_count.clear();
+        for block in func.layout.blocks() {
+            for inst in func.layout.block_insts(block) {
+                for bc in func.dfg.insts[inst]
+                    .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+                {
+                    let target = bc.block(&func.dfg.value_lists);
+                    pred_count[target] = pred_count[target].saturating_add(1);
+                }
+                for_each_inst_value(func, inst, |val| {
+                    let resolved = func.dfg.resolve_aliases(val);
+                    use_count[resolved] = use_count[resolved].saturating_add(1);
+                });
+            }
+        }
+    };
+
+    let detect_diamond = |func: &ir::Function,
+                          pred_count: &cranelift_entity::SecondaryMap<ir::Block, u32>,
+                          entry_b: ir::Block|
+     -> Option<PostInlineAlloc> {
+        let brif_inst = func.layout.last_inst(entry_b)?;
+        let ir::InstructionData::Brif {
+            arg: cond_arg,
+            blocks: [b_then, b_else],
+            ..
+        } = func.dfg.insts[brif_inst]
+        else {
+            return None;
+        };
+        if b_then.len(&func.dfg.value_lists) != 0 || b_else.len(&func.dfg.value_lists) != 0 {
+            return None;
+        }
+        let fast_b = b_then.block(&func.dfg.value_lists);
+        let slow_b = b_else.block(&func.dfg.value_lists);
+        if fast_b == slow_b
+            || func.layout.is_cold(fast_b)
+            || !func.layout.is_cold(slow_b)
+            || pred_count[fast_b] != 1
+            || pred_count[slow_b] != 1
+        {
+            return None;
+        }
+        let fast_jump_inst = func.layout.last_inst(fast_b)?;
+        let slow_jump_inst = func.layout.last_inst(slow_b)?;
+        let (
+            ir::InstructionData::Jump {
+                destination: fast_dest,
+                ..
+            },
+            ir::InstructionData::Jump {
+                destination: slow_dest,
+                ..
+            },
+        ) = (func.dfg.insts[fast_jump_inst], func.dfg.insts[slow_jump_inst])
+        else {
+            return None;
+        };
+        let merge_b = fast_dest.block(&func.dfg.value_lists);
+        let num_merge_params = func.dfg.num_block_params(merge_b);
+        if slow_dest.block(&func.dfg.value_lists) != merge_b
+            || pred_count[merge_b] != 2
+            || num_merge_params < 2
+            || fast_dest.len(&func.dfg.value_lists) != num_merge_params
+            || slow_dest.len(&func.dfg.value_lists) != num_merge_params
+        {
+            return None;
+        }
+
+        let cond_val = func.dfg.resolve_aliases(cond_arg);
+        let cond_inst = func.dfg.value_def(cond_val).inst()?;
+        if func.layout.inst_block(cond_inst) != Some(entry_b) {
+            return None;
+        }
+        let ir::InstructionData::IntCompare {
+            opcode: ir::Opcode::Icmp,
+            cond: ir::condcodes::IntCC::UnsignedLessThanOrEqual,
+            args: [new_bump_arg, end_64_arg],
+        } = func.dfg.insts[cond_inst]
+        else {
+            return None;
+        };
+        let new_bump_val = func.dfg.resolve_aliases(new_bump_arg);
+        let new_bump_inst = func.dfg.value_def(new_bump_val).inst()?;
+        if func.layout.inst_block(new_bump_inst) != Some(entry_b) {
+            return None;
+        }
+        let ir::InstructionData::Binary {
+            opcode: ir::Opcode::Iadd,
+            args: [nb_a, nb_b],
+        } = func.dfg.insts[new_bump_inst]
+        else {
+            return None;
+        };
+        let r_nba = func.dfg.resolve_aliases(nb_a);
+        let r_nbb = func.dfg.resolve_aliases(nb_b);
+        let const_i64 = |v: ir::Value| -> Option<u32> {
+            let inst = func.dfg.value_def(v).inst()?;
+            let ir::InstructionData::UnaryImm {
+                opcode: ir::Opcode::Iconst,
+                imm,
+            } = func.dfg.insts[inst]
+            else {
+                return None;
+            };
+            let bits = u64::try_from(imm.bits()).ok()?;
+            let sz = u32::try_from(bits).ok()?;
+            (sz >= 8 && sz <= MAX_CHAIN_BYTES && sz % 8 == 0).then_some(sz)
+        };
+        let (bump_64, aligned_size) = if let Some(sz) = const_i64(r_nbb) {
+            (r_nba, sz)
+        } else if let Some(sz) = const_i64(r_nba) {
+            (r_nbb, sz)
+        } else {
+            return None;
+        };
+
+        let bump_64_inst = func.dfg.value_def(bump_64).inst()?;
+        if func.layout.inst_block(bump_64_inst) != Some(entry_b)
+            || func.dfg.value_type(bump_64) != ir::types::I64
+        {
+            return None;
+        }
+        let ir::InstructionData::Unary {
+            opcode: ir::Opcode::Uextend,
+            arg: bump_32_arg,
+        } = func.dfg.insts[bump_64_inst]
+        else {
+            return None;
+        };
+        let bump_32 = func.dfg.resolve_aliases(bump_32_arg);
+        let bump_32_inst = func.dfg.value_def(bump_32).inst()?;
+        if func.layout.inst_block(bump_32_inst) != Some(entry_b)
+            || func.dfg.value_type(bump_32) != ir::types::I32
+        {
+            return None;
+        }
+        let ir::InstructionData::Load {
+            opcode: ir::Opcode::Load,
+            arg: hd1,
+            offset: o1,
+            flags: f1,
+        } = func.dfg.insts[bump_32_inst]
+        else {
+            return None;
+        };
+        if i32::from(o1) != bump_off || func.dfg.mem_flags[f1] != bump_load.flags {
+            return None;
+        }
+
+        let end_64 = func.dfg.resolve_aliases(end_64_arg);
+        let end_64_inst = func.dfg.value_def(end_64).inst()?;
+        if func.layout.inst_block(end_64_inst) != Some(entry_b)
+            || func.dfg.value_type(end_64) != ir::types::I64
+        {
+            return None;
+        }
+        let ir::InstructionData::Unary {
+            opcode: ir::Opcode::Uextend,
+            arg: end_32_arg,
+        } = func.dfg.insts[end_64_inst]
+        else {
+            return None;
+        };
+        let end_32 = func.dfg.resolve_aliases(end_32_arg);
+        let end_32_inst = func.dfg.value_def(end_32).inst()?;
+        if func.layout.inst_block(end_32_inst) != Some(entry_b)
+            || func.dfg.value_type(end_32) != ir::types::I32
+        {
+            return None;
+        }
+        let ir::InstructionData::Load {
+            opcode: ir::Opcode::Load,
+            arg: hd2,
+            offset: o2,
+            flags: f2,
+        } = func.dfg.insts[end_32_inst]
+        else {
+            return None;
+        };
+        let heap_data = func.dfg.resolve_aliases(hd1);
+        if i32::from(o2) != end_off
+            || func.dfg.mem_flags[f2] != end_load.flags
+            || func.dfg.resolve_aliases(hd2) != heap_data
+        {
+            return None;
+        }
+
+        // Validate `fast_b` and extract `fast_bump_store_inst`, `obj_ptr_fast`, `heap_base`.
+        let mut fast_args = fast_dest.args(&func.dfg.value_lists);
+        let fj_arg0 = func.dfg.resolve_aliases(fast_args.next()?.as_value()?);
+        let fj_arg1 = func.dfg.resolve_aliases(fast_args.next()?.as_value()?);
+        if fj_arg0 != bump_32 {
+            return None;
+        }
+        let obj_ptr_fast = fj_arg1;
+        let obj_ptr_fast_inst = func.dfg.value_def(obj_ptr_fast).inst()?;
+        if func.layout.inst_block(obj_ptr_fast_inst) != Some(fast_b) {
+            return None;
+        }
+        let ir::InstructionData::Binary {
+            opcode: ir::Opcode::Iadd,
+            args: [op_a, op_b],
+        } = func.dfg.insts[obj_ptr_fast_inst]
+        else {
+            return None;
+        };
+        let r_opa = func.dfg.resolve_aliases(op_a);
+        let r_opb = func.dfg.resolve_aliases(op_b);
+        let is_bump_64 = |v: ir::Value| -> bool {
+            v == bump_64
+                || func.dfg.value_def(v).inst().is_some_and(|ui| {
+                    func.dfg.value_type(v) == ir::types::I64
+                        && matches!(
+                            func.dfg.insts[ui],
+                            ir::InstructionData::Unary {
+                                opcode: ir::Opcode::Uextend,
+                                arg,
+                            } if func.dfg.resolve_aliases(arg) == bump_32
+                        )
+                })
+        };
+        let heap_base = if is_bump_64(r_opa) {
+            r_opb
+        } else if is_bump_64(r_opb) {
+            r_opa
+        } else {
+            return None;
+        };
+        if func
+            .dfg
+            .value_def(heap_base)
+            .inst()
+            .and_then(|i| func.layout.inst_block(i))
+            == Some(fast_b)
+        {
+            return None;
+        }
+
+        let mut fast_bump_store_inst = None;
+        for inst in func.layout.block_insts(fast_b) {
+            if inst == fast_jump_inst {
+                continue;
+            }
+            let data = &func.dfg.insts[inst];
+            let op = data.opcode();
+            if op.is_call() || op.is_branch() || op.is_terminator() || op.is_return() {
+                return None;
+            }
+            if op.can_store() {
+                match *data {
+                    ir::InstructionData::Store {
+                        opcode: ir::Opcode::Istore32,
+                        args: [sval, saddr],
+                        offset,
+                        flags,
+                    } if i32::from(offset) == bump_off
+                        && func.dfg.mem_flags[flags] == bump_load.flags
+                        && func.dfg.resolve_aliases(saddr) == heap_data =>
+                    {
+                        if fast_bump_store_inst.is_some() {
+                            return None;
+                        }
+                        let rsval = func.dfg.resolve_aliases(sval);
+                        let valid_bump_val = rsval == new_bump_val
+                            || func.dfg.value_def(rsval).inst().is_some_and(|si| {
+                                matches!(
+                                    func.dfg.insts[si],
+                                    ir::InstructionData::Binary {
+                                        opcode: ir::Opcode::Iadd,
+                                        args: [sa, sb],
+                                    } if (is_bump_64(func.dfg.resolve_aliases(sa))
+                                        && const_i64(func.dfg.resolve_aliases(sb))
+                                            == Some(aligned_size))
+                                        || (is_bump_64(func.dfg.resolve_aliases(sb))
+                                            && const_i64(func.dfg.resolve_aliases(sa))
+                                                == Some(aligned_size))
+                                )
+                            });
+                        if !valid_bump_val {
+                            return None;
+                        }
+                        fast_bump_store_inst = Some(inst);
+                    }
+                    ir::InstructionData::Store {
+                        opcode: ir::Opcode::Store,
+                        args: [sval, saddr],
+                        ..
+                    } if func.dfg.resolve_aliases(saddr) == obj_ptr_fast
+                        && func.dfg.resolve_aliases(sval) != obj_ptr_fast => {}
+                    _ => return None,
+                }
+            } else if op.can_load() {
+                match *data {
+                    ir::InstructionData::Load { flags, .. }
+                        if func.dfg.mem_flags[flags].trap_code().is_none()
+                            && func.dfg.mem_flags[flags].readonly() => {}
+                    _ => return None,
+                }
+            } else if op.can_trap() {
+                return None;
+            }
+        }
+        let fast_bump_store_inst = fast_bump_store_inst?;
+
+        // Validate `slow_b`: has at least one `call` (`gc_alloc_raw`) and no
+        // branches/traps before `slow_jump_inst`.
+        let mut has_slow_call = false;
+        for inst in func.layout.block_insts(slow_b) {
+            if inst == slow_jump_inst {
+                continue;
+            }
+            let data = &func.dfg.insts[inst];
+            let op = data.opcode();
+            if op == ir::Opcode::Call {
+                has_slow_call = true;
+            } else if op.is_call()
+                || op.is_branch()
+                || op.is_terminator()
+                || op.is_return()
+            {
+                return None;
+            } else if op.can_load() {
+                let ok = matches!(
+                    *data,
+                    ir::InstructionData::Load { flags, .. }
+                    | ir::InstructionData::LoadNoOffset { flags, .. }
+                    if func.dfg.mem_flags[flags].trap_code().is_none()
+                );
+                if !ok {
+                    return None;
+                }
+            } else if op.can_store() {
+                let ok = matches!(
+                    *data,
+                    ir::InstructionData::Store { flags, .. }
+                    | ir::InstructionData::StoreNoOffset { flags, .. }
+                    if func.dfg.mem_flags[flags].trap_code().is_none()
+                );
+                if !ok {
+                    return None;
+                }
+            } else if op.can_trap() {
+                return None;
+            }
+        }
+        if !has_slow_call {
+            return None;
+        }
+
+        Some(PostInlineAlloc {
+            entry_b,
+            fast_b,
+            slow_b,
+            merge_b,
+            heap_data,
+            heap_base,
+            bump_32,
+            bump_64,
+            bump_32_inst,
+            end_32_inst,
+            bump_64_inst,
+            new_bump_inst,
+            end_64_inst,
+            cond_inst,
+            brif_inst,
+            fast_bump_store_inst,
+            obj_ptr_fast,
+            obj_ptr_fast_inst,
+            fast_jump_inst,
+            slow_jump_inst,
+            total_size: aligned_size,
+            chain_len: 1,
+        })
+    };
+
+    let mut pred_count = cranelift_entity::SecondaryMap::<ir::Block, u32>::with_default(0);
+    let mut use_count = cranelift_entity::SecondaryMap::<ir::Value, u32>::with_default(0);
+    recompute_counts(func, &mut pred_count, &mut use_count);
+
+    let block_order: Vec<ir::Block> = func.layout.blocks().collect();
+    for entry_b in block_order {
+        if !func.layout.is_block_inserted(entry_b) {
+            continue;
+        }
+        let Some(mut cur_alloc) = detect_diamond(func, &pred_count, entry_b) else {
+            continue;
+        };
+
+        while cur_alloc.chain_len < MAX_CHAIN_LEN {
+            // Walk 0..=4 single-predecessor 0-arg `jump` hops from `cur_alloc.merge_b`
+            // to find a candidate next diamond `next_alloc`.
+            let mut bridge_blocks: SmallVec<[ir::Block; 6]> = smallvec![cur_alloc.merge_b];
+            let mut next_alloc_opt = detect_diamond(func, &pred_count, cur_alloc.merge_b);
+            while next_alloc_opt.is_none() && bridge_blocks.len() < 5 {
+                let tail = *bridge_blocks.last().unwrap();
+                let Some(last_i) = func.layout.last_inst(tail) else {
+                    break;
+                };
+                let ir::InstructionData::Jump { destination, .. } = func.dfg.insts[last_i] else {
+                    break;
+                };
+                if destination.len(&func.dfg.value_lists) != 0 {
+                    break;
+                }
+                let target = destination.block(&func.dfg.value_lists);
+                if pred_count[target] != 1
+                    || func.dfg.num_block_params(target) != 0
+                    || target == cur_alloc.entry_b
+                    || bridge_blocks.contains(&target)
+                {
+                    break;
+                }
+                bridge_blocks.push(target);
+                next_alloc_opt = detect_diamond(func, &pred_count, target);
+            }
+            let Some(next_alloc) = next_alloc_opt else {
+                break;
+            };
+            if next_alloc.entry_b == cur_alloc.entry_b {
+                break;
+            }
+            let Some(new_total) = cur_alloc
+                .total_size
+                .checked_add(next_alloc.total_size)
+                .filter(|&sum| sum <= MAX_CHAIN_BYTES)
+            else {
+                break;
+            };
+            let matches_meta_load = |val: ir::Value, load: &Load| -> Option<ir::Value> {
+                let inst = func.dfg.value_def(val).inst()?;
+                let ir::InstructionData::Load {
+                    opcode: ir::Opcode::Load,
+                    arg,
+                    offset,
+                    flags,
+                } = func.dfg.insts[inst]
+                else {
+                    return None;
+                };
+                let f = func.dfg.mem_flags[flags];
+                let pinned = ir::MemFlagsData::trusted()
+                    .with_readonly()
+                    .with_alias_region(load.flags.alias_region());
+                (i32::from(offset) == i32::try_from(load.offset).unwrap()
+                    && (f == load.flags || f == pinned)
+                    && func.dfg.value_type(val) == load.ty)
+                    .then(|| func.dfg.resolve_aliases(arg))
+            };
+            let is_vmctx_hd = |v: ir::Value| matches_meta_load(v, &gc_heap_data_meta) == Some(vmctx);
+            let is_vmctx_hb = |v: ir::Value| {
+                matches_meta_load(v, &heap_base_meta)
+                    .and_then(|sc| matches_meta_load(sc, &store_ctx_meta))
+                    == Some(vmctx)
+            };
+            let same_hd = cur_alloc.heap_data == next_alloc.heap_data
+                || (is_vmctx_hd(cur_alloc.heap_data) && is_vmctx_hd(next_alloc.heap_data));
+            let same_hb = cur_alloc.heap_base == next_alloc.heap_base
+                || (is_vmctx_hb(cur_alloc.heap_base) && is_vmctx_hb(next_alloc.heap_base));
+            if !same_hd || !same_hb {
+                break;
+            }
+            let def_in_bridges = |v: ir::Value| -> bool {
+                match func.dfg.value_def(v) {
+                    ir::ValueDef::Param(b, _) => bridge_blocks.contains(&b),
+                    ir::ValueDef::Result(i, _) => func
+                        .layout
+                        .inst_block(i)
+                        .is_some_and(|b| bridge_blocks.contains(&b)),
+                    ir::ValueDef::Union(_, _) => true,
+                }
+            };
+            if def_in_bridges(cur_alloc.heap_data) || def_in_bridges(cur_alloc.heap_base) {
+                break;
+            }
+
+            let b_prelude = [
+                next_alloc.bump_32_inst,
+                next_alloc.end_32_inst,
+                next_alloc.bump_64_inst,
+                next_alloc.new_bump_inst,
+                next_alloc.end_64_inst,
+                next_alloc.cond_inst,
+                next_alloc.brif_inst,
+            ];
+            let mut bridge_jumps: SmallVec<[ir::Inst; 5]> = SmallVec::new();
+            for &bb in &bridge_blocks[..bridge_blocks.len() - 1] {
+                bridge_jumps.push(func.layout.last_inst(bb).unwrap());
+            }
+
+            // Verify that in `next_alloc.entry_b`, once `bump_32_inst` or
+            // `end_32_inst` appears, only `b_prelude` or pure `Iconst`s follow.
+            let mut seen_b_prelude = false;
+            let mut prelude_clean = true;
+            for inst in func.layout.block_insts(next_alloc.entry_b) {
+                if b_prelude.contains(&inst) {
+                    seen_b_prelude = true;
+                } else if seen_b_prelude
+                    && !matches!(
+                        func.dfg.insts[inst],
+                        ir::InstructionData::UnaryImm {
+                            opcode: ir::Opcode::Iconst,
+                            ..
+                        }
+                    )
+                {
+                    prelude_clean = false;
+                    break;
+                }
+            }
+            if !prelude_clean || !seen_b_prelude {
+                break;
+            }
+
+            let mut between_insts: Vec<ir::Inst> = Vec::new();
+            for &bb in &bridge_blocks {
+                for inst in func.layout.block_insts(bb) {
+                    if !bridge_jumps.contains(&inst) && !b_prelude.contains(&inst) {
+                        between_insts.push(inst);
+                    }
+                }
+            }
+            if between_insts.len() > MAX_BETWEEN_INSTS {
+                break;
+            }
+
+            let is_hoistable = |func: &ir::Function, inst: ir::Inst| -> bool {
+                matches!(
+                    func.dfg.insts[inst].opcode(),
+                    ir::Opcode::Iconst
+                        | ir::Opcode::F32const
+                        | ir::Opcode::F64const
+                        | ir::Opcode::StackAddr
+                )
+            };
+
+            // Validate `between_insts`.
+            let a_obj_ptr_param = func.dfg.block_params(cur_alloc.merge_b)[1];
+            let mut raw_ptrs: SmallVec<[ir::Value; 8]> = smallvec![a_obj_ptr_param];
+            let mut raw_ptr_uses: SmallVec<[u32; 8]> = smallvec![0];
+            let mut between_ok = true;
+            for &inst in &between_insts {
+                let data = &func.dfg.insts[inst];
+                let op = data.opcode();
+                if op.is_call()
+                    || op.is_branch()
+                    || op.is_terminator()
+                    || op.is_return()
+                    || op == ir::Opcode::StackSwitch
+                {
+                    between_ok = false;
+                    break;
+                }
+                let mut touches_raw = false;
+                for_each_inst_value(func, inst, |val| {
+                    let rv = func.dfg.resolve_aliases(val);
+                    if let Some(pos) = raw_ptrs.iter().position(|&p| p == rv) {
+                        raw_ptr_uses[pos] += 1;
+                        touches_raw = true;
+                    }
+                });
+                if touches_raw {
+                    let is_iconst = |v: ir::Value| {
+                        func.dfg.value_def(v).inst().is_some_and(|i| {
+                            matches!(
+                                func.dfg.insts[i],
+                                ir::InstructionData::UnaryImm {
+                                    opcode: ir::Opcode::Iconst,
+                                    ..
+                                }
+                            )
+                        })
+                    };
+                    match *data {
+                        ir::InstructionData::Binary {
+                            opcode: ir::Opcode::Iadd,
+                            args: [a, b],
+                        } => {
+                            let ra = func.dfg.resolve_aliases(a);
+                            let rb = func.dfg.resolve_aliases(b);
+                            if (raw_ptrs.contains(&ra) && !raw_ptrs.contains(&rb) && is_iconst(rb))
+                                || (raw_ptrs.contains(&rb)
+                                    && !raw_ptrs.contains(&ra)
+                                    && is_iconst(ra))
+                            {
+                                raw_ptrs.push(func.dfg.first_result(inst));
+                                raw_ptr_uses.push(0);
+                            } else {
+                                between_ok = false;
+                                break;
+                            }
+                        }
+                        ir::InstructionData::Store {
+                            opcode:
+                                ir::Opcode::Store
+                                | ir::Opcode::Istore8
+                                | ir::Opcode::Istore16
+                                | ir::Opcode::Istore32,
+                            args: [v_arg, a_arg],
+                            ..
+                        } => {
+                            let rv = func.dfg.resolve_aliases(v_arg);
+                            let ra = func.dfg.resolve_aliases(a_arg);
+                            if !raw_ptrs.contains(&ra) || raw_ptrs.contains(&rv) {
+                                between_ok = false;
+                                break;
+                            }
+                        }
+                        _ => {
+                            between_ok = false;
+                            break;
+                        }
+                    }
+                } else if op.can_store() {
+                    // Permit only `safepoints.rs` stack-slot spill stores (`store notrap` to `stack_addr`).
+                    let ok_spill = match *data {
+                        ir::InstructionData::Store {
+                            opcode: ir::Opcode::Store,
+                            args: [_, a_arg],
+                            flags,
+                            ..
+                        } if func.dfg.mem_flags[flags].trap_code().is_none() => {
+                            let ra = func.dfg.resolve_aliases(a_arg);
+                            func.dfg
+                                .value_def(ra)
+                                .inst()
+                                .is_some_and(|ai| func.dfg.insts[ai].opcode() == ir::Opcode::StackAddr)
+                        }
+                        _ => false,
+                    };
+                    if !ok_spill {
+                        between_ok = false;
+                        break;
+                    }
+                } else if op.can_load() {
+                    let ok_load = match *data {
+                        ir::InstructionData::Load { flags, .. }
+                        | ir::InstructionData::LoadNoOffset { flags, .. } => {
+                            let mf = func.dfg.mem_flags[flags];
+                            mf.trap_code().is_none()
+                                && mf.alias_region() != bump_region
+                                && mf.alias_region() != end_region
+                        }
+                        _ => false,
+                    };
+                    if !ok_load {
+                        between_ok = false;
+                        break;
+                    }
+                } else if op.can_trap() {
+                    between_ok = false;
+                    break;
+                }
+            }
+            if !between_ok
+                || raw_ptrs
+                    .iter()
+                    .zip(&raw_ptr_uses)
+                    .any(|(&p, &u)| use_count[p] != u)
+            {
+                break;
+            }
+
+            // Ensure no non-hoistable value defined in `bridge_blocks` or `next_alloc.fast_b`
+            // escapes `{bridge_blocks, next_alloc.fast_b, next_alloc.slow_b}`.
+            let mut confined_defs: Vec<(ir::Value, u32)> = Vec::new();
+            for &p in func.dfg.block_params(cur_alloc.merge_b) {
+                confined_defs.push((p, 0));
+            }
+            for &inst in &between_insts {
+                if !is_hoistable(func, inst) {
+                    for &r in func.dfg.inst_results(inst) {
+                        confined_defs.push((r, 0));
+                    }
+                }
+            }
+            for &inst in &b_prelude {
+                for &r in func.dfg.inst_results(inst) {
+                    confined_defs.push((r, 0));
+                }
+            }
+            for inst in func.layout.block_insts(next_alloc.fast_b) {
+                if !is_hoistable(func, inst) {
+                    for &r in func.dfg.inst_results(inst) {
+                        confined_defs.push((r, 0));
+                    }
+                }
+            }
+            for &blk in bridge_blocks
+                .iter()
+                .chain([&next_alloc.fast_b, &next_alloc.slow_b])
+            {
+                for inst in func.layout.block_insts(blk) {
+                    for_each_inst_value(func, inst, |val| {
+                        let rv = func.dfg.resolve_aliases(val);
+                        if let Some(entry) = confined_defs.iter_mut().find(|(v, _)| *v == rv) {
+                            entry.1 += 1;
+                        }
+                    });
+                }
+            }
+            if confined_defs
+                .iter()
+                .any(|&(v, local_u)| use_count[v] != local_u)
+            {
+                break;
+            }
+
+            // All checks passed! Fold `next_alloc` into `cur_alloc`.
+            // 1. Hoist constant / stack_addr defs out of `between_insts` and
+            //    `next_alloc.fast_b` into `cur_alloc.entry_b` before `bump_32_inst`.
+            let anchor_prelude = if func
+                .layout
+                .block_insts(cur_alloc.entry_b)
+                .position(|i| i == cur_alloc.end_32_inst)
+                < func
+                    .layout
+                    .block_insts(cur_alloc.entry_b)
+                    .position(|i| i == cur_alloc.bump_32_inst)
+            {
+                cur_alloc.end_32_inst
+            } else {
+                cur_alloc.bump_32_inst
+            };
+            between_insts.retain(|&inst| {
+                if is_hoistable(func, inst) {
+                    func.layout.remove_inst(inst);
+                    let mut pos = FuncCursor::new(func).at_inst(anchor_prelude);
+                    pos.insert_inst(inst);
+                    false
+                } else {
+                    true
+                }
+            });
+            let fast_b_insts_snapshot: SmallVec<[ir::Inst; 16]> =
+                func.layout.block_insts(next_alloc.fast_b).collect();
+            for inst in fast_b_insts_snapshot {
+                if is_hoistable(func, inst) {
+                    func.layout.remove_inst(inst);
+                    let mut pos = FuncCursor::new(func).at_inst(anchor_prelude);
+                    pos.insert_inst(inst);
+                }
+            }
+
+            // 2. Update `cur_alloc`'s bump capacity check and fast bump store to `new_total`.
+            let new_total_val = {
+                let mut pos = FuncCursor::new(func).at_inst(cur_alloc.new_bump_inst);
+                pos.ins().iconst(ir::types::I64, i64::from(new_total))
+            };
+            let first_nb_is_bump = matches!(
+                func.dfg.insts[cur_alloc.new_bump_inst],
+                ir::InstructionData::Binary {
+                    opcode: ir::Opcode::Iadd,
+                    args: [a, _],
+                } if func.dfg.resolve_aliases(a) == cur_alloc.bump_64
+            );
+            if let ir::InstructionData::Binary {
+                opcode: ir::Opcode::Iadd,
+                args: [a, b],
+            } = &mut func.dfg.insts[cur_alloc.new_bump_inst]
+            {
+                if first_nb_is_bump {
+                    *b = new_total_val;
+                } else {
+                    *a = new_total_val;
+                }
+            }
+            let new_bump_res = func.dfg.first_result(cur_alloc.new_bump_inst);
+            if let ir::InstructionData::Store {
+                opcode: ir::Opcode::Istore32,
+                args: [sval, _],
+                ..
+            } = &mut func.dfg.insts[cur_alloc.fast_bump_store_inst]
+            {
+                *sval = new_bump_res;
+            }
+
+            // 3. Build `fast_map` and `slow_map` from `cur_alloc`'s merge jumps,
+            //    and remove `cur_alloc.fast_jump_inst` & `cur_alloc.slow_jump_inst`.
+            let mut fast_map: std::collections::HashMap<ir::Value, ir::Value> =
+                std::collections::HashMap::new();
+            let mut slow_map: std::collections::HashMap<ir::Value, ir::Value> =
+                std::collections::HashMap::new();
+            {
+                let ir::InstructionData::Jump {
+                    destination: fj, ..
+                } = func.dfg.insts[cur_alloc.fast_jump_inst]
+                else {
+                    unreachable!()
+                };
+                let ir::InstructionData::Jump {
+                    destination: sj, ..
+                } = func.dfg.insts[cur_alloc.slow_jump_inst]
+                else {
+                    unreachable!()
+                };
+                let f_vals: SmallVec<[ir::Value; 8]> = fj
+                    .args(&func.dfg.value_lists)
+                    .map(|a| func.dfg.resolve_aliases(a.as_value().unwrap()))
+                    .collect();
+                let s_vals: SmallVec<[ir::Value; 8]> = sj
+                    .args(&func.dfg.value_lists)
+                    .map(|a| func.dfg.resolve_aliases(a.as_value().unwrap()))
+                    .collect();
+                for ((&param, &fv), &sv) in func
+                    .dfg
+                    .block_params(cur_alloc.merge_b)
+                    .iter()
+                    .zip(&f_vals)
+                    .zip(&s_vals)
+                {
+                    fast_map.insert(param, fv);
+                    slow_map.insert(param, sv);
+                }
+            }
+            func.layout.remove_inst(cur_alloc.fast_jump_inst);
+            func.layout.remove_inst(cur_alloc.slow_jump_inst);
+
+            // 4. Clone `between_insts` onto `cur_alloc.fast_b` and `cur_alloc.slow_b`.
+            for &inst in &between_insts {
+                let srcloc = func.srcloc(inst);
+
+                let f_clone = func.dfg.clone_inst(inst);
+                if !srcloc.is_default() {
+                    func.set_srcloc(f_clone, srcloc);
+                }
+                remap_inst_operands(&mut func.dfg, f_clone, &fast_map);
+                {
+                    let mut pos = FuncCursor::new(func).at_bottom(cur_alloc.fast_b);
+                    pos.insert_inst(f_clone);
+                }
+
+                let s_clone = func.dfg.clone_inst(inst);
+                if !srcloc.is_default() {
+                    func.set_srcloc(s_clone, srcloc);
+                }
+                remap_inst_operands(&mut func.dfg, s_clone, &slow_map);
+                {
+                    let mut pos = FuncCursor::new(func).at_bottom(cur_alloc.slow_b);
+                    pos.insert_inst(s_clone);
+                }
+
+                let orig_res: SmallVec<[ir::Value; 2]> =
+                    func.dfg.inst_results(inst).iter().copied().collect();
+                let f_res: SmallVec<[ir::Value; 2]> =
+                    func.dfg.inst_results(f_clone).iter().copied().collect();
+                let s_res: SmallVec<[ir::Value; 2]> =
+                    func.dfg.inst_results(s_clone).iter().copied().collect();
+                for ((or, fr), sr) in orig_res.into_iter().zip(f_res).zip(s_res) {
+                    fast_map.insert(or, fr);
+                    slow_map.insert(or, sr);
+                }
+            }
+
+            // 5. Append `next_alloc`'s fast-path header stores & jump onto `cur_alloc.fast_b`.
+            let prev_offset = cur_alloc.total_size;
+            let (b_bump_32_fast, b_obj_ptr_fast) = {
+                let mut pos = FuncCursor::new(func).at_bottom(cur_alloc.fast_b);
+                let off32 = pos.ins().iconst(ir::types::I32, i64::from(prev_offset));
+                let b32 = pos.ins().iadd(cur_alloc.bump_32, off32);
+                let off64 = pos.ins().iconst(ir::types::I64, i64::from(prev_offset));
+                let ptr64 = pos.ins().iadd(cur_alloc.obj_ptr_fast, off64);
+                (b32, ptr64)
+            };
+            fast_map.insert(next_alloc.bump_32, b_bump_32_fast);
+            fast_map.insert(next_alloc.obj_ptr_fast, b_obj_ptr_fast);
+
+            let remaining_fast: SmallVec<[ir::Inst; 16]> =
+                func.layout.block_insts(next_alloc.fast_b).collect();
+            for inst in remaining_fast {
+                if inst == next_alloc.fast_bump_store_inst || inst == next_alloc.obj_ptr_fast_inst {
+                    continue;
+                }
+                if matches!(
+                    func.dfg.insts[inst],
+                    ir::InstructionData::Unary {
+                        opcode: ir::Opcode::Uextend,
+                        arg,
+                    } if func.dfg.resolve_aliases(arg) == next_alloc.bump_32
+                ) {
+                    continue;
+                }
+                let mut uses_b_bump64 = false;
+                for_each_inst_value(func, inst, |v| {
+                    let rv = func.dfg.resolve_aliases(v);
+                    if rv == next_alloc.bump_64
+                        || func.dfg.value_def(rv).inst().is_some_and(|ui| {
+                            matches!(
+                                func.dfg.insts[ui],
+                                ir::InstructionData::Unary {
+                                    opcode: ir::Opcode::Uextend,
+                                    arg,
+                                } if func.dfg.resolve_aliases(arg) == next_alloc.bump_32
+                            )
+                        })
+                    {
+                        uses_b_bump64 = true;
+                    }
+                });
+                if uses_b_bump64 {
+                    continue;
+                }
+                func.layout.remove_inst(inst);
+                remap_inst_operands(&mut func.dfg, inst, &fast_map);
+                let mut pos = FuncCursor::new(func).at_bottom(cur_alloc.fast_b);
+                pos.insert_inst(inst);
+            }
+
+            // 6. Move all of `next_alloc.slow_b` (including its `gc_alloc_raw` call,
+            //    preserved `user_stack_maps`, and `slow_jump_inst`) onto `cur_alloc.slow_b`.
+            let remaining_slow: SmallVec<[ir::Inst; 24]> =
+                func.layout.block_insts(next_alloc.slow_b).collect();
+            for inst in remaining_slow {
+                func.layout.remove_inst(inst);
+                remap_inst_operands(&mut func.dfg, inst, &slow_map);
+                let mut pos = FuncCursor::new(func).at_bottom(cur_alloc.slow_b);
+                pos.insert_inst(inst);
+            }
+
+            // 7. Detach and remove `bridge_blocks`, `next_alloc.fast_b`, `next_alloc.slow_b`.
+            for &bb in &bridge_blocks {
+                func.dfg.detach_block_params(bb);
+                let rem: SmallVec<[ir::Inst; 32]> = func.layout.block_insts(bb).collect();
+                for inst in rem {
+                    func.dfg.detach_inst_results(inst);
+                }
+                func.layout.remove_block_and_insts(bb);
+            }
+            for bb in [next_alloc.fast_b, next_alloc.slow_b] {
+                let rem: SmallVec<[ir::Inst; 16]> = func.layout.block_insts(bb).collect();
+                for inst in rem {
+                    func.dfg.detach_inst_results(inst);
+                }
+                func.layout.remove_block_and_insts(bb);
+            }
+
+            cur_alloc.merge_b = next_alloc.merge_b;
+            cur_alloc.fast_jump_inst = next_alloc.fast_jump_inst;
+            cur_alloc.slow_jump_inst = next_alloc.slow_jump_inst;
+            cur_alloc.total_size = new_total;
+            cur_alloc.chain_len += 1;
+            recompute_counts(func, &mut pred_count, &mut use_count);
         }
     }
 }
@@ -2088,29 +4168,12 @@ fn offscript_elide_fresh_card_marks() -> bool {
 
 /// Offscript: remove the generational collector's card marks of stores
 /// into objects that the same function allocated inline, when no safepoint
-/// can run between the allocation and the store.
-///
-/// A collector observes the heap only at safepoints, which are calls (an
-/// allocation's slow path, libcalls, Wasm calls, epoch and fuel checks), so
-/// a store that follows its object's allocation with no call on any path in
-/// between is, to every collector, part of the object's initialization, and
-/// compiled code initializes new objects without barriers: a young object is
-/// traced when a minor collection promotes it, an object allocated directly
-/// in the old space has all its cards marked by the host until the next
-/// collection, and incremental marking traces the objects allocated since
-/// its last slice at its next one. The store's other part, the reference
-/// written to the slot, is unchanged; only the `card_table[slot >> 9] = 1`
-/// byte store goes (its address arithmetic and table loads, unused, are not
-/// lowered).
-///
-/// Runs on the finished function (before `FunctionBuilder::finalize`), since
-/// a loop around the store can be closed after it is translated. A path that
-/// re-enters the allocation's merge block allocates a new object, so the
-/// paths that matter start there and do not pass through it again. The
-/// search is bounded; a store it does not settle keeps its mark.
+/// can run between the allocation and the store, and deduplicate repeated
+/// non-fresh card marks to the exact same `(object, slot)` when no safepoint
+/// can run between them.
 fn elide_fresh_card_marks(func_env: &mut FuncEnvironment<'_>, builder: &mut FunctionBuilder<'_>) {
     let state = &mut func_env.stacks.array_lengths;
-    if state.card_marks.is_empty() || state.fresh.is_empty() {
+    if !offscript_elide_fresh_card_marks() || state.card_marks.is_empty() {
         state.card_marks.clear();
         state.fresh.clear();
         return;
@@ -2118,31 +4181,191 @@ fn elide_fresh_card_marks(func_env: &mut FuncEnvironment<'_>, builder: &mut Func
     let card_marks = core::mem::take(&mut state.card_marks);
     let fresh = core::mem::take(&mut state.fresh);
     let func = &mut builder.func;
-    let candidates: Vec<(ir::Inst, ir::Block)> = card_marks
+
+    let mut active: Vec<CardMarkRecord> = card_marks
         .iter()
-        .filter_map(|&(store, object)| {
-            let object = func.dfg.resolve_aliases(object);
-            Some((store, *fresh.get(&object)?))
+        .filter(|rec| func.layout.inst_block(rec.store).is_some())
+        .map(|rec| {
+            let object = func.dfg.resolve_aliases(rec.object);
+            let slot = rec.slot.map(|s| match s {
+                CardSlotKey::ConstOffset(off) => CardSlotKey::ConstOffset(off),
+                CardSlotKey::DynamicElem {
+                    base_size,
+                    elem_size,
+                    index,
+                } => CardSlotKey::DynamicElem {
+                    base_size,
+                    elem_size,
+                    index: func.dfg.resolve_aliases(index),
+                },
+            });
+            CardMarkRecord {
+                store: rec.store,
+                object,
+                slot,
+            }
         })
-        .filter(|&(store, _)| func.layout.inst_block(store).is_some())
         .collect();
-    if !candidates.is_empty() {
-        let cfg = cranelift_codegen::flowgraph::ControlFlowGraph::with_function(func);
-        let removable: Vec<ir::Inst> = candidates
-            .into_iter()
-            .filter(|&(store, block)| no_safepoint_between(func, &cfg, block, store))
-            .map(|(store, _)| store)
-            .collect();
-        for store in removable {
-            func.layout.remove_inst(store);
+
+    if !active.is_empty() {
+        let has_fresh_candidate = !fresh.is_empty()
+            && active
+                .iter()
+                .any(|rec| fresh.contains_key(&rec.object));
+
+        let has_duplicate_slot = if active.len() >= 2 {
+            let mut seen = std::collections::HashSet::with_capacity(active.len());
+            active.iter().any(|rec| {
+                rec.slot
+                    .is_some_and(|slot| !seen.insert((rec.object, slot)))
+            })
+        } else {
+            false
+        };
+
+        if has_fresh_candidate || has_duplicate_slot {
+            let cfg = cranelift_codegen::flowgraph::ControlFlowGraph::with_function(func);
+
+            if has_fresh_candidate {
+                let mut survivors = Vec::with_capacity(active.len());
+                for rec in active {
+                    if let Some(&alloc_block) = fresh.get(&rec.object)
+                        && no_safepoint_between(func, &cfg, alloc_block, rec.store)
+                    {
+                        func.layout.remove_inst(rec.store);
+                    } else {
+                        survivors.push(rec);
+                    }
+                }
+                active = survivors;
+            }
+
+            if active.len() >= 2 {
+                let mut dup_check = std::collections::HashSet::with_capacity(active.len());
+                let still_has_dups = active.iter().any(|rec| {
+                    rec.slot
+                        .is_some_and(|slot| !dup_check.insert((rec.object, slot)))
+                });
+                if still_has_dups {
+                    let domtree =
+                        cranelift_codegen::dominator_tree::DominatorTree::with_function(func, &cfg);
+                    let mut kept_by_key: std::collections::HashMap<
+                        (ir::Value, CardSlotKey),
+                        SmallVec<[ir::Inst; 2]>,
+                    > = std::collections::HashMap::new();
+                    for rec in &active {
+                        let Some(slot) = rec.slot else {
+                            continue;
+                        };
+                        let Some(cur_block) = func.layout.inst_block(rec.store) else {
+                            continue;
+                        };
+                        if !domtree.is_reachable(cur_block) {
+                            continue;
+                        }
+                        let prior = kept_by_key.entry((rec.object, slot)).or_default();
+                        let covered = prior.iter().any(|&prev_store| {
+                            let Some(prev_block) = func.layout.inst_block(prev_store) else {
+                                return false;
+                            };
+                            domtree.block_dominates(prev_block, cur_block)
+                                && no_safepoint_between_insts(func, &cfg, prev_store, rec.store)
+                        });
+                        if covered {
+                            func.layout.remove_inst(rec.store);
+                        } else {
+                            prior.push(rec.store);
+                        }
+                    }
+                }
+            }
         }
     }
+
     // Keep the allocations for the next function.
     let state = &mut func_env.stacks.array_lengths;
     state.card_marks = card_marks;
     state.card_marks.clear();
     state.fresh = fresh;
     state.fresh.clear();
+}
+
+/// Offscript: whether every path from immediately after `start_inst` to
+/// `end_inst` that does not pass through `start_inst`'s block again is free
+/// of safepoints. Assumes `start_inst`'s block dominates `end_inst`'s block.
+fn no_safepoint_between_insts(
+    func: &ir::Function,
+    cfg: &cranelift_codegen::flowgraph::ControlFlowGraph,
+    start_inst: ir::Inst,
+    end_inst: ir::Inst,
+) -> bool {
+    const MAX_BLOCKS: usize = 64;
+    if start_inst == end_inst {
+        return false;
+    }
+    let Some(start_block) = func.layout.inst_block(start_inst) else {
+        return false;
+    };
+    let Some(end_block) = func.layout.inst_block(end_inst) else {
+        return false;
+    };
+    let is_safepoint = |inst: ir::Inst| {
+        let opcode = func.dfg.insts[inst].opcode();
+        opcode.is_call() || opcode == ir::Opcode::StackSwitch
+    };
+    if start_block == end_block {
+        let mut seen_start = false;
+        for inst in func.layout.block_insts(start_block) {
+            if inst == end_inst {
+                return seen_start;
+            }
+            if seen_start && is_safepoint(inst) {
+                return false;
+            }
+            if inst == start_inst {
+                seen_start = true;
+            }
+        }
+        return false;
+    }
+    let mut after_start = false;
+    for inst in func.layout.block_insts(start_block) {
+        if after_start && is_safepoint(inst) {
+            return false;
+        }
+        if inst == start_inst {
+            after_start = true;
+        }
+    }
+    if !after_start {
+        return false;
+    }
+    let clean_before = |block: ir::Block, stop: Option<ir::Inst>| {
+        func.layout
+            .block_insts(block)
+            .take_while(|&inst| Some(inst) != stop)
+            .all(|inst| !is_safepoint(inst))
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut stack: Vec<ir::Block> = cfg.pred_iter(end_block).map(|p| p.block).collect();
+    let mut cyclic = false;
+    while let Some(block) = stack.pop() {
+        if block == start_block {
+            continue;
+        }
+        if block == end_block {
+            cyclic = true;
+            continue;
+        }
+        if !seen.insert(block) {
+            continue;
+        }
+        if seen.len() > MAX_BLOCKS || !clean_before(block, None) {
+            return false;
+        }
+        stack.extend(cfg.pred_iter(block).map(|p| p.block));
+    }
+    clean_before(end_block, if cyclic { None } else { Some(end_inst) })
 }
 
 /// Offscript: whether every path from the start of `start` (an
@@ -2282,10 +4505,20 @@ fn array_elem_addr(
     // code in `bounds_check.rs` to implement these bounds checks. That is all
     // planned, but not yet implemented.
 
-    let len = translate_array_len(func_env, builder, array_ref).unwrap();
-
-    let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, index, len);
-    func_env.trapz(builder, in_bounds, TRAP_ARRAY_OUT_OF_BOUNDS);
+    let known_const_in_bounds = func_env
+        .fresh_array_const_len(&builder.func, array_ref)
+        .zip(constant_u32_eval(&builder.func, index, 3))
+        .filter(|&(const_len, const_idx)| const_idx < const_len)
+        .map(|(const_len, _)| const_len);
+    let len = match known_const_in_bounds {
+        Some(_) => None,
+        None => {
+            let len = translate_array_len(func_env, builder, array_ref).unwrap();
+            let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, index, len);
+            func_env.trapz(builder, in_bounds, TRAP_ARRAY_OUT_OF_BOUNDS);
+            Some(len)
+        }
+    };
 
     // Offscript: when the GC heap's reservation and guard region cover the
     // whole 32-bit index space (so that field accesses need no bounds check),
@@ -2312,7 +4545,7 @@ fn array_elem_addr(
     let slack = crate::bounds_checks::index_space_slack(func_env, &gc_heap)
         .filter(|slack| u64::from(elem_size) <= *slack);
     if let (Some(slack), ir::types::I64) = (slack, func_env.pointer_type()) {
-        let constant_offset = crate::bounds_checks::constant_u32(&builder.func, index)
+        let constant_offset = constant_u32_eval(&builder.func, index, 3)
             .map(|index| u64::from(index) * u64::from(elem_size) + u64::from(base_size))
             .and_then(|offset| u32::try_from(offset).ok())
             .filter(|offset| u64::from(*offset) + u64::from(elem_size) <= slack);
@@ -2381,6 +4614,11 @@ fn array_elem_addr(
     }
 
     // Compute the size (in bytes) of the whole array object.
+    let len = len.unwrap_or_else(|| {
+        builder
+            .ins()
+            .iconst(ir::types::I32, i64::from(known_const_in_bounds.unwrap()))
+    });
     let ArraySizeInfo {
         obj_size,
         one_elem_size,
@@ -2468,13 +4706,28 @@ pub fn translate_array_set(
     let array_type_index = func_env.module.types[array_type_index].unwrap_module_type_index();
     let elem_addr = array_elem_addr(func_env, builder, array_type_index, array_ref, index)?;
 
+    let (base_size, elem_size) = {
+        let layout = func_env.array_layout(array_type_index)?;
+        (layout.base_size, layout.elem_size)
+    };
+    let slot = match constant_u32_eval(&builder.func, index, 3) {
+        Some(idx) => Some(CardSlotKey::ConstOffset(
+            u64::from(base_size) + u64::from(idx) * u64::from(elem_size),
+        )),
+        None => Some(CardSlotKey::DynamicElem {
+            base_size,
+            elem_size,
+            index,
+        }),
+    };
+
     let array_ty = func_env.types.unwrap_array(array_type_index)?;
     let elem_ty = array_ty.0.element_type;
 
     write_field_of(
         func_env,
         builder,
-        Some(array_ref),
+        Some((array_ref, slot)),
         elem_ty,
         elem_addr,
         GcAccess::ArrayElements {
@@ -3368,6 +5621,35 @@ impl FuncEnvironment<'_> {
 
         result
     }
+
+    /// Offscript: if `array_ref` resolves (through SSA aliases and loop-invariant
+    /// preheader aliases) to an array allocated in this function with a known
+    /// compile-time constant length, return that length.
+    pub(crate) fn fresh_array_const_len(
+        &self,
+        func: &ir::Function,
+        array_ref: ir::Value,
+    ) -> Option<u32> {
+        if !offscript_fresh_array_checks() || self.stacks.array_lengths.fresh_array_lens.is_empty()
+        {
+            return None;
+        }
+        let mut cur = func.dfg.resolve_aliases(array_ref);
+        for _ in 0..8 {
+            if let Some(&len) = self.stacks.array_lengths.fresh_array_lens.get(&cur) {
+                return Some(len);
+            }
+            let Some(parent) = self.stacks.cast_facts.parent_alias(cur) else {
+                break;
+            };
+            let resolved = func.dfg.resolve_aliases(parent);
+            if resolved == cur {
+                break;
+            }
+            cur = resolved;
+        }
+        None
+    }
 }
 
 fn stack_switching_unsupported<T>() -> WasmResult<T> {
@@ -3393,6 +5675,11 @@ pub fn translate_array_new_entity(
     env.translate_entity_bounds_check(builder, entity, entity_offset, len)?;
 
     let array = gc_compiler(env)?.alloc_uninit_array(env, builder, array_type_index, len)?;
+    if let Some(const_len) = constant_u32_eval(&builder.func, len, 3) {
+        env.stacks
+            .array_lengths
+            .record_fresh_array_len(array, const_len);
+    }
     let dst = builder.ins().iconst(ir::types::I32, 0);
     env.translate_entity_copy(
         builder,

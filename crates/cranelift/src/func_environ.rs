@@ -4707,80 +4707,93 @@ impl FuncEnvironment<'_> {
         assert_eq!(builder.func.dfg.value_type(idx), idx_clif_type);
         assert_eq!(builder.func.dfg.value_type(len), idx_clif_type);
 
-        // Load the entity size, as `pointer_type`.
-        let entity_size = match entity {
-            CheckedEntity::Memory(i) => self.memory_size_in_bytes(&mut builder.cursor(), i),
-            CheckedEntity::Table { table, .. } => {
-                let size = self.translate_table_size(builder.cursor(), table);
-                self.unchecked_cast_wasm_addr_to_native_addr(&mut builder.cursor(), size, idx_type)
-            }
-            CheckedEntity::Data { segment, .. } => match self.translation.runtime_data_map[segment]
-            {
-                Some(i) => self.load_runtime_data_length_as_pointer(builder, i),
-                None => builder.ins().iconst(pointer_type, 0),
-            },
-            CheckedEntity::RuntimeData(i) => self.load_runtime_data_length_as_pointer(builder, i),
-            CheckedEntity::Elem(i) => match self.translation.passive_elem_map[i] {
-                Some(passive_index) => {
-                    let vmctx = self.vmctx_val(&mut builder.cursor());
-                    let libcall = self
-                        .builtin_functions
-                        .passive_elem_segment_len(&mut builder.func);
-                    let idx = builder.ins().iconst(I32, i64::from(passive_index.as_u32()));
-                    let call = builder.ins().call(libcall, &[vmctx, idx]);
-                    builder.func.dfg.first_result(call)
+        let elide_fresh_array_bounds = match entity {
+            CheckedEntity::Array { array, .. } => self
+                .fresh_array_const_len(&builder.func, array)
+                .zip(crate::bounds_checks::constant_u32(&builder.func, idx))
+                .zip(crate::bounds_checks::constant_u32(&builder.func, len))
+                .is_some_and(|((array_len, const_idx), const_len)| {
+                    u64::from(const_idx) + u64::from(const_len) <= u64::from(array_len)
+                }),
+            _ => false,
+        };
+
+        if !elide_fresh_array_bounds {
+            // Load the entity size, as `pointer_type`.
+            let entity_size = match entity {
+                CheckedEntity::Memory(i) => self.memory_size_in_bytes(&mut builder.cursor(), i),
+                CheckedEntity::Table { table, .. } => {
+                    let size = self.translate_table_size(builder.cursor(), table);
+                    self.unchecked_cast_wasm_addr_to_native_addr(&mut builder.cursor(), size, idx_type)
                 }
-                None => builder.ins().iconst(pointer_type, 0),
-            },
-            CheckedEntity::Array { array, .. } => {
-                let len = self.translate_array_len(builder, array)?;
-                self.unchecked_cast_wasm_addr_to_native_addr(&mut builder.cursor(), len, idx_type)
-            }
-        };
-        assert_eq!(builder.func.dfg.value_type(entity_size), pointer_type);
+                CheckedEntity::Data { segment, .. } => match self.translation.runtime_data_map[segment]
+                {
+                    Some(i) => self.load_runtime_data_length_as_pointer(builder, i),
+                    None => builder.ins().iconst(pointer_type, 0),
+                },
+                CheckedEntity::RuntimeData(i) => self.load_runtime_data_length_as_pointer(builder, i),
+                CheckedEntity::Elem(i) => match self.translation.passive_elem_map[i] {
+                    Some(passive_index) => {
+                        let vmctx = self.vmctx_val(&mut builder.cursor());
+                        let libcall = self
+                            .builtin_functions
+                            .passive_elem_segment_len(&mut builder.func);
+                        let idx = builder.ins().iconst(I32, i64::from(passive_index.as_u32()));
+                        let call = builder.ins().call(libcall, &[vmctx, idx]);
+                        builder.func.dfg.first_result(call)
+                    }
+                    None => builder.ins().iconst(pointer_type, 0),
+                },
+                CheckedEntity::Array { array, .. } => {
+                    let len = self.translate_array_len(builder, array)?;
+                    self.unchecked_cast_wasm_addr_to_native_addr(&mut builder.cursor(), len, idx_type)
+                }
+            };
+            assert_eq!(builder.func.dfg.value_type(entity_size), pointer_type);
 
-        let trap_code = entity.oob_trap_code();
+            let trap_code = entity.oob_trap_code();
 
-        // Compute the end index of this operation, casted to the `I64` type.
-        //
-        // Note that addition can't overflow after extending 32-bits to
-        // 64-bits, so no need to check for overflow in the 32-bit index case.
-        //
-        // Also note that data segments are a little special here where their
-        // `idx` offset is in bytes, but the `len` length of the copy is in
-        // units of elements. Handle that here by factoring a size into the
-        // length.
-        let len_factor = match entity {
-            CheckedEntity::Data { element_size, .. } => element_size,
-            _ => 1,
-        };
-        let end64 = match idx_type {
-            IndexType::I32 => {
-                let idx64 = builder.ins().uextend(I64, idx);
-                let len64 = builder.ins().uextend(I64, len);
-                let len64 = builder.ins().imul_imm_s(len64, i64::from(len_factor));
-                builder.ins().iadd(idx64, len64)
-            }
-            IndexType::I64 => {
-                assert_eq!(len_factor, 1); // not possible at this time
-                self.uadd_overflow_trap(builder, idx, len, trap_code)
-            }
-        };
+            // Compute the end index of this operation, casted to the `I64` type.
+            //
+            // Note that addition can't overflow after extending 32-bits to
+            // 64-bits, so no need to check for overflow in the 32-bit index case.
+            //
+            // Also note that data segments are a little special here where their
+            // `idx` offset is in bytes, but the `len` length of the copy is in
+            // units of elements. Handle that here by factoring a size into the
+            // length.
+            let len_factor = match entity {
+                CheckedEntity::Data { element_size, .. } => element_size,
+                _ => 1,
+            };
+            let end64 = match idx_type {
+                IndexType::I32 => {
+                    let idx64 = builder.ins().uextend(I64, idx);
+                    let len64 = builder.ins().uextend(I64, len);
+                    let len64 = builder.ins().imul_imm_s(len64, i64::from(len_factor));
+                    builder.ins().iadd(idx64, len64)
+                }
+                IndexType::I64 => {
+                    assert_eq!(len_factor, 1); // not possible at this time
+                    self.uadd_overflow_trap(builder, idx, len, trap_code)
+                }
+            };
 
-        // Cast the host-pointer width to a 64-bit bit width.
-        let entity_size64 = match pointer_type {
-            I32 => builder.ins().uextend(I64, entity_size),
-            I64 => entity_size,
-            _ => unreachable!(),
-        };
+            // Cast the host-pointer width to a 64-bit bit width.
+            let entity_size64 = match pointer_type {
+                I32 => builder.ins().uextend(I64, entity_size),
+                I64 => entity_size,
+                _ => unreachable!(),
+            };
 
-        // This is the actual bounds check that verifies that this operation is
-        // in-bounds. Once control flow gets past here we know that nothing can
-        // overflow and everything is in-bounds.
-        let inbounds = builder
-            .ins()
-            .icmp(IntCC::UnsignedGreaterThan, end64, entity_size64);
-        self.trapnz(builder, inbounds, trap_code);
+            // This is the actual bounds check that verifies that this operation is
+            // in-bounds. Once control flow gets past here we know that nothing can
+            // overflow and everything is in-bounds.
+            let inbounds = builder
+                .ins()
+                .icmp(IntCC::UnsignedGreaterThan, end64, entity_size64);
+            self.trapnz(builder, inbounds, trap_code);
+        }
 
         // Compute the actual raw heap address to return
         let base = match entity {

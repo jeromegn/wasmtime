@@ -1693,15 +1693,28 @@ impl InliningCompiler for Compiler {
         // calls are offered. In layout order a large function gave it to the
         // helpers at its start and kept the calls of its innermost loops.
         // Offer the deepest loops first (docs/loop-first-inlining.md).
+        let needs_gc_heap = func_body.needs_gc_heap;
+        let mut inlined_any = false;
         match loop_first_order(&mut cx.codegen_context, self.tunables.inlining_sum_size_threshold) {
             None => {
-                cx.codegen_context.inline(Inliner(get_callee, None))?;
+                cx.codegen_context
+                    .inline(Inliner(get_callee, None, &mut inlined_any))?;
             }
             Some(levels) => {
                 for level in &levels {
-                    cx.codegen_context.inline(Inliner(&mut *get_callee, Some(level)))?;
+                    cx.codegen_context
+                        .inline(Inliner(&mut *get_callee, Some(level), &mut inlined_any))?;
                 }
             }
+        }
+        #[cfg(feature = "gc")]
+        if needs_gc_heap && inlined_any {
+            crate::func_environ::gc::post_inline_gc_optimize(
+                &self.tunables,
+                self.isa.pointer_bytes(),
+                self.isa.pointer_type(),
+                &mut cx.codegen_context.func,
+            );
         }
         return Ok(());
 
@@ -1710,6 +1723,7 @@ impl InliningCompiler for Compiler {
             // The call instructions this walk may inline; a call an earlier
             // walk copied in from a callee is in none of them.
             Option<&'b std::collections::HashSet<ir::Inst>>,
+            &'b mut bool,
         );
 
         impl cranelift_codegen::inline::Inline for Inliner<'_, '_> {
@@ -1750,6 +1764,7 @@ impl InliningCompiler for Compiler {
                             .code
                             .downcast_ref::<Option<Box<CompilerContext>>>()
                             .unwrap();
+                        *self.2 = true;
                         InlineCommand::Inline {
                             callee: Cow::Borrowed(&cx.as_ref().unwrap().codegen_context.func),
                             // We've already visited the callee for inlining

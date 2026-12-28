@@ -576,6 +576,11 @@ impl<'a> FunctionBuilder<'a> {
         self.func_ctx.ssa.stack_map_values_mut().insert(val);
     }
 
+    /// Returns whether `val` has been declared as needing inclusion in stack maps.
+    pub fn value_needs_stack_map(&self, val: Value) -> bool {
+        self.func_ctx.ssa.stack_map_values().contains(val)
+    }
+
     /// Creates a jump table in the function, to be used by [`br_table`](InstBuilder::br_table) instructions.
     pub fn create_jump_table(&mut self, data: JumpTableData) -> JumpTable {
         self.func.create_jump_table(data)

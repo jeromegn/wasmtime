@@ -144,25 +144,36 @@ impl CopyingCompiler {
         builder.insert_block_after(slow_block, fast_block);
         builder.insert_block_after(merge_block, slow_block);
 
+        let prev_last_inst = builder.func.layout.last_inst(current_block);
         let ptr_to_heap_data = Self::load_vmcopying_heap_data_ptr(func_env, builder);
         let (bump_ptr, active_space_end) =
             Self::load_bump_state(func_env, builder, ptr_to_heap_data);
+        let prelude_start_inst = match prev_last_inst {
+            Some(prev) => builder.func.layout.next_inst(prev),
+            None => builder.func.layout.first_inst(current_block),
+        };
         // Offscript: a constant size (every struct, and an array of constant
         // length) is aligned here, and its header's object size is stored as
         // a 32-bit immediate rather than through an `i64` constant (which x64
         // materializes in a register first).
-        let constant_size = crate::bounds_checks::constant_u32(&builder.func, size)
+        let raw_constant_size = crate::bounds_checks::constant_u32(&builder.func, size);
+        let constant_size = raw_constant_size
             .map(|size| u64::from(size).next_multiple_of(u64::from(ALIGN)))
             .and_then(|size| u32::try_from(size).ok());
-        let aligned_size_64 = match constant_size {
-            Some(size) => builder.ins().iconst(ir::types::I64, i64::from(size)),
+        let (aligned_size_64, aligned_size_inst) = match constant_size {
+            Some(size) => {
+                let val = builder.ins().iconst(ir::types::I64, i64::from(size));
+                let inst = builder.func.dfg.value_def(val).unwrap_inst();
+                (val, Some(inst))
+            }
             None if wide_size => {
                 let size_plus_mask = builder.ins().iadd_imm_u(size, i64::from(ALIGN - 1));
-                builder
+                let val = builder
                     .ins()
-                    .band_imm_u(size_plus_mask, !i64::from(ALIGN - 1))
+                    .band_imm_u(size_plus_mask, !i64::from(ALIGN - 1));
+                (val, None)
             }
-            None => Self::aligned_size(builder, size),
+            None => (Self::aligned_size(builder, size), None),
         };
 
         // Compute `end_of_object = bump_ptr + aligned_size` (in i64) and check
@@ -180,7 +191,7 @@ impl CopyingCompiler {
         // Slow path: when there isn't enough room in the bump region, call the
         // `gc_alloc_raw` libcall, which will collect or grow the GC heap as
         // necessary.
-        {
+        let (gc_ref_slow, slow_call_inst, obj_ptr_slow, slow_jump_inst) = {
             builder.switch_to_block(slow_block);
             builder.seal_block(slow_block);
             builder.set_cold_block(slow_block);
@@ -192,18 +203,20 @@ impl CopyingCompiler {
                 size
             };
             let gc_ref = emit_gc_raw_alloc(func_env, builder, kind, ty, size, ALIGN, reserved_bits);
+            let call_inst = builder.func.dfg.value_def(gc_ref).unwrap_inst();
             let base = func_env.get_gc_heap_base(builder)?;
             let heap_offset = uextend_i32_to_pointer_type(builder, pointer_type, gc_ref);
             let obj_ptr = builder.ins().iadd(base, heap_offset);
-            builder
+            let jump_inst = builder
                 .ins()
                 .jump(merge_block, &[gc_ref.into(), obj_ptr.into()]);
-        }
+            (gc_ref, call_inst, obj_ptr, jump_inst)
+        };
 
         // Fast path: there is capacity for the requested object in the bump
         // region, so finish the allocation inline, update our bump pointer,
         // etc...
-        {
+        let (obj_ptr_fast, fast_jump_inst) = {
             builder.switch_to_block(fast_block);
             builder.seal_block(fast_block);
 
@@ -255,10 +268,11 @@ impl CopyingCompiler {
                 }
             }
 
-            builder
+            let jump_inst = builder
                 .ins()
                 .jump(merge_block, &[gc_ref.into(), obj_ptr.into()]);
-        }
+            (obj_ptr, jump_inst)
+        };
 
         // Merge block: takes the GC ref and the raw pointer to the GC object as
         // block parameters.
@@ -271,6 +285,37 @@ impl CopyingCompiler {
         // need no card mark (`gc::elide_fresh_card_marks`).
         if func_env.tunables.collector == Some(Collector::Generational) {
             func_env.stacks.array_lengths.record_fresh(gc_ref, merge_block);
+        }
+        if !wide_size
+            && pointer_type == ir::types::I64
+            && raw_constant_size.is_some()
+            && let (Some(aligned_size), Some(prelude_start_inst), Some(aligned_size_inst)) =
+                (constant_size, prelude_start_inst, aligned_size_inst)
+        {
+            func_env
+                .stacks
+                .array_lengths
+                .record_inline_alloc(super::InlineGcAlloc {
+                    entry_block: current_block,
+                    prelude_start_inst,
+                    aligned_size_inst,
+                    fast_block,
+                    fast_jump_inst,
+                    bump_ptr,
+                    obj_ptr_fast,
+                    slow_block,
+                    slow_call_inst,
+                    slow_jump_inst,
+                    gc_ref_slow,
+                    obj_ptr_slow,
+                    merge_block,
+                    gc_ref,
+                    obj_ptr: ptr_to_object,
+                    kind,
+                    ty,
+                    aligned_size,
+                    reserved_bits,
+                });
         }
 
         Ok((gc_ref, ptr_to_object))
@@ -352,6 +397,12 @@ impl GcCompiler for CopyingCompiler {
             let zero=builder.ins().iconst(ir::types::I32,0);
             let flags=func_env.gc_memflags(&mut builder.func,GcAccess::ExnPayload {exn_ty:interned_type_index,field:u32::MAX});
             builder.ins().store(flags,zero,object_addr,16);
+        }
+        if let Some(const_len) = super::constant_u32_eval(&builder.func, len, 3) {
+            func_env
+                .stacks
+                .array_lengths
+                .record_fresh_array_len(array_ref, const_len);
         }
 
         Ok((array_ref, Some(object_addr)))

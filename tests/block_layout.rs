@@ -1995,3 +1995,435 @@ mod wave6a_cast_facts_and_hoist {
         Ok(())
     }
 }
+
+mod wave8a_gc_codegen {
+    use super::*;
+
+    fn gc_cfg(collector: Collector) -> Config {
+        let mut cfg = Config::new();
+        cfg.wasm_gc(true)
+            .wasm_function_references(true)
+            .wasm_exceptions(true)
+            .collector(collector)
+            .gc_heap_reservation(4 << 30)
+            .gc_heap_guard_size(2 << 30)
+            .cranelift_debug_verifier(true);
+        cfg
+    }
+
+    #[test]
+    fn coalesced_alloc_chain_fast_and_forced_moving_gc_slow_path() -> Result<()> {
+        // Test across Generational, Copying, and MarkCompact with
+        // `gc_heap_initial_size(0)` so the very first chain hits the slow path
+        // and subsequent growth/collections exercise mid-chain moving GC root
+        // relocation across `gc_alloc_raw(S_1)..gc_alloc_raw(S_5)`.
+        let wat = r#"(module
+            (type $vals (array (mut anyref)))
+            (type $box (struct (field i32) (field (mut anyref))))
+            (type $vnode (struct
+                (field i32)
+                (field (ref $box))
+                (field (ref $vals))
+                (field (ref $vals))
+            ))
+            (type $ring (array (mut (ref null $vnode))))
+
+            ;; 6 consecutive constant-size allocations in one straight-line block:
+            ;;   0: $box (props)
+            ;;   1: $vals len 2 (attrs)
+            ;;   2: $box (child0)
+            ;;   3: $box (child1)
+            ;;   4: $vals len 2 (children = [child0, child1])
+            ;;   5: $vnode (tag, props, attrs, children)
+            (func $make_vnode (param $i i32) (result (ref $vnode))
+                (local $props (ref $box))
+                (local $attrs (ref $vals))
+                (local $c0 (ref $box))
+                (local $c1 (ref $box))
+                (local $children (ref $vals))
+                (local.set $props
+                    (struct.new $box
+                        (i32.add (local.get $i) (i32.const 1))
+                        (ref.i31 (local.get $i))))
+                (local.set $attrs
+                    (array.new_fixed $vals 2
+                        (local.get $props)
+                        (ref.i31 (i32.add (local.get $i) (i32.const 2)))))
+                (local.set $c0
+                    (struct.new $box
+                        (i32.add (local.get $i) (i32.const 3))
+                        (local.get $attrs)))
+                (local.set $c1
+                    (struct.new $box
+                        (i32.add (local.get $i) (i32.const 4))
+                        (local.get $c0)))
+                (local.set $children
+                    (array.new_fixed $vals 2
+                        (local.get $c0)
+                        (local.get $c1)))
+                (call $wrap_vnode
+                    (local.get $i)
+                    (local.get $props)
+                    (local.get $attrs)
+                    (local.get $children))
+            )
+
+            (func $wrap_vnode
+                (param $i i32)
+                (param $props (ref $box))
+                (param $attrs (ref $vals))
+                (param $children (ref $vals))
+                (result (ref $vnode))
+                (struct.new $vnode
+                    (local.get $i)
+                    (local.get $props)
+                    (local.get $attrs)
+                    (local.get $children))
+            )
+
+            ;; 8 consecutive allocations (> MAX_CHAIN_LEN=6 -> split into 6 + 2).
+            (func (export "chain8") (param $x i32) (result i32)
+                (local $b0 (ref $box))
+                (local $b1 (ref $box))
+                (local $b2 (ref $box))
+                (local $b3 (ref $box))
+                (local $b4 (ref $box))
+                (local $b5 (ref $box))
+                (local $b6 (ref $box))
+                (local $b7 (ref $box))
+                (local.set $b0 (struct.new $box (local.get $x) (ref.null any)))
+                (local.set $b1 (struct.new $box (i32.add (local.get $x) (i32.const 1)) (local.get $b0)))
+                (local.set $b2 (struct.new $box (i32.add (local.get $x) (i32.const 2)) (local.get $b1)))
+                (local.set $b3 (struct.new $box (i32.add (local.get $x) (i32.const 3)) (local.get $b2)))
+                (local.set $b4 (struct.new $box (i32.add (local.get $x) (i32.const 4)) (local.get $b3)))
+                (local.set $b5 (struct.new $box (i32.add (local.get $x) (i32.const 5)) (local.get $b4)))
+                (local.set $b6 (struct.new $box (i32.add (local.get $x) (i32.const 6)) (local.get $b5)))
+                (local.set $b7 (struct.new $box (i32.add (local.get $x) (i32.const 7)) (local.get $b6)))
+                (i32.add
+                    (struct.get $box 0 (local.get $b0))
+                    (struct.get $box 0 (local.get $b7)))
+            )
+
+            (func (export "stress") (param $iters i32) (result i32)
+                (local $ring (ref $ring))
+                (local $i i32)
+                (local $v (ref $vnode))
+                (local $acc i32)
+                (local.set $ring (array.new_default $ring (i32.const 64)))
+                (block $done
+                    (loop $next
+                        (br_if $done (i32.ge_u (local.get $i) (local.get $iters)))
+                        (local.set $v (call $make_vnode (local.get $i)))
+                        (array.set $ring
+                            (local.get $ring)
+                            (i32.and (local.get $i) (i32.const 63))
+                            (local.get $v))
+                        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                        (br $next)))
+                (local.set $i (i32.const 0))
+                (block $check_done
+                    (loop $check
+                        (br_if $check_done (i32.ge_u (local.get $i) (i32.const 64)))
+                        (if (i32.eqz (ref.is_null (array.get $ring (local.get $ring) (local.get $i))))
+                            (then
+                                (local.set $v
+                                    (ref.as_non_null (array.get $ring (local.get $ring) (local.get $i))))
+                                (local.set $acc
+                                    (i32.add (local.get $acc)
+                                        (i32.add
+                                            (struct.get $vnode 0 (local.get $v))
+                                            (i32.add
+                                                (struct.get $box 0 (struct.get $vnode 1 (local.get $v)))
+                                                (struct.get $box 0
+                                                    (ref.cast (ref $box)
+                                                        (array.get $vals
+                                                            (struct.get $vnode 3 (local.get $v))
+                                                            (i32.const 1))))))))))
+                        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                        (br $check)))
+                (local.get $acc)
+            )
+        )"#;
+
+        for collector in [
+            Collector::Generational,
+            Collector::Copying,
+            Collector::MarkCompact,
+        ] {
+            let mut cfg = gc_cfg(collector);
+            cfg.compiler_inlining(Inlining::Yes);
+            cfg.gc_heap_initial_size(0);
+            let engine = Engine::new(&cfg)?;
+            let module = Module::new(&engine, wat)?;
+            let mut store = Store::new(&engine, ());
+            let inst = Instance::new(&mut store, &module, &[])?;
+
+            let chain8 = inst.get_typed_func::<i32, i32>(&mut store, "chain8")?;
+            assert_eq!(chain8.call(&mut store, 10)?, 27);
+
+            let stress = inst.get_typed_func::<i32, i32>(&mut store, "stress")?;
+            // Last 64 iterations of 0..3000 are i = 2936..2999.
+            // Each contributes i + (i + 1) + (i + 4) = 3*i + 5.
+            let expected: i32 = (2936..3000).map(|i| 3 * i + 5).sum();
+            assert_eq!(stress.call(&mut store, 3000)?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn generational_card_mark_dedup_and_straddling_safety() -> Result<()> {
+        let mut cfg = gc_cfg(Collector::Generational);
+        cfg.gc_heap_initial_size(64 * 1024);
+        let engine = Engine::new(&cfg)?;
+
+        // Build a large struct (> 512 bytes: 70 x i64 + 2 x mut anyref at end,
+        // or ref at start + 65 x i64 + ref at end) so field 0 and field 66 are
+        // guaranteed to sit on DIFFERENT 512-byte cards!
+        let mut fields = String::from("(field (mut anyref))\n");
+        for _ in 0..65 {
+            fields.push_str("(field i64)\n");
+        }
+        fields.push_str("(field (mut anyref))\n");
+
+        let wat = format!(
+            r#"(module
+                (type $leaf (struct (field i32)))
+                (type $arr (array (mut anyref)))
+                (type $big (struct {fields}))
+
+                (func $churn (param $n i32)
+                    (local $i i32)
+                    (block $done
+                        (loop $l
+                            (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+                            (drop (array.new_default $arr (i32.const 128)))
+                            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                            (br $l)))
+                )
+
+                (func (export "test_cards") (param $flag i32) (result i32)
+                    (local $big (ref $big))
+                    (local $arr (ref $arr))
+                    (local $y1 (ref $leaf))
+                    (local $y2 (ref $leaf))
+                    (local $y3 (ref $leaf))
+                    (local $y4 (ref $leaf))
+
+                    (local.set $big
+                        (struct.new_default $big))
+                    (local.set $arr
+                        (array.new_default $arr (i32.const 4)))
+
+                    ;; Promote $big and $arr into old space via nursery churn.
+                    (call $churn (i32.const 12000))
+
+                    ;; Allocate young objects without triggering a full collection.
+                    (local.set $y1 (struct.new $leaf (i32.const 100)))
+                    (local.set $y2 (struct.new $leaf (i32.const 200)))
+                    (local.set $y3 (struct.new $leaf (i32.const 300)))
+                    (local.set $y4 (struct.new $leaf (i32.const 400)))
+
+                    ;; Same-slot duplicate stores into old-space $big field 0 (same block + dominated branch):
+                    (struct.set $big 0 (local.get $big) (local.get $y1))
+                    (struct.set $big 0 (local.get $big) (local.get $y2))
+                    (if (local.get $flag)
+                        (then (struct.set $big 0 (local.get $big) (local.get $y3))))
+
+                    ;; Distinct-card field 66 (> 512 bytes away from field 0) MUST keep its own card mark!
+                    (struct.set $big 66 (local.get $big) (local.get $y4))
+
+                    ;; Same-slot duplicate stores into old-space $arr[2] (const) and $arr[$flag] (dynamic):
+                    (array.set $arr (local.get $arr) (i32.const 2) (local.get $y1))
+                    (array.set $arr (local.get $arr) (i32.const 2) (local.get $y2))
+                    (array.set $arr (local.get $arr) (local.get $flag) (local.get $y3))
+                    (array.set $arr (local.get $arr) (local.get $flag) (local.get $y4))
+
+                    ;; Force minor GC(s): every young referent stored into $big and $arr must be traced & promoted!
+                    (call $churn (i32.const 12000))
+
+                    (i32.add
+                        (i32.add
+                            (struct.get $leaf 0 (ref.cast (ref $leaf) (struct.get $big 0 (local.get $big))))
+                            (struct.get $leaf 0 (ref.cast (ref $leaf) (struct.get $big 66 (local.get $big)))))
+                        (i32.add
+                            (struct.get $leaf 0 (ref.cast (ref $leaf) (array.get $arr (local.get $arr) (i32.const 2))))
+                            (struct.get $leaf 0 (ref.cast (ref $leaf) (array.get $arr (local.get $arr) (local.get $flag))))))
+                )
+            )"#
+        );
+
+        let module = Module::new(&engine, &wat)?;
+        let mut store = Store::new(&engine, ());
+        let inst = Instance::new(&mut store, &module, &[])?;
+        let test_cards = inst.get_typed_func::<i32, i32>(&mut store, "test_cards")?;
+        // flag = 1: big.0 = 300, big.66 = 400, arr[2] = 200, arr[1] = 400 -> 1300
+        assert_eq!(test_cards.call(&mut store, 1)?, 1300);
+        // flag = 0: big.0 = 200, big.66 = 400, arr[2] = 200, arr[0] = 400 -> 1200
+        assert_eq!(test_cards.call(&mut store, 0)?, 1200);
+        Ok(())
+    }
+
+    #[test]
+    fn fresh_constant_array_len_bounds_and_oob_traps() -> Result<()> {
+        let cfg = gc_cfg(Collector::Generational);
+        let engine = Engine::new(&cfg)?;
+
+        let wat = r#"(module
+            (type $i32arr (array (mut i32)))
+
+            (func (export "in_bounds_and_loop") (param $x i32) (result i32)
+                (local $a (ref null $i32arr))
+                (local $b (ref $i32arr))
+                (local $i i32)
+                (local $sum i32)
+                (local.set $a
+                    (array.new_fixed $i32arr 4
+                        (local.get $x)
+                        (i32.add (local.get $x) (i32.const 10))
+                        (i32.add (local.get $x) (i32.const 20))
+                        (i32.add (local.get $x) (i32.const 30))))
+                (local.set $b (array.new_default $i32arr (i32.const 4)))
+                (array.fill $i32arr (local.get $b) (i32.const 0) (i32.const 5) (i32.const 4))
+                (array.copy $i32arr $i32arr
+                    (local.get $b) (i32.const 1)
+                    (local.get $a) (i32.const 1)
+                    (i32.const 2))
+                (array.set $i32arr (local.get $b) (i32.const 3)
+                    (i32.add (array.len (local.get $a)) (array.get $i32arr (local.get $a) (i32.const 3))))
+                (block $done
+                    (loop $l
+                        (br_if $done (i32.ge_u (local.get $i) (array.len (local.get $b))))
+                        (local.set $sum
+                            (i32.add (local.get $sum)
+                                (i32.add
+                                    (array.get $i32arr (local.get $b) (local.get $i))
+                                    (array.get $i32arr (local.get $a) (i32.const 0)))))
+                        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                        (br $l)))
+                (local.get $sum)
+            )
+
+            (func (export "oob_get") (result i32)
+                (local $a (ref $i32arr))
+                (local.set $a (array.new_fixed $i32arr 3 (i32.const 1) (i32.const 2) (i32.const 3)))
+                (array.get $i32arr (local.get $a) (i32.const 3))
+            )
+
+            (func (export "oob_fill")
+                (local $a (ref $i32arr))
+                (local.set $a (array.new_default $i32arr (i32.const 3)))
+                (array.fill $i32arr (local.get $a) (i32.const 2) (i32.const 9) (i32.const 2))
+            )
+
+            (func (export "oob_copy")
+                (local $a (ref $i32arr))
+                (local $b (ref $i32arr))
+                (local.set $a (array.new_default $i32arr (i32.const 3)))
+                (local.set $b (array.new_default $i32arr (i32.const 3)))
+                (array.copy $i32arr $i32arr
+                    (local.get $a) (i32.const 0)
+                    (local.get $b) (i32.const 2)
+                    (i32.const 2))
+            )
+        )"#;
+
+        let module = Module::new(&engine, wat)?;
+        let mut store = Store::new(&engine, ());
+        let inst = Instance::new(&mut store, &module, &[])?;
+
+        let ok_fn = inst.get_typed_func::<i32, i32>(&mut store, "in_bounds_and_loop")?;
+        // x = 7: a = [7, 17, 27, 37]
+        // b after fill = [5, 5, 5, 5], after copy(1, 1, 2) = [5, 17, 27, 5],
+        // b[3] = 4 + 37 = 41 -> b = [5, 17, 27, 41] (sum = 90), plus 4 * a[0] (28) = 118.
+        assert_eq!(ok_fn.call(&mut store, 7)?, 118);
+
+        let oob_get = inst.get_typed_func::<(), i32>(&mut store, "oob_get")?;
+        assert_eq!(
+            oob_get.call(&mut store, ()).unwrap_err().downcast::<Trap>()?,
+            Trap::ArrayOutOfBounds
+        );
+
+        let oob_fill = inst.get_typed_func::<(), ()>(&mut store, "oob_fill")?;
+        assert_eq!(
+            oob_fill.call(&mut store, ()).unwrap_err().downcast::<Trap>()?,
+            Trap::ArrayOutOfBounds
+        );
+
+        let oob_copy = inst.get_typed_func::<(), ()>(&mut store, "oob_copy")?;
+        assert_eq!(
+            oob_copy.call(&mut store, ()).unwrap_err().downcast::<Trap>()?,
+            Trap::ArrayOutOfBounds
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn block_templates_replay_matches_with_wave8a_gc_optimizations() -> Result<()> {
+        let mut cfg = gc_cfg(Collector::Generational);
+        cfg.compiler_inlining(Inlining::Yes);
+        let engine = Engine::new(&cfg)?;
+        let trainer = OffscriptTrainer::for_precompilation(&engine)?;
+        let wasm = wat::parse_str(
+            r#"(module
+                (type $arr (array (mut anyref)))
+                (type $node (struct (field i32) (field (mut anyref)) (field (ref $arr))))
+                (func $wrap_node (param $tag i32) (param $next anyref) (param $a (ref $arr)) (result (ref $node))
+                    (struct.new $node (local.get $tag) (local.get $next) (local.get $a)))
+                (func (export "run") (param $n i32) (param $flag i32) (result i32)
+                    (local $i i32)
+                    (local $sum i32)
+                    (local $a (ref $arr))
+                    (local $p (ref $node))
+                    (local $q (ref $node))
+                    (block $done
+                        (loop $l
+                            (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+                            (local.set $a
+                                (array.new_fixed $arr 2
+                                    (ref.i31 (local.get $i))
+                                    (ref.i31 (i32.add (local.get $i) (i32.const 1)))))
+                            (local.set $p
+                                (call $wrap_node (local.get $i) (ref.null any) (local.get $a)))
+                            (local.set $q
+                                (struct.new $node (i32.add (local.get $i) (i32.const 2)) (local.get $p) (local.get $a)))
+                            (if (local.get $flag)
+                                (then
+                                    (struct.set $node 1 (local.get $p) (local.get $q))
+                                    (struct.set $node 1 (local.get $p) (local.get $a))))
+                            (local.set $sum
+                                (i32.add (local.get $sum)
+                                    (i32.add
+                                        (array.len (local.get $a))
+                                        (i31.get_s (ref.cast (ref i31) (array.get $arr (local.get $a) (i32.const 1)))))))
+                            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                            (br $l)))
+                    (local.get $sum))
+            )"#,
+        )?;
+        let (measured, recording) = trainer.compile(&wasm, 4 << 20)?;
+        {
+            let mut store = Store::new(measured.engine(), ());
+            let inst = Instance::new(&mut store, &measured, &[])?;
+            let run = inst.get_typed_func::<(i32, i32), i32>(&mut store, "run")?;
+            assert_eq!(
+                run.call(&mut store, (16, 1))?,
+                (0..16).map(|i| 2 + (i + 1)).sum::<i32>()
+            );
+            assert_eq!(
+                run.call(&mut store, (16, 0))?,
+                (0..16).map(|i| 2 + (i + 1)).sum::<i32>()
+            );
+        }
+        let expected = CodeBuilder::new(&engine)
+            .wasm_binary(&wasm, None)?
+            .offscript_block_layout(&measured)?
+            .compile_module_serialized()?;
+        let recording = recording.expect("small module should fit in template budget");
+        let bytes = recording.precompile_layout(measured)?;
+        assert_eq!(
+            bytes, expected,
+            "template replay must match fresh layout compilation byte-for-byte"
+        );
+        Ok(())
+    }
+}
