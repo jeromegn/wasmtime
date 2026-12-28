@@ -154,6 +154,7 @@ impl Mmap {
     ///
     /// Nothing may use that part of the mapping any more.
     #[cfg(has_near_code)]
+    #[allow(dead_code, reason = "kept for near-code arena helpers")]
     pub unsafe fn release_front(&mut self, len: HostAlignedByteCount) -> Option<usize> {
         let start = self.memory.as_ptr().cast::<u8>();
         let left = self.len().checked_sub(len.byte_count())?;

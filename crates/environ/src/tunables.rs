@@ -428,6 +428,7 @@ pub enum MemoryKind {
 pub const UNIKERNEL_FIXED_LINEAR_MEMORY_BASE: u64 = 0x0000_0200_0000_0000;
 
 const _: () = assert!(UNIKERNEL_FIXED_LINEAR_MEMORY_BASE % (1 << 32) == 0);
+#[cfg(feature = "gc-copying")]
 const _: () = assert!(
     UNIKERNEL_FIXED_LINEAR_MEMORY_BASE >= crate::copying::UNIKERNEL_FIXED_GC_HEAP_BASE + (16 << 30)
 );
@@ -509,10 +510,13 @@ impl<'a> MemoryTunables<'a> {
             MemoryKind::LinearMemory => self
                 .fixed_linear_memory
                 .then_some(UNIKERNEL_FIXED_LINEAR_MEMORY_BASE),
+            #[cfg(feature = "gc-copying")]
             MemoryKind::GcHeap => self
                 .tunables
                 .unikernel_fixed_gc_heap
                 .then_some(crate::copying::UNIKERNEL_FIXED_GC_HEAP_BASE),
+            #[cfg(not(feature = "gc-copying"))]
+            MemoryKind::GcHeap => None,
         }
     }
 

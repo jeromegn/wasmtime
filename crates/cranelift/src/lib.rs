@@ -236,6 +236,30 @@ fn wasm_call_conv(isa: &dyn TargetIsa, tunables: &Tunables) -> CallConv {
     }
 }
 
+/// Offscript: whether `CallConv::PreserveAll` with single register-carried
+/// return values is supported on this target/configuration.
+pub(crate) fn supports_preserve_all_with_returns(
+    isa: &dyn TargetIsa,
+    tunables: &Tunables,
+) -> bool {
+    !tunables.winch_callable
+        && isa.flags().probestack_strategy() != settings::ProbestackStrategy::Outline
+        && matches!(
+            isa.triple().architecture,
+            Architecture::X86_64
+                | Architecture::X86_64h
+                | Architecture::Aarch64(_)
+                | Architecture::Riscv64(_)
+                | Architecture::Pulley32
+                | Architecture::Pulley64
+        )
+}
+
+fn offscript_preserve_all_gc_alloc() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OFFSCRIPT_PRESERVE_ALL_GC_ALLOC").as_deref() != Ok("0"))
+}
+
 /// Get the internal Wasm calling convention signature for the given type.
 fn wasm_call_signature(
     isa: &dyn TargetIsa,
@@ -244,6 +268,20 @@ fn wasm_call_signature(
 ) -> ir::Signature {
     let call_conv = wasm_call_conv(isa, tunables);
     let mut sig = blank_sig(isa, call_conv);
+    let cvt = |ty: &WasmValType| ir::AbiParam::new(value_type(isa, *ty));
+    sig.params.extend(wasm_func_ty.params().iter().map(&cvt));
+    sig.returns.extend(wasm_func_ty.results().iter().map(&cvt));
+    sig
+}
+
+/// Offscript: internal Wasm signature using `CallConv::PreserveAll` for
+/// unescaped internal cold Wasm helpers.
+fn wasm_preserve_all_signature(
+    isa: &dyn TargetIsa,
+    wasm_func_ty: &WasmFuncType,
+    _tunables: &Tunables,
+) -> ir::Signature {
+    let mut sig = blank_sig(isa, CallConv::PreserveAll);
     let cvt = |ty: &WasmValType| ir::AbiParam::new(value_type(isa, *ty));
     sig.params.extend(wasm_func_ty.params().iter().map(&cvt));
     sig.returns.extend(wasm_func_ty.results().iter().map(&cvt));
@@ -370,6 +408,7 @@ struct BuiltinFunctionSignatures {
 
     host_call_conv: CallConv,
     wasm_call_conv: CallConv,
+    preserve_all_gc_alloc: bool,
     argument_extension: ir::ArgumentExtension,
 }
 
@@ -379,6 +418,10 @@ impl BuiltinFunctionSignatures {
             pointer_type: compiler.isa().pointer_type(),
             host_call_conv: CallConv::triple_default(compiler.isa().triple()),
             wasm_call_conv: wasm_call_conv(compiler.isa(), compiler.tunables()),
+            preserve_all_gc_alloc: supports_preserve_all_with_returns(
+                compiler.isa(),
+                compiler.tunables(),
+            ) && offscript_preserve_all_gc_alloc(),
             argument_extension: compiler.isa().default_argument_extension(),
         }
     }
@@ -432,6 +475,13 @@ impl BuiltinFunctionSignatures {
     }
 
     fn wasm_signature(&self, builtin: BuiltinFunctionIndex) -> Signature {
+        let call_conv = if self.preserve_all_gc_alloc
+            && builtin == BuiltinFunctionIndex::gc_alloc_raw()
+        {
+            CallConv::PreserveAll
+        } else {
+            self.wasm_call_conv
+        };
         let mut _cur = 0;
         macro_rules! iter {
             (
@@ -446,7 +496,7 @@ impl BuiltinFunctionSignatures {
                         return Signature {
                             params: vec![ $( self.$param() ),* ],
                             returns: vec![ $( self.$result() )? ],
-                            call_conv: self.wasm_call_conv,
+                            call_conv,
                         };
                     }
                     _cur += 1;

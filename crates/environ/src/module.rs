@@ -592,6 +592,7 @@ impl Module {
                 func_ref: FuncRefIndex::reserved_value(),
                 non_collecting: false,
                 bounded_entry: false,
+                preserve_all: false,
             })
             .panic_on_oom()
     }
@@ -783,6 +784,9 @@ pub struct FunctionType {
     /// between epoch checks without its entry check
     /// (`bounded_entry_functions`).
     pub bounded_entry: bool,
+    /// Offscript: an unescaped internal cold Wasm helper compiled with
+    /// `CallConv::PreserveAll` so direct calls to it preserve caller registers.
+    pub preserve_all: bool,
     /// The type of this function, indexed into the module-wide type tables for
     /// a module compilation.
     pub signature: EngineOrModuleTypeIndex,

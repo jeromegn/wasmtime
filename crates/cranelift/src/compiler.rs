@@ -7,7 +7,10 @@ use crate::debug::DwarfSectionRelocTarget;
 use crate::trampoline_cache::{TrampolineCache, TrampolineKey};
 use crate::func_environ::FuncEnvironment;
 use crate::translate::{FuncTranslator, VmctxLoadChain};
-use crate::{BuiltinFunctionSignatures, builder::LinkOptions, wasm_call_signature};
+use crate::{
+    BuiltinFunctionSignatures, builder::LinkOptions, wasm_call_signature,
+    wasm_preserve_all_signature,
+};
 use crate::{CompiledFunction, ModuleTextBuilder, array_call_signature};
 use cranelift_codegen::binemit::CodeOffset;
 use cranelift_codegen::cursor::FuncCursor;
@@ -214,7 +217,11 @@ impl Compiler {
         let mut compiler = self.function_compiler();
 
         let context = &mut compiler.cx.codegen_context;
-        context.func.signature = wasm_call_signature(isa, wasm_func_ty, &self.tunables);
+        context.func.signature = if translation.module.functions[func_index].preserve_all {
+            wasm_preserve_all_signature(isa, wasm_func_ty, &self.tunables)
+        } else {
+            wasm_call_signature(isa, wasm_func_ty, &self.tunables)
+        };
         let (namespace, index) = key.into_raw_parts();
         context.func.name = UserFuncName::User(UserExternalName { namespace, index });
         context.func.params.block_profile = block_profile(translation, def_func_index);
@@ -282,7 +289,13 @@ impl Compiler {
                 .stack_limit()
                 .to_deferred_load(&mut context.func);
             let stack_limit = VmctxLoadChain::new([store_ctx, stack_limit].into());
-            if self.tunables.signals_based_traps {
+            // In `CallConv::PreserveAll`, prologue `stack_limit` checks would
+            // clobber `get_stacklimit_reg()` (e.g. `r10` on x64) before
+            // `gen_clobber_save` saves it. Emit the check inside the body
+            // after callee-saves instead.
+            if self.tunables.signals_based_traps
+                && context.func.signature.call_conv != CallConv::PreserveAll
+            {
                 let stack_limit = stack_limit.emit_global(&mut context.func);
                 context.func.stack_limit = Some(stack_limit);
             } else {
@@ -978,6 +991,9 @@ fn box_dyn_any(x: impl Any + Send + Sync) -> Box<dyn Any + Send + Sync> {
 impl wasmtime_environ::Compiler for Compiler {
     fn supports_offscript_code_limits(&self)->bool { true }
     fn supports_non_collecting_calls(&self) -> bool { true }
+    fn supports_preserve_all_cold_helpers(&self) -> bool {
+        crate::supports_preserve_all_with_returns(&*self.isa, &self.tunables)
+    }
 
     fn inlining_compiler(&self) -> Option<&dyn wasmtime_environ::InliningCompiler> {
         Some(self)
@@ -1104,7 +1120,7 @@ impl wasmtime_environ::Compiler for Compiler {
         &self,
         obj: &mut Object<'static>,
         funcs: &[(String, FuncKey, Box<dyn Any + Send + Sync>)],
-        import_stubs: bool,
+        import_links: wasmtime_environ::OffscriptImportLinks,
         resolve_reloc: &dyn Fn(usize, FuncKey) -> usize,
     ) -> Result<(Vec<(Option<SymbolId>, FunctionLoc)>, usize)> {
         let _timer = Timer::new(self.profile_cache, &stats::LINK_NS);
@@ -1116,7 +1132,7 @@ impl wasmtime_environ::Compiler for Compiler {
         // Offscript: one stub for each import that is called directly, labeled
         // after all the functions. Skip the search in modules without any.
         let mut stubs = std::collections::BTreeMap::<u32, usize>::new();
-        if import_stubs {
+        if import_links.has_stubs() {
             for (_, _, func) in funcs {
                 let func = func.downcast_ref::<CompiledFunction>().unwrap();
                 for r in func.relocations() {
@@ -1180,11 +1196,25 @@ impl wasmtime_environ::Compiler for Compiler {
                     None => resolve_reloc(i, key),
                 });
             if !stubs.is_empty() {
-                for r in func.executed_relocations() {
-                    if let Some(slot) = r.reloc_target.offscript_import_slot() {
-                        let site = u32::try_from(range.start).unwrap() + r.offset;
-                        link_sites.push((site, slot));
+                match import_links {
+                    wasmtime_environ::OffscriptImportLinks::ExecutedOnly => {
+                        for r in func.executed_relocations() {
+                            if let Some(slot) = r.reloc_target.offscript_import_slot() {
+                                let site = u32::try_from(range.start).unwrap() + r.offset;
+                                link_sites.push((site, slot));
+                            }
+                        }
                     }
+                    wasmtime_environ::OffscriptImportLinks::All => {
+                        for r in func.relocations() {
+                            if let Some(slot) = r.reloc_target.offscript_import_slot() {
+                                let site = u32::try_from(range.start).unwrap() + r.offset;
+                                link_sites.push((site, slot));
+                            }
+                        }
+                    }
+                    wasmtime_environ::OffscriptImportLinks::None
+                    | wasmtime_environ::OffscriptImportLinks::StubsOnly => {}
                 }
             }
             log::trace!("symbol id {sym_id:?} = {sym:?}");

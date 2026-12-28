@@ -91,7 +91,7 @@ struct EngineInner {
     epoch: AtomicU64,
     /// Offscript: see `Engine::offscript_reserve_near`.
     #[cfg(has_near_code)]
-    near_code: crate::runtime::vm::near_code::NearCode,
+    near_code: Arc<crate::runtime::vm::near_code::NearCode>,
 
     /// One-time check of whether the compiler's settings, if present, are
     /// compatible with the native host.
@@ -237,7 +237,7 @@ impl Engine {
                 #[cfg(all(feature = "runtime", target_has_atomic = "64"))]
                 epoch: AtomicU64::new(0),
                 #[cfg(has_near_code)]
-                near_code: Default::default(),
+                near_code: try_new::<Arc<_>>(Default::default())?,
                 compatible_with_native_host: Default::default(),
                 config,
                 tunables,
@@ -821,10 +821,18 @@ impl Engine {
         self.inner.quick_compiler.is_some()
     }
 
-    /// Offscript: whether `Config::offscript_link_imports` is on. Artifacts
-    /// with a block layout differ by it.
+    /// Offscript: whether `Config::offscript_link_imports` is active for this
+    /// engine. Strictly `false` outside Linux x86-64 or under guest debugging.
     pub fn offscript_links_imports(&self) -> bool {
-        self.config().import_links.is_some()
+        use target_lexicon::{Architecture, OperatingSystem};
+        cfg!(has_import_links)
+            && self.config().import_links.is_some()
+            && !self.tunables().debug_guest
+            && self.target().operating_system == OperatingSystem::Linux
+            && matches!(
+                self.target().architecture,
+                Architecture::X86_64 | Architecture::X86_64h
+            )
     }
 
     /// Offscript: what `Config::offscript_link_imports` has done so far.
@@ -1190,16 +1198,13 @@ impl Engine {
         }
     }
 
-    /// Where to map a module file of `len` bytes, or 0 for anywhere.
-    #[cfg(feature = "std")]
-    pub(crate) fn near_code_hint(&self, len: usize) -> usize {
-        #[cfg(has_near_code)]
-        return self.inner.near_code.take(len);
-        #[cfg(not(has_near_code))]
-        {
-            let _ = len;
-            return 0;
-        }
+    /// Carve a recyclable near-code address hint for a file mapping of `len` bytes.
+    #[cfg(all(feature = "std", has_near_code))]
+    pub(crate) fn near_code_hint(
+        &self,
+        len: usize,
+    ) -> Option<crate::runtime::vm::near_code::NearHint> {
+        self.inner.near_code.take_hint(len)
     }
 
     pub(crate) fn load_code(

@@ -2078,7 +2078,13 @@ impl<'a> Verifier<'a> {
     ) -> VerifierStepResult {
         match sig.call_conv {
             CallConv::PreserveAll => {
-                if !sig.returns.is_empty() {
+                // Allow at most one normal, register-carried return value (no
+                // multi-return, no StructReturn, no i128 pair).
+                let ok = sig.returns.len() <= 1
+                    && sig.returns.iter().all(|ret| {
+                        ret.purpose == ArgumentPurpose::Normal && ret.value_type != types::I128
+                    });
+                if !ok {
                     errors.fatal((
                         entity,
                         "Signature with `preserve_all` ABI cannot have return values".to_string(),

@@ -188,6 +188,7 @@ pub(crate) fn build_module_artifacts<T: FinishedObject>(
         }
     }
     prepare_translation(engine, compiler, &mut translation, &mut types);
+    infer_preserve_all_functions(engine, compiler, &mut translation, &types)?;
     translation.pretranslation_inlining = code_limit.is_none() && !quick && tunables.inlining != Inlining::No;
     translation.block_profiles = block_profiles;
     if code_limit.is_none() {
@@ -416,12 +417,382 @@ fn prepare_translation(
     translation.finalize_table_init(engine.tunables(), types);
 }
 
+fn offscript_preserve_all_cold() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OFFSCRIPT_PRESERVE_ALL_COLD").as_deref() != Ok("0"))
+}
+
+/// Offscript: identify unescaped internal cold Wasm helpers that can be
+/// compiled with `CallConv::PreserveAll` so direct calls to them preserve
+/// caller registers.
+fn infer_preserve_all_functions(
+    engine: &Engine,
+    compiler: &dyn Compiler,
+    translation: &mut ModuleTranslation<'_>,
+    types: &ModuleTypesBuilder,
+) -> Result<()> {
+    use wasmparser::Operator as O;
+    use wasmtime_environ::{WasmHeapTopType, WasmValType};
+
+    let tunables = engine.tunables();
+    if !compiler.supports_preserve_all_cold_helpers()
+        || tunables.consume_fuel
+        || tunables.debug_guest
+        || tunables.debug_native
+        || engine.config().wmemcheck
+        || !offscript_preserve_all_cold()
+    {
+        return Ok(());
+    }
+
+    let module = &translation.module;
+    let total = module.functions.len();
+    let num_imports = module.num_imported_funcs;
+    if total <= num_imports {
+        return Ok(());
+    }
+
+    let mut eligible = vec![false; total];
+    for def_idx in module.defined_func_indices() {
+        let func_idx = module.func_index(def_idx);
+        let idx = func_idx.as_u32() as usize;
+        let func = &module.functions[func_idx];
+        if func.is_escaping() || translation.start_func == Some(func_idx) {
+            continue;
+        }
+        let ty = func.signature.unwrap_module_type_index();
+        let wasm_ty = types[ty].unwrap_func();
+        // `PreserveAll` supports at most one register-carried return value and
+        // no `i128` (`contref`) params/results.
+        let has_cont = |t: &WasmValType| {
+            matches!(t, WasmValType::Ref(r) if r.heap_type.top() == WasmHeapTopType::Cont)
+        };
+        if wasm_ty.results().len() <= 1
+            && !wasm_ty.params().iter().any(has_cont)
+            && !wasm_ty.results().iter().any(has_cont)
+        {
+            eligible[idx] = true;
+        }
+    }
+    for entity in module.exports.values() {
+        if let EntityIndex::Function(func_idx) = *entity {
+            if let Some(slot) = eligible.get_mut(func_idx.as_u32() as usize) {
+                *slot = false;
+            }
+        }
+    }
+
+    enum Frame {
+        If {
+            then_cold: bool,
+            else_cold: bool,
+            in_else: bool,
+            extra_cold: usize,
+        },
+        Block {
+            has_hot_exit: bool,
+            has_cold_exit: bool,
+            fallthrough: bool,
+            extra_cold: usize,
+        },
+        Other {
+            extra_cold: usize,
+        },
+    }
+
+    impl Frame {
+        fn extra_cold_mut(&mut self) -> &mut usize {
+            match self {
+                Frame::If { extra_cold, .. }
+                | Frame::Block { extra_cold, .. }
+                | Frame::Other { extra_cold } => extra_cold,
+            }
+        }
+        fn set_no_fallthrough(&mut self) {
+            if let Frame::Block { fallthrough, .. } = self {
+                *fallthrough = false;
+            }
+        }
+    }
+
+    let mut has_direct_caller = vec![false; total];
+    let mut non_cold_callers: Vec<Vec<usize>> = vec![Vec::new(); total];
+
+    for (def_idx, body_data) in translation.function_body_inputs.iter() {
+        let func_idx = module.func_index(def_idx);
+        let caller = func_idx.as_u32() as usize;
+        let func_body_offset = body_data.body.get_binary_reader().original_position();
+        let mut hints = translation
+            .branch_hints(func_idx)
+            .map(|h| h.into_iter().peekable());
+        let mut take_hint = |op_offset: u64| -> Option<bool> {
+            let hints = hints.as_mut()?;
+            let rel = u32::try_from(op_offset.checked_sub(func_body_offset)?).ok()?;
+            loop {
+                let hint = *hints.peek()?.as_ref().ok()?;
+                if hint.func_offset < rel {
+                    hints.next();
+                    continue;
+                }
+                if hint.func_offset == rel {
+                    hints.next();
+                    return Some(hint.taken);
+                }
+                return None;
+            }
+        };
+
+        let mut cold_depth: usize = 0;
+        let mut frames: Vec<Frame> = vec![Frame::Other { extra_cold: 0 }];
+        let mut ops = body_data.body.get_operators_reader()?;
+        while !ops.eof() {
+            let op_offset = ops.original_position();
+            match ops.read()? {
+                O::If { .. } => {
+                    let hint = take_hint(op_offset);
+                    let then_cold = hint == Some(false);
+                    let else_cold = hint == Some(true);
+                    if then_cold {
+                        cold_depth += 1;
+                    }
+                    frames.push(Frame::If {
+                        then_cold,
+                        else_cold,
+                        in_else: false,
+                        extra_cold: 0,
+                    });
+                }
+                O::Else => {
+                    if let Some(Frame::If {
+                        then_cold,
+                        else_cold,
+                        in_else,
+                        extra_cold,
+                    }) = frames.last_mut()
+                    {
+                        cold_depth -= *extra_cold;
+                        *extra_cold = 0;
+                        if *then_cold {
+                            cold_depth -= 1;
+                            *then_cold = false;
+                        }
+                        if *else_cold {
+                            cold_depth += 1;
+                        }
+                        *in_else = true;
+                    }
+                }
+                O::Block { .. } => {
+                    frames.push(Frame::Block {
+                        has_hot_exit: false,
+                        has_cold_exit: false,
+                        fallthrough: true,
+                        extra_cold: 0,
+                    });
+                }
+                O::Loop { .. } | O::TryTable { .. } | O::Try { .. } => {
+                    frames.push(Frame::Other { extra_cold: 0 });
+                }
+                O::End => {
+                    if let Some(frame) = frames.pop() {
+                        match frame {
+                            Frame::If {
+                                then_cold,
+                                else_cold,
+                                in_else,
+                                extra_cold,
+                            } => {
+                                cold_depth -= extra_cold;
+                                if then_cold {
+                                    cold_depth -= 1;
+                                }
+                                if in_else && else_cold {
+                                    cold_depth -= 1;
+                                }
+                            }
+                            Frame::Block {
+                                has_hot_exit,
+                                has_cold_exit,
+                                fallthrough,
+                                extra_cold,
+                            } => {
+                                cold_depth -= extra_cold;
+                                if has_cold_exit && !has_hot_exit && !fallthrough {
+                                    if let Some(parent) = frames.last_mut() {
+                                        *parent.extra_cold_mut() += 1;
+                                        cold_depth += 1;
+                                    }
+                                }
+                            }
+                            Frame::Other { extra_cold } => {
+                                cold_depth -= extra_cold;
+                            }
+                        }
+                    }
+                }
+                O::BrIf { relative_depth } => {
+                    let hint = take_hint(op_offset);
+                    let cold = cold_depth > 0 || hint == Some(false);
+                    let depth = relative_depth as usize;
+                    if let Some(target_idx) = frames.len().checked_sub(1 + depth) {
+                        if let Frame::Block {
+                            has_hot_exit,
+                            has_cold_exit,
+                            ..
+                        } = &mut frames[target_idx]
+                        {
+                            if cold {
+                                *has_cold_exit = true;
+                            } else {
+                                *has_hot_exit = true;
+                            }
+                        }
+                    }
+                }
+                O::Br { relative_depth } => {
+                    let depth = relative_depth as usize;
+                    if let Some(target_idx) = frames.len().checked_sub(1 + depth) {
+                        if let Frame::Block {
+                            has_hot_exit,
+                            has_cold_exit,
+                            ..
+                        } = &mut frames[target_idx]
+                        {
+                            if cold_depth > 0 {
+                                *has_cold_exit = true;
+                            } else {
+                                *has_hot_exit = true;
+                            }
+                        }
+                    }
+                    if let Some(cur) = frames.last_mut() {
+                        cur.set_no_fallthrough();
+                    }
+                }
+                O::BrTable { targets } => {
+                    let is_cold = cold_depth > 0;
+                    for depth in targets.targets().flatten().chain(core::iter::once(targets.default())) {
+                        if let Some(target_idx) = frames.len().checked_sub(1 + depth as usize) {
+                            if let Frame::Block {
+                                has_hot_exit,
+                                has_cold_exit,
+                                ..
+                            } = &mut frames[target_idx]
+                            {
+                                if is_cold {
+                                    *has_cold_exit = true;
+                                } else {
+                                    *has_hot_exit = true;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(cur) = frames.last_mut() {
+                        cur.set_no_fallthrough();
+                    }
+                }
+                O::BrOnNull { relative_depth }
+                | O::BrOnNonNull { relative_depth }
+                | O::BrOnCast { relative_depth, .. }
+                | O::BrOnCastFail { relative_depth, .. } => {
+                    let depth = relative_depth as usize;
+                    if let Some(target_idx) = frames.len().checked_sub(1 + depth) {
+                        if let Frame::Block {
+                            has_hot_exit,
+                            has_cold_exit,
+                            ..
+                        } = &mut frames[target_idx]
+                        {
+                            if cold_depth > 0 {
+                                *has_cold_exit = true;
+                            } else {
+                                *has_hot_exit = true;
+                            }
+                        }
+                    }
+                }
+                O::Return | O::Unreachable | O::Throw { .. } | O::ThrowRef => {
+                    if let Some(cur) = frames.last_mut() {
+                        cur.set_no_fallthrough();
+                    }
+                }
+                O::ReturnCall { function_index } => {
+                    eligible[caller] = false;
+                    if let Some(slot) = eligible.get_mut(function_index as usize) {
+                        *slot = false;
+                    }
+                    if let Some(cur) = frames.last_mut() {
+                        cur.set_no_fallthrough();
+                    }
+                }
+                O::ReturnCallIndirect { .. } | O::ReturnCallRef { .. } => {
+                    eligible[caller] = false;
+                    if let Some(cur) = frames.last_mut() {
+                        cur.set_no_fallthrough();
+                    }
+                }
+                O::RefFunc { function_index } => {
+                    if let Some(slot) = eligible.get_mut(function_index as usize) {
+                        *slot = false;
+                    }
+                }
+                O::Call { function_index } => {
+                    let callee = function_index as usize;
+                    if callee < total {
+                        has_direct_caller[callee] = true;
+                        if cold_depth == 0 {
+                            non_cold_callers[callee].push(caller);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut named_cold = vec![false; total];
+    for (&func_idx, &raw_name) in &translation.debuginfo.name_section.func_names {
+        let name = raw_name.strip_prefix('$').unwrap_or(raw_name);
+        if name.starts_with("fs_cold_") || name.ends_with("_slow") || name.ends_with("_miss") {
+            let idx = func_idx.as_u32() as usize;
+            if idx < total && eligible[idx] {
+                named_cold[idx] = true;
+            }
+        }
+    }
+
+    let mut is_cold: Vec<bool> = (0..total)
+        .map(|i| eligible[i] && (named_cold[i] || has_direct_caller[i]))
+        .collect();
+    loop {
+        let mut changed = false;
+        for i in num_imports..total {
+            if is_cold[i]
+                && !named_cold[i]
+                && non_cold_callers[i].iter().any(|&caller| !is_cold[caller])
+            {
+                is_cold[i] = false;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    for i in num_imports..total {
+        if is_cold[i] {
+            translation.module.functions[FuncIndex::from_u32(i as u32)].preserve_all = true;
+        }
+    }
+    Ok(())
+}
+
 /// Offscript: call the imports that `Config::offscript_link_imports` names
 /// through stubs of this module, which the runtime can bypass.
 ///
-/// Only modules in training or with a layout do this. They skip every
-/// compilation cache, so no key has to tell the two forms apart, and their
-/// counting and final versions have to be compiled alike.
+/// Applies to both profiled/learned units (linking executed call sites) and
+/// unprofiled/initial `.tier` units (linking direct import-stub call sites).
 fn offscript_link_imports(
     engine: &Engine,
     compiler: &dyn Compiler,
@@ -434,7 +805,6 @@ fn offscript_link_imports(
         return;
     };
     if !cfg!(has_import_links)
-        || translation.block_profiles.is_none()
         || engine.tunables().debug_guest
         || compiler.triple().operating_system != OperatingSystem::Linux
         || !matches!(
@@ -1849,11 +2219,24 @@ impl FunctionIndices {
         // `symbol_ids_and_locs[i]` is the symbol ID and function location of
         // `compiled_funcs[i]`.
         let tunables = engine.tunables();
-        let import_stubs = translations.values().any(|t| t.offscript_import_stubs);
+        let has_stubs = translations.values().any(|t| t.offscript_import_stubs);
+        let counting = compiler.flags().iter().any(|(name, val)| {
+            *name == "enable_block_counters" && matches!(val, wasmtime_environ::FlagValue::Bool(true))
+        });
+        let has_profiles = translations.values().any(|t| t.block_profiles.is_some());
+        let import_links = if !has_stubs {
+            wasmtime_environ::OffscriptImportLinks::None
+        } else if counting {
+            wasmtime_environ::OffscriptImportLinks::StubsOnly
+        } else if has_profiles {
+            wasmtime_environ::OffscriptImportLinks::ExecutedOnly
+        } else {
+            wasmtime_environ::OffscriptImportLinks::All
+        };
         let (symbol_ids_and_locs, native_len) = compiler.append_code(
             &mut obj,
             &compiled_funcs,
-            import_stubs,
+            import_links,
             &|_caller_index: usize, callee: FuncKey| {
                 self.indices.get(&callee).copied().unwrap_or_else(|| {
                     panic!("cannot resolve relocation! no index for callee {callee:?}")

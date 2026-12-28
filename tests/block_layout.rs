@@ -1298,4 +1298,169 @@ mod import_links {
         store.gc(None)?;
         check(&mut store, unit, 5)
     }
+
+    #[test]
+    fn unprofiled_module_links_direct_calls_to_runtime() -> Result<()> {
+        // Compile UNIT directly without OffscriptTrainer / block_profiles.
+        let image = Module::new(&engine(1 << 20)?, UNIT)?.serialize()?;
+        let mut bound = 0;
+        for _ in 0..50 {
+            let engine = engine(1 << 20)?;
+            let shared = runtime(&engine, 7)?;
+            engine.offscript_reserve_near(&shared);
+            let module = unsafe { Module::offscript_deserialize(&engine, &image, &shared)? };
+            let stats = engine.offscript_import_link_stats();
+            if stats.far == 0 {
+                // All 4 direct import-stub calls (hot, cold, tail, catch) link on unprofiled units.
+                assert!(stats.bound >= 4, "{stats:?}");
+                assert_eq!((stats.over_budget, stats.unmatched), (0, 0), "{stats:?}");
+                assert!(stats.private_bytes > 0);
+                let mut store = Store::new(&engine, ());
+                let unit = start(&mut store, &shared, &module)?;
+                check(&mut store, unit, 7)?;
+                // Wrong runtime is rejected.
+                let mut other_store = Store::new(&engine, ());
+                rejected(start(&mut other_store, &runtime(&engine, 9)?, &module));
+                bound = stats.bound;
+                break;
+            }
+        }
+        assert!(bound >= 4, "unprofiled unit was never placed near its runtime");
+        Ok(())
+    }
+
+    #[test]
+    fn preserve_all_gc_alloc_raw_and_cold_helpers_survive_moving_gc() -> Result<()> {
+        for collector in [Collector::Copying, Collector::Generational] {
+            let mut cfg = Config::new();
+            cfg.collector(collector)
+                .wasm_gc(true)
+                .wasm_simd(true)
+                .wasm_tail_call(true)
+                .wasm_exceptions(true)
+                .gc_heap_initial_size(64 * 1024);
+            let engine = Engine::new(&cfg)?;
+            let wasm = r#"(module
+                (type $pair (struct (field (mut i64)) (field (mut f64))))
+                (type $buf (array (mut i64)))
+
+                ;; Unescaped internal cold helpers matched by name:
+                ;; fs_cold_*, *_slow, *_miss. Each allocates to trigger moving GC
+                ;; and clobbers GPRs + XMMs + v128s.
+                (func $fs_cold_alloc_pair (param $a i64) (param $b f64) (param $n i32) (result (ref $pair))
+                    (local $i i32)
+                    (local $tmp (ref null $buf))
+                    (local $v v128)
+                    (local.set $v (v128.const i64x2 0x1122334455667788 0x99aabbccddeeff00))
+                    (loop $l
+                        (if (i32.lt_u (local.get $i) (local.get $n))
+                            (then
+                                (local.set $tmp (array.new $buf (local.get $a) (i32.const 128)))
+                                (local.set $v (i64x2.add (local.get $v) (v128.const i64x2 3 5)))
+                                (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                                (br $l))))
+                    (struct.new $pair
+                        (i64.add (local.get $a) (i64.and (i64x2.extract_lane 0 (local.get $v)) (i64.const 0)))
+                        (local.get $b)))
+
+                (func $compute_slow (param $x i64) (param $y f64) (result i64)
+                    (local $arr (ref $buf))
+                    (local.set $arr (array.new $buf (local.get $x) (i32.const 256)))
+                    (i64.add (array.get $buf (local.get $arr) (i32.const 7)) (i64.trunc_f64_s (local.get $y))))
+
+                (func $lookup_miss (param $p (ref $pair)) (param $k i64) (result i64)
+                    (drop (array.new $buf (local.get $k) (i32.const 256)))
+                    (i64.add (struct.get $pair 0 (local.get $p)) (local.get $k)))
+
+                ;; Escaping function with _slow name must stay compatible with call_indirect.
+                (table 1 funcref)
+                (elem (i32.const 0) $escaped_slow)
+                (func $escaped_slow (param $v i64) (result i64)
+                    (i64.add (local.get $v) (i64.const 11)))
+
+                ;; return_call target with _miss name must stay Tail ABI.
+                (func $tail_target_miss (param $v i64) (result i64)
+                    (i64.add (local.get $v) (i64.const 19)))
+                (func (export "tail_check") (param $v i64) (result i64)
+                    (return_call $tail_target_miss (local.get $v)))
+
+                (func (export "run") (param $iters i32) (result i64)
+                    (local $i i32)
+                    ;; Keep many GPRs, XMMs, v128s, and GC structs live across every
+                    ;; gc_alloc_raw and cold PreserveAll call.
+                    (local $g0 i64) (local $g1 i64) (local $g2 i64) (local $g3 i64)
+                    (local $g4 i64) (local $g5 i64) (local $g6 i64) (local $g7 i64)
+                    (local $f0 f64) (local $f1 f64) (local $f2 f64) (local $f3 f64)
+                    (local $v0 v128) (local $v1 v128)
+                    (local $r0 (ref $pair)) (local $r1 (ref $pair)) (local $r2 (ref $pair))
+                    (local $acc i64)
+
+                    (local.set $g0 (i64.const 101))
+                    (local.set $g1 (i64.const 202))
+                    (local.set $g2 (i64.const 303))
+                    (local.set $g3 (i64.const 404))
+                    (local.set $g4 (i64.const 505))
+                    (local.set $g5 (i64.const 606))
+                    (local.set $g6 (i64.const 707))
+                    (local.set $g7 (i64.const 808))
+                    (local.set $f0 (f64.const 1.5))
+                    (local.set $f1 (f64.const 2.5))
+                    (local.set $f2 (f64.const 3.5))
+                    (local.set $f3 (f64.const 4.5))
+                    (local.set $v0 (v128.const i64x2 13 29))
+                    (local.set $v1 (v128.const i64x2 37 53))
+                    (local.set $r0 (struct.new $pair (i64.const 1000) (f64.const 10.0)))
+                    (local.set $r1 (struct.new $pair (i64.const 2000) (f64.const 20.0)))
+                    (local.set $r2 (struct.new $pair (i64.const 3000) (f64.const 30.0)))
+
+                    (loop $l
+                        (if (i32.lt_u (local.get $i) (local.get $iters))
+                            (then
+                                ;; Force inline alloc slow-path (`gc_alloc_raw` PreserveAll) repeatedly.
+                                (drop (array.new $buf (local.get $g0) (i32.const 128)))
+                                (local.set $r2 (call $fs_cold_alloc_pair (i64.const 3000) (f64.const 30.0) (i32.const 4)))
+                                (local.set $acc (i64.add (local.get $acc)
+                                    (call $compute_slow (local.get $g1) (local.get $f1))))
+                                (local.set $acc (i64.add (local.get $acc)
+                                    (call $lookup_miss (local.get $r0) (local.get $g2))))
+                                (local.set $acc (i64.add (local.get $acc)
+                                    (call_indirect (param i64) (result i64) (local.get $g3) (i32.const 0))))
+                                (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                                (br $l))))
+
+                    ;; Verify every live GPR, XMM, v128, and relocated GC struct survived intact!
+                    (if (i64.ne (i64.add (i64.add (local.get $g0) (local.get $g1))
+                                (i64.add (local.get $g2) (local.get $g3))) (i64.const 1010))
+                        (then (unreachable)))
+                    (if (i64.ne (i64.add (i64.add (local.get $g4) (local.get $g5))
+                                (i64.add (local.get $g6) (local.get $g7))) (i64.const 2626))
+                        (then (unreachable)))
+                    (if (f64.ne (f64.add (f64.add (local.get $f0) (local.get $f1))
+                                (f64.add (local.get $f2) (local.get $f3))) (f64.const 12.0))
+                        (then (unreachable)))
+                    (if (i64.ne (i64.add (i64x2.extract_lane 0 (local.get $v0))
+                                         (i64x2.extract_lane 1 (local.get $v1))) (i64.const 66))
+                        (then (unreachable)))
+                    (if (i64.ne (i64.add (struct.get $pair 0 (local.get $r0))
+                                (i64.add (struct.get $pair 0 (local.get $r1))
+                                         (struct.get $pair 0 (local.get $r2)))) (i64.const 6000))
+                        (then (unreachable)))
+                    (if (f64.ne (f64.add (struct.get $pair 1 (local.get $r0))
+                                (f64.add (struct.get $pair 1 (local.get $r1))
+                                         (struct.get $pair 1 (local.get $r2)))) (f64.const 60.0))
+                        (then (unreachable)))
+                    (local.get $acc)))"#;
+            let module = Module::new(&engine, wasm)?;
+            let mut store = Store::new(&engine, ());
+            let inst = Instance::new(&mut store, &module, &[])?;
+            let run = inst.get_typed_func::<i32, i64>(&mut store, "run")?;
+            // 64 iterations * ~600 i64s/iter > 300 KiB >> 64 KiB heap -> forces multiple moving GCs!
+            let got = run.call(&mut store, 64)?;
+            // Per iter: compute_slow(202, 2.5)=204 + lookup_miss(1000, 303)=1303 + escaped_slow(404)=415 = 1922
+            assert_eq!(got, 64 * 1922);
+            let tail_check = inst.get_typed_func::<i64, i64>(&mut store, "tail_check")?;
+            assert_eq!(tail_check.call(&mut store, 23)?, 42);
+        }
+        Ok(())
+    }
 }

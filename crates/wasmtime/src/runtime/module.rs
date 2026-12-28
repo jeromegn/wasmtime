@@ -557,7 +557,12 @@ impl Module {
         file: File,
         len: usize,
     ) -> Result<Module> {
-        let image = MmapVec::from_file_prefix(file, len, engine.near_code_hint(len))?;
+        let image = MmapVec::from_file_prefix(
+            file,
+            len,
+            #[cfg(has_near_code)]
+            engine.near_code_hint(len),
+        )?;
         let code = engine.load_code(image, ObjectKind::Module)?;
         Module::from_parts(engine, code, None)
     }
@@ -606,7 +611,12 @@ impl Module {
         len: usize,
         runtime: &Module,
     ) -> Result<Module> {
-        let image = MmapVec::from_file_prefix(file, len, engine.near_code_hint(len))?;
+        let image = MmapVec::from_file_prefix(
+            file,
+            len,
+            #[cfg(has_near_code)]
+            engine.near_code_hint(len),
+        )?;
         Module::offscript_load_linked(engine, image, runtime)
     }
 

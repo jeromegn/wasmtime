@@ -27,7 +27,9 @@ impl GcCodegenConfig {
         let layouts = match collector {
             Collector::DeferredReferenceCounting => &DrcTypeLayouts as &dyn GcTypeLayouts,
             Collector::Null => &NullTypeLayouts,
-            Collector::Copying => &CopyingTypeLayouts,
+            Collector::Copying | Collector::MarkCompact | Collector::Generational => {
+                &CopyingTypeLayouts
+            }
         };
         Self { collector, layouts }
     }
@@ -72,7 +74,10 @@ where
             u32::try_from(layout.align()).map_err(|_| CodeGenError::allocation_too_large())?;
         match self.require_gc_codegen_config().collector() {
             Collector::Null => self.emit_null_gc_raw_alloc(kind, interned, size, align),
-            Collector::DeferredReferenceCounting | Collector::Copying => {
+            Collector::DeferredReferenceCounting
+            | Collector::Copying
+            | Collector::MarkCompact
+            | Collector::Generational => {
                 self.emit_builtin_gc_raw_alloc(kind, interned, size, align)
             }
         }

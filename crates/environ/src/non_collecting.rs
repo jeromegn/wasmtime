@@ -15,8 +15,9 @@ const MAX_WORK: usize = 1024;
 pub const NON_COLLECTING_IMPORTS: &str = "offscript.non-collecting-imports.v1";
 
 fn simple(op: &O<'_>) -> bool {
-    // All MVP arithmetic, loads/stores and structured forward branches are
-    // non-collecting. Explicitly exclude every MVP call/grow/backedge below.
+    // All MVP arithmetic, SIMD / relaxed-SIMD vector operations, loads/stores,
+    // and structured forward branches are non-collecting. Explicitly exclude
+    // every MVP call/grow/backedge below.
     macro_rules! classify {
         ($( @$proposal:ident $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident ($($ann:tt)*))*) => {
             match op {
@@ -27,6 +28,8 @@ fn simple(op: &O<'_>) -> bool {
         (@mvp) => { true };
         (@sign_extension) => { true };
         (@saturating_float_to_int) => { true };
+        (@simd) => { true };
+        (@relaxed_simd) => { true };
         (@$other:ident) => { false };
     }
     match op {
@@ -352,5 +355,49 @@ mod tests {
         }
         assert!(facts.iter().any(|bounded| !bounded), "{facts:?}");
         assert!(facts[6]);
+    }
+
+    #[test]
+    fn pure_simd_and_relaxed_simd_functions_are_non_collecting() {
+        let wasm = wat::parse_str(r#"(module
+            (memory 1)
+            (func $simd_helper (param v128 v128) (result i32)
+                local.get 0
+                local.get 1
+                i8x16.add
+                local.get 1
+                i8x16.swizzle
+                i8x16.bitmask)
+            (func $relaxed_simd_helper (param v128 v128 v128) (result i32)
+                local.get 0
+                local.get 1
+                local.get 2
+                f32x4.relaxed_madd
+                local.get 1
+                i8x16.relaxed_swizzle
+                i8x16.bitmask)
+            (func $simd_loop (param i32 v128) (result i32)
+                (loop $l
+                    (local.set 1 (i8x16.add (local.get 1) (v128.const i8x16 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1)))
+                    (br_if $l (local.tee 0 (i32.sub (local.get 0) (i32.const 1)))))
+                local.get 1
+                i8x16.bitmask)
+            (func $caller (param v128 v128) (result i32)
+                local.get 0
+                local.get 1
+                call $simd_helper
+                local.get 0
+                local.get 1
+                local.get 0
+                call $relaxed_simd_helper
+                i32.add)
+            (func (export "run") (param v128 v128) (result i32)
+                local.get 0
+                local.get 1
+                call $caller))"#).unwrap();
+        let nc = non_collecting_functions(&wasm).unwrap();
+        // $simd_helper, $relaxed_simd_helper, $caller, and export "run" are non-collecting;
+        // $simd_loop has a loop and is excluded.
+        assert_eq!(nc, [true, true, false, true, true]);
     }
 }

@@ -139,13 +139,21 @@ impl Metadata {
                 let import_offset = m
                     .is_imported_function(i)
                     .then(|| offsets.imported_functions().at(i));
+                let import_stub = t.known_imported_functions[i]
+                    .as_ref()
+                    .and_then(|k| match k {
+                        KnownFunc::FuncKey(key) => key.offscript_import_slot(),
+                        _ => None,
+                    });
                 let search = searches.iter().position(|entry| entry.is_some_and(|(index, _)| index == i));
                 digest(&(
                     f.signature,
                     f.non_collecting,
                     f.bounded_entry,
+                    f.preserve_all,
                     signatures[f.signature.unwrap_module_type_index().as_u32() as usize].unwrap(),
                     import_offset,
+                    import_stub,
                     search,
                     codecs.iter().position(|entry| entry.is_some_and(|entry| entry.index == i)),
                 ))

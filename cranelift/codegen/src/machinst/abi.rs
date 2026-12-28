@@ -2204,6 +2204,30 @@ impl<M: ABIMachineSpec> Callee<M> {
             0
         };
 
+        // Offscript: when a Wasm (`Tail`) caller invokes a `PreserveAll`
+        // slow-path builtin or cold helper, keep the call's outgoing argument
+        // registers marked clobbered in `regalloc2` (matching `make_cold_call`).
+        // Those registers are already overwritten to pass arguments; hiding
+        // them invites `regalloc2` to keep `vmctx` (`rdi`) live there across
+        // the call instead of its callee-saved home, causing hot-path copies.
+        // The callee still saves/restores all non-return registers, so callers
+        // emit zero `cold_saves` instructions and zero extra stack slots.
+        let mut clobbers = clobbers;
+        if callee_conv == isa::CallConv::PreserveAll && caller_conv == isa::CallConv::Tail {
+            for arg in &uses {
+                if let Some(preg) = arg.preg.to_real_reg() {
+                    clobbers.add(PReg::from(preg));
+                }
+            }
+            for def in &defs {
+                if let RetLocation::Reg(reg, _) = def.location {
+                    if let Some(preg) = reg.to_real_reg() {
+                        clobbers.remove(PReg::from(preg));
+                    }
+                }
+            }
+        }
+
         CallInfo {
             dest,
             uses,
@@ -2238,6 +2262,7 @@ impl<M: ABIMachineSpec> Callee<M> {
         if info.try_call_info.is_some()
             || info.patchable
             || info.clobbers.len() == 0
+            || info.callee_conv == isa::CallConv::PreserveAll
             || !M::cold_call_saves_supported(info.caller_conv, info.callee_conv)
             || info
                 .defs
@@ -2316,6 +2341,29 @@ impl<M: ABIMachineSpec> Callee<M> {
         let total_stacksize = self.stackslots_size + bytes * spillslots as u32;
         let mask = M::stack_align(self.call_conv) - 1;
         let total_stacksize = (total_stacksize + mask) & !mask; // 16-align the stack.
+        // In the `PreserveAll` ABI, return-value register(s) carry the callee's
+        // result back to the caller (which already treats them as fixed `defs`),
+        // so the callee must not save/restore them in its prologue/epilogue.
+        let clobbered = if self.call_conv == isa::CallConv::PreserveAll
+            && !sigs.rets(self.sig).is_empty()
+        {
+            let mut ret_regs = PRegSet::empty();
+            for ret in sigs.rets(self.sig) {
+                if let ABIArg::Slots { slots, .. } = ret {
+                    for slot in slots {
+                        if let ABIArgSlot::Reg { reg, .. } = slot {
+                            ret_regs.add(PReg::from(*reg));
+                        }
+                    }
+                }
+            }
+            clobbered
+                .into_iter()
+                .filter(|r| !ret_regs.contains(PReg::from(r.to_reg())))
+                .collect()
+        } else {
+            clobbered
+        };
         let frame_layout = M::compute_frame_layout(
             self.call_conv,
             &self.flags,
@@ -2625,12 +2673,11 @@ impl<T> CallInfo<T> {
         }
 
         let temp = M::retval_temp_reg(self.callee_conv);
-        // The temporary must be noted as clobbered unless there are
-        // no returns (hence it isn't needed). The latter can only be
-        // the case statically for an ABI when the ABI doesn't allow
-        // any returns at all (e.g., preserve-all ABI).
+        // The temporary must be noted as clobbered whenever any return value
+        // is carried on the stack (when all returns are in registers, `temp`
+        // is never touched, which allows `PreserveAll` single-register returns).
         debug_assert!(
-            self.defs.is_empty()
+            space_needed == 0
                 || M::get_regs_clobbered_by_call(self.callee_conv, self.try_call_info.is_some())
                     .contains(PReg::from(temp.to_reg().to_real_reg().unwrap()))
         );

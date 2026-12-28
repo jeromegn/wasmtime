@@ -1687,7 +1687,15 @@ impl FuncEnvironment<'_> {
         let ty = self.module.functions[func_index]
             .signature
             .unwrap_module_type_index();
-        let signature = self.get_or_create_interned_sig_ref(func, ty);
+        let signature = if self.module.functions[func_index].preserve_all {
+            let wasm_func_ty = self.types[ty].unwrap_func();
+            let sig = crate::wasm_preserve_all_signature(self.isa, wasm_func_ty, &self.tunables);
+            let sig_ref = func.import_signature(sig);
+            self.sig_ref_to_ty[sig_ref] = Some(wasm_func_ty);
+            sig_ref
+        } else {
+            self.get_or_create_interned_sig_ref(func, ty)
+        };
 
         let key = FuncKey::DefinedWasmFunction(self.translation.module_index(), def_func_index);
         let (namespace, index) = key.into_raw_parts();
@@ -5833,7 +5841,7 @@ impl FuncEnvironment<'_> {
             let limit = limit.emit(&mut builder.cursor(), vmctx);
             let sp = builder.ins().get_stack_pointer(self.pointer_type());
             let overflow = builder.ins().icmp(IntCC::UnsignedLessThan, sp, limit);
-            self.conditionally_trap(builder, overflow, ir::TrapCode::STACK_OVERFLOW);
+            self.trapnz(builder, overflow, ir::TrapCode::STACK_OVERFLOW);
         }
 
         self.update_state_slot_vmctx(builder);

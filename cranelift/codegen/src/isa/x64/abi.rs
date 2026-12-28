@@ -46,7 +46,7 @@ impl X64ABIMachineSpec {
 
     fn gen_probestack_loop(
         insts: &mut SmallInstVec<Inst>,
-        _call_conv: isa::CallConv,
+        call_conv: isa::CallConv,
         frame_size: u32,
         guard_size: u32,
     ) {
@@ -55,17 +55,30 @@ impl X64ABIMachineSpec {
         // `r11` is caller saved on both Fastcall and SystemV, and not used
         // for argument passing, so it's pretty much free. It is also not
         // used by the stacklimit mechanism.
+        // In `PreserveAll`, callers may keep live values in `r11`, so save and
+        // restore it around the probe loop.
         let tmp = regs::r11();
         debug_assert!({
             let real_reg = tmp.to_real_reg().unwrap();
             !is_callee_save_systemv(real_reg, false) && !is_callee_save_fastcall(real_reg, false)
         });
 
+        let preserve_tmp = call_conv == isa::CallConv::PreserveAll;
+        if preserve_tmp {
+            insts.push(Inst::External {
+                inst: asm::inst::pushq_o::new(Gpr::R11).into(),
+            });
+        }
         insts.push(Inst::StackProbeLoop {
             tmp: Writable::from_reg(tmp),
             frame_size,
             guard_size,
         });
+        if preserve_tmp {
+            insts.push(Inst::External {
+                inst: asm::inst::popq_o::new(Writable::from_reg(Gpr::R11)).into(),
+            });
+        }
     }
 }
 
@@ -89,7 +102,7 @@ impl ABIMachineSpec for X64ABIMachineSpec {
         // The Wasm GC spiller explicitly requests four-byte alignment for
         // i32 roots. Stack maps encode their byte offsets in units of four.
         // Leave externally identified slots and register spills alone.
-        if call_conv == CallConv::Tail
+        if matches!(call_conv, CallConv::Tail | CallConv::PreserveAll)
             && slot.size == 4
             && slot.align_shift == 2
             && slot.key.is_none()

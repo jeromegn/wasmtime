@@ -213,6 +213,27 @@ pub struct CompiledFunctionBody {
     pub needs_gc_heap: bool,
 }
 
+/// Offscript: which import-stub call sites to record in `ELF_WASMTIME_IMPORT_LINKS`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum OffscriptImportLinks {
+    /// No import stubs were generated; skip relocation scans completely.
+    None,
+    /// Emit import stubs (for counting code that will later replay), but emit
+    /// no link table entries because counting code is never directly linked.
+    StubsOnly,
+    /// Emit import stubs and link only call sites that executed in the block profile.
+    ExecutedOnly,
+    /// Emit import stubs and link all direct import-stub call sites (unprofiled units).
+    All,
+}
+
+impl OffscriptImportLinks {
+    /// Whether import stubs must be synthesized for this artifact.
+    pub fn has_stubs(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
 /// An implementation of a compiler which can compile WebAssembly functions to
 /// machine code and perform other miscellaneous tasks needed by the JIT runtime.
 ///
@@ -271,6 +292,11 @@ pub trait Compiler: Send + Sync {
     /// omitting entry epoch checks in those helpers. Unpatched backends must
     /// never advertise the effect on their exported functions.
     fn supports_non_collecting_calls(&self) -> bool { false }
+
+    /// Offscript: whether this backend supports compiling unescaped internal
+    /// cold Wasm helpers with `CallConv::PreserveAll` (including single
+    /// register-carried return values).
+    fn supports_preserve_all_cold_helpers(&self) -> bool { false }
 
     /// Get this compiler's inliner.
     ///
@@ -370,9 +396,9 @@ pub trait Compiler: Send + Sync {
     /// The return value is an index within `funcs` that the relocation points
     /// to.
     ///
-    /// Offscript: `import_stubs` must be true if a function may call the stub
-    /// of an import (`ModuleTranslation::offscript_import_stubs`). Otherwise
-    /// the relocations are not searched for them.
+    /// Offscript: `import_links` controls whether import stubs are synthesized
+    /// (`ModuleTranslation::offscript_import_stubs`) and which call sites are
+    /// recorded for direct `call rel32` binding.
     ///
     /// The second result is the size of the linked native text, including
     /// veneers and alignment, before any counter pages are appended.
@@ -380,7 +406,7 @@ pub trait Compiler: Send + Sync {
         &self,
         obj: &mut Object<'static>,
         funcs: &[(String, FuncKey, Box<dyn Any + Send + Sync>)],
-        import_stubs: bool,
+        import_links: OffscriptImportLinks,
         resolve_reloc: &dyn Fn(usize, FuncKey) -> usize,
     ) -> Result<(Vec<(Option<SymbolId>, FunctionLoc)>, usize)>;
 

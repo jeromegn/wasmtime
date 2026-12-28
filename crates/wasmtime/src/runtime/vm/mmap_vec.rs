@@ -46,6 +46,10 @@ pub enum MmapVec {
     Mmap {
         mmap: Mmap<UnalignedLength>,
         len: usize,
+        /// Declared after `mmap` so `mmap` is unmapped before the near-code
+        /// lease returns its virtual range to the arena's free list.
+        #[cfg(has_near_code)]
+        _near: Option<crate::runtime::vm::near_code::NearLease>,
     },
 }
 
@@ -62,7 +66,12 @@ impl MmapVec {
     {
         let mmap = mmap.into();
         assert!(len <= mmap.len());
-        MmapVec::Mmap { mmap, len }
+        MmapVec::Mmap {
+            mmap,
+            len,
+            #[cfg(has_near_code)]
+            _near: None,
+        }
     }
 
     #[cfg(not(has_virtual_memory))]
@@ -199,12 +208,27 @@ impl MmapVec {
     }
 
     /// Map a native image at the beginning of a file with an optional trailer.
-    /// `hint` is a preferred address, or 0.
+    /// `near` supplies an optional recyclable address hint near the runtime.
     #[cfg(feature = "std")]
-    pub(crate) fn from_file_prefix(file: File, len: usize, hint: usize) -> Result<Self> {
+    pub(crate) fn from_file_prefix(
+        file: File,
+        len: usize,
+        #[cfg(has_near_code)] near: Option<crate::runtime::vm::near_code::NearHint>,
+    ) -> Result<Self> {
         ensure!(len != 0 && len <= isize::MAX as usize, "invalid artifact size");
+        #[cfg(has_near_code)]
+        let hint = near.as_ref().map_or(0, |h| h.addr());
+        #[cfg(not(has_near_code))]
+        let hint = 0;
         let mmap = Mmap::from_file_prefix(Arc::new(file), len, hint)?;
-        Ok(MmapVec::new_mmap(mmap, len))
+        #[cfg(has_near_code)]
+        let lease = near.and_then(|h| h.commit(mmap.as_ptr().addr(), mmap.len()));
+        Ok(MmapVec::Mmap {
+            mmap,
+            len,
+            #[cfg(has_near_code)]
+            _near: lease,
+        })
     }
 
     /// Makes the specified `range` within this `mmap` to be read/execute.
@@ -215,7 +239,7 @@ impl MmapVec {
         enable_branch_protection: bool,
     ) -> Result<()> {
         let (mmap, len) = match self {
-            MmapVec::Mmap { mmap, len } => (mmap, *len),
+            MmapVec::Mmap { mmap, len, .. } => (mmap, *len),
             MmapVec::ExternallyOwned { .. } => {
                 bail!("Unable to make externally owned memory executable");
             }
@@ -229,7 +253,7 @@ impl MmapVec {
     #[cfg(has_virtual_memory)]
     pub unsafe fn make_readonly(&self, range: Range<usize>) -> Result<()> {
         let (mmap, len) = match self {
-            MmapVec::Mmap { mmap, len } => (mmap, *len),
+            MmapVec::Mmap { mmap, len, .. } => (mmap, *len),
             MmapVec::ExternallyOwned { .. } => {
                 bail!("Unable to make externally owned memory readonly");
             }
@@ -244,7 +268,7 @@ impl MmapVec {
     #[cfg(has_virtual_memory)]
     pub unsafe fn make_readwrite(&self, range: Range<usize>) -> Result<()> {
         let (mmap, len) = match self {
-            MmapVec::Mmap { mmap, len } => (mmap, *len),
+            MmapVec::Mmap { mmap, len, .. } => (mmap, *len),
             MmapVec::ExternallyOwned { .. } => {
                 bail!("Unable to make externally owned memory read-write");
             }
@@ -361,7 +385,7 @@ impl MmapVec {
                 panic!("Mutating externally owned memory is prohibited");
             }
             #[cfg(has_virtual_memory)]
-            MmapVec::Mmap { mmap, len } => unsafe { mmap.slice_mut(0..*len) },
+            MmapVec::Mmap { mmap, len, .. } => unsafe { mmap.slice_mut(0..*len) },
         }
     }
 
@@ -382,11 +406,16 @@ impl MmapVec {
                 unused_variables,
                 reason = "`mmap` and `len` only used with `std` feature"
             )]
-            MmapVec::Mmap { mmap, len } => {
+            MmapVec::Mmap { mmap, len, .. } => {
                 #[cfg(feature = "std")]
                 if let Some(original_file) = mmap.original_file() {
                     let mmap = Mmap::from_file(original_file.clone())?;
-                    return Ok(MmapVec::Mmap { mmap, len: *len });
+                    return Ok(MmapVec::Mmap {
+                        mmap,
+                        len: *len,
+                        #[cfg(has_near_code)]
+                        _near: None,
+                    });
                 }
                 MmapVec::from_slice_with_alignment(&self[..], crate::runtime::vm::host_page_size())
             }
@@ -406,7 +435,7 @@ impl Deref for MmapVec {
             },
             MmapVec::ExternallyOwned { memory } => unsafe { memory.as_ref() },
             #[cfg(has_virtual_memory)]
-            MmapVec::Mmap { mmap, len } => {
+            MmapVec::Mmap { mmap, len, .. } => {
                 // SAFETY: all bytes for this mmap, which is owned by
                 // `MmapVec`, are always at least readable.
                 unsafe { mmap.slice(0..*len) }

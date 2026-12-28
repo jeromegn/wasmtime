@@ -180,11 +180,11 @@ impl wasmtime_environ::Compiler for Compiler {
         &self,
         obj: &mut Object<'static>,
         funcs: &[(String, FuncKey, Box<dyn Any + Send + Sync>)],
-        import_stubs: bool,
+        import_links: wasmtime_environ::OffscriptImportLinks,
         resolve_reloc: &dyn Fn(usize, wasmtime_environ::FuncKey) -> usize,
     ) -> Result<(Vec<(Option<SymbolId>, FunctionLoc)>, usize)> {
         self.trampolines
-            .append_code(obj, funcs, import_stubs, resolve_reloc)
+            .append_code(obj, funcs, import_links, resolve_reloc)
     }
 
     fn triple(&self) -> &target_lexicon::Triple {
@@ -291,10 +291,10 @@ impl wasmtime_environ::Compiler for NoInlineCompiler {
         &self,
         obj: &mut Object<'static>,
         funcs: &[(String, FuncKey, Box<dyn Any + Send + Sync>)],
-        import_stubs: bool,
+        import_links: wasmtime_environ::OffscriptImportLinks,
         resolve_reloc: &dyn Fn(usize, FuncKey) -> usize,
     ) -> Result<(Vec<(Option<SymbolId>, FunctionLoc)>, usize)> {
-        self.0.append_code(obj, funcs, import_stubs, resolve_reloc)
+        self.0.append_code(obj, funcs, import_links, resolve_reloc)
     }
 
     fn triple(&self) -> &target_lexicon::Triple {
