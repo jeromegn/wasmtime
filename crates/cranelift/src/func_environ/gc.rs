@@ -1885,21 +1885,20 @@ pub(crate) fn hoist_loop_array_lengths(
             if value == param {
                 return None;
             }
-            match func.dfg.value_def(value) {
-                // Equal throughout the loop to another of the header's
-                // parameters (a local that copies another): on entry, the
-                // argument the preheader passes for it.
-                ir::ValueDef::Param(block, index) if block == header => {
-                    match destination.args(&func.dfg.value_lists).nth(index) {
-                        Some(ir::BlockArg::Value(arg)) => Some((func.dfg.resolve_aliases(arg), jump)),
-                        _ => None,
-                    }
-                }
-                ir::ValueDef::Result(inst, _) if func.layout.inst_block(inst) == Some(header) => None,
-                // Otherwise the value reaches the header from the preheader,
-                // so it is defined before the loop.
-                _ => Some((value, jump)),
+            let def_block = match func.dfg.value_def(value) {
+                ir::ValueDef::Param(block, _) => block,
+                ir::ValueDef::Result(inst, _) => func.layout.inst_block(inst)?,
+                ir::ValueDef::Union(_, _) => return None,
+            };
+            // `header` (`loop_body`) is created at `Operator::Loop`, after
+            // `preheader` and every block that can dominate `preheader`. If
+            // `param` resolved to another parameter of `header` (which is still
+            // loop-variant) or to a value defined inside the loop (`>= header`),
+            // it is not loop-invariant and cannot be loaded in `preheader`.
+            if def_block.as_u32() >= header.as_u32() {
+                return None;
             }
+            Some((value, jump))
         })
         .collect();
     let mut counts: std::collections::HashMap<(ir::Block, ir::Value), u32> =

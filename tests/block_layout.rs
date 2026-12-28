@@ -1937,4 +1937,61 @@ mod wave6a_cast_facts_and_hoist {
         assert_eq!(bytes, expected, "template replay must match fresh layout compilation byte-for-byte");
         Ok(())
     }
+
+    #[test]
+    fn growable_array_in_loop_with_index_space_slack_not_hoisted() -> Result<()> {
+        let mut cfg = gc_config();
+        cfg.gc_heap_reservation(4 << 30)
+            .gc_heap_guard_size(2 << 30)
+            .cranelift_debug_verifier(true);
+        let engine = Engine::new(&cfg)?;
+
+        let wat = r#"(module
+            (type $i32arr (array (mut i32)))
+            ;; Mirrors String_split's growable `stops` array (16 -> 32 -> 64):
+            ;; `array.len` inside the grow branch must not be hoisted to the
+            ;; loop preheader when `$stops` is reassigned in the loop.
+            (func (export "grow_and_fill") (param $n i32) (result i32)
+                (local $stops (ref $i32arr))
+                (local $grown (ref $i32arr))
+                (local $pieces i32)
+                (local $sum i32)
+                (local.set $stops (array.new $i32arr (i32.const 0) (i32.const 16)))
+                (block $exit
+                    (loop $while1
+                        (br_if $exit (i32.eqz (i32.const 1)))
+                        (if (i32.eq (local.get $pieces) (array.len (local.get $stops)))
+                            (then
+                                (local.set $grown
+                                    (array.new $i32arr
+                                        (i32.const 0)
+                                        (i32.mul (array.len (local.get $stops)) (i32.const 2))))
+                                (array.copy $i32arr $i32arr
+                                    (local.get $grown) (i32.const 0)
+                                    (local.get $stops) (i32.const 0)
+                                    (array.len (local.get $stops)))
+                                (local.set $stops (local.get $grown))))
+                        (array.set $i32arr (local.get $stops) (local.get $pieces) (local.get $pieces))
+                        (local.set $pieces (i32.add (local.get $pieces) (i32.const 1)))
+                        (br_if $exit (i32.ge_s (local.get $pieces) (local.get $n)))
+                        (br $while1)))
+                (local.set $pieces (i32.const 0))
+                (block $done
+                    (loop $sum_loop
+                        (br_if $done (i32.ge_s (local.get $pieces) (local.get $n)))
+                        (local.set $sum
+                            (i32.add (local.get $sum)
+                                (array.get $i32arr (local.get $stops) (local.get $pieces))))
+                        (local.set $pieces (i32.add (local.get $pieces) (i32.const 1)))
+                        (br $sum_loop)))
+                (local.get $sum))
+        )"#;
+        let module = Module::new(&engine, wat)?;
+        let mut store = Store::new(&engine, ());
+        let inst = Instance::new(&mut store, &module, &[])?;
+        let grow = inst.get_typed_func::<i32, i32>(&mut store, "grow_and_fill")?;
+        // 60 elements forces two doublings (16 -> 32 -> 64).
+        assert_eq!(grow.call(&mut store, 60)?, 59 * 60 / 2);
+        Ok(())
+    }
 }
