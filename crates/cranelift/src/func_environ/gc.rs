@@ -1639,9 +1639,13 @@ pub fn translate_array_len(
         .gc_memflags(&mut builder.func, GcAccess::ArrayLength)
         .with_readonly();
     let result = builder.ins().load(ir::types::I32, flags, len_field, 0);
-    if let Some(header) = func_env.stacks.array_lengths.param_header(array_ref) {
+    if let Some((header, non_null)) = func_env.stacks.array_lengths.param_info(array_ref) {
         let load = builder.func.dfg.value_def(result).unwrap_inst();
-        func_env.stacks.array_lengths.loads.push((header, array_ref, load));
+        func_env
+            .stacks
+            .array_lengths
+            .loads
+            .push((header, array_ref, non_null, load));
     }
     log::trace!("translate_array_len(..) -> {result:?}");
     Ok(result)
@@ -1659,10 +1663,13 @@ pub(crate) struct LoopArrayLengths {
     /// `end`).
     preheaders: std::collections::HashMap<ir::Block, (ir::Block, u32)>,
     /// Loop-header parameters that `local.get` returned for a local whose
-    /// type is a subtype of `(ref null array)`, with their header.
-    params: std::collections::HashMap<ir::Value, ir::Block>,
-    /// The array length loads of such parameters: header, reference, load.
-    loads: Vec<(ir::Block, ir::Value, ir::Inst)>,
+    /// type is a subtype of `(ref null array)`, with their header and whether
+    /// the local is proven non-null at loop entry (statically or via
+    /// `CastFacts` in the preheader).
+    params: std::collections::HashMap<ir::Value, (ir::Block, bool)>,
+    /// The array length loads of such parameters: header, reference, non-null
+    /// at entry, load.
+    loads: Vec<(ir::Block, ir::Value, bool, ir::Inst)>,
     /// Offscript: the generational collector's card marks of `struct.set`
     /// and `array.set` (the card's store and the object stored into), for
     /// `elide_fresh_card_marks`.
@@ -1690,7 +1697,7 @@ impl LoopArrayLengths {
     }
 
     pub(crate) fn record_loop(&mut self, header: ir::Block, preheader: ir::Block, blocks: usize) {
-        if offscript_hoist_array_lengths() {
+        if offscript_hoist_array_lengths_mode() != HoistArrayLengthsMode::Off {
             // Until the loop's `end`, `u32::MAX - blocks` (the count is
             // `blocks_at_end - blocks_now`).
             let start = u32::try_from(blocks).unwrap_or(u32::MAX);
@@ -1709,11 +1716,21 @@ impl LoopArrayLengths {
         !self.preheaders.is_empty() && self.preheaders.contains_key(&block)
     }
 
-    pub(crate) fn record_param(&mut self, param: ir::Value, header: ir::Block) {
-        self.params.insert(param, header);
+    pub(crate) fn record_param(&mut self, param: ir::Value, header: ir::Block, non_null: bool) {
+        match offscript_hoist_array_lengths_mode() {
+            HoistArrayLengthsMode::Off => {}
+            HoistArrayLengthsMode::NonNullOnly => {
+                if non_null {
+                    self.params.insert(param, (header, true));
+                }
+            }
+            HoistArrayLengthsMode::All => {
+                self.params.insert(param, (header, non_null));
+            }
+        }
     }
 
-    fn param_header(&self, value: ir::Value) -> Option<ir::Block> {
+    fn param_info(&self, value: ir::Value) -> Option<(ir::Block, bool)> {
         if self.params.is_empty() {
             return None;
         }
@@ -1721,13 +1738,29 @@ impl LoopArrayLengths {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HoistArrayLengthsMode {
+    /// Disabled (`OFFSCRIPT_HOIST_ARRAY_LENGTHS=0`).
+    Off,
+    /// Default: hoist only array references proven non-null at loop entry
+    /// (statically `(ref $Arr)` or via `CastFacts` in the preheader).
+    NonNullOnly,
+    /// Opt-in (`OFFSCRIPT_HOIST_ARRAY_LENGTHS=1`): also hoist nullable array
+    /// locals (relying on a nonzero initial GC heap).
+    All,
+}
+
 /// Offscript: whether loop-invariant array lengths are loaded once before
-/// the loop (`hoist_loop_array_lengths`). Off unless
-/// `OFFSCRIPT_HOIST_ARRAY_LENGTHS=1`: it gains under 1% and loads through a
-/// possibly null reference (docs/gc-array-access.md).
-fn offscript_hoist_array_lengths() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("OFFSCRIPT_HOIST_ARRAY_LENGTHS").as_deref() == Ok("1"))
+/// the loop (`hoist_loop_array_lengths`). Defaults to hoisting only non-null
+/// proven array references; `OFFSCRIPT_HOIST_ARRAY_LENGTHS=0` disables it and
+/// `OFFSCRIPT_HOIST_ARRAY_LENGTHS=1` also hoists nullable array locals.
+fn offscript_hoist_array_lengths_mode() -> HoistArrayLengthsMode {
+    static MODE: std::sync::OnceLock<HoistArrayLengthsMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("OFFSCRIPT_HOIST_ARRAY_LENGTHS").as_deref() {
+        Ok("0") => HoistArrayLengthsMode::Off,
+        Ok("1") => HoistArrayLengthsMode::All,
+        _ => HoistArrayLengthsMode::NonNullOnly,
+    })
 }
 
 /// Offscript: how many length loads of one array a loop needs before its
@@ -1743,16 +1776,20 @@ fn offscript_min_hoisted_loads() -> u32 {
 }
 
 /// Offscript: the largest loop, in blocks created while translating it,
-/// that an array length is hoisted out of; the egraph's LICM limit
-/// (`OFFSCRIPT_LICM_MAX_LOOP_BLOCKS`, default 1,024; 0: no limit).
+/// that an array length is hoisted out of
+/// (`OFFSCRIPT_HOIST_ARRAY_LENGTHS_MAX_BLOCKS`, falling back to
+/// `OFFSCRIPT_LICM_MAX_LOOP_BLOCKS`, default 128; 0: no limit). Larger
+/// dispatch loops carry too much register pressure to hold extra hoisted
+/// lengths across the loop.
 fn offscript_hoist_max_loop_blocks() -> u32 {
     static MAX: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *MAX.get_or_init(|| {
-        match std::env::var("OFFSCRIPT_LICM_MAX_LOOP_BLOCKS")
+        let raw = std::env::var("OFFSCRIPT_HOIST_ARRAY_LENGTHS_MAX_BLOCKS")
             .ok()
+            .or_else(|| std::env::var("OFFSCRIPT_LICM_MAX_LOOP_BLOCKS").ok())
             .and_then(|value| value.parse().ok())
-            .unwrap_or(1024)
-        {
+            .unwrap_or(128);
+        match raw {
             0 => u32::MAX - 1,
             limit => limit,
         }
@@ -1797,7 +1834,8 @@ pub(crate) fn hoist_loop_array_lengths(
         return;
     }
     let loads = core::mem::take(&mut func_env.stacks.array_lengths.loads);
-    let usable = func_env.pointer_type() == ir::types::I64 && func_env.tunables.gc_heap_initial_size > 0;
+    let has_initial_gc_heap = func_env.tunables.gc_heap_initial_size > 0;
+    let usable = func_env.pointer_type() == ir::types::I64;
     let gc_heap = func_env.get_gc_heap(&mut builder.func);
     let gc_heap = func_env.heaps[gc_heap].clone();
     let Ok(len_offset) = gc_compiler(func_env).map(|gc| gc.layouts().array_length_field_offset()) else {
@@ -1822,7 +1860,10 @@ pub(crate) fn hoist_loop_array_lengths(
     // preheader's `jump`.
     let entries: Vec<Option<(ir::Value, ir::Inst)>> = loads
         .iter()
-        .map(|&(header, param, load)| {
+        .map(|&(header, param, non_null, load)| {
+            if !non_null && !has_initial_gc_heap {
+                return None;
+            }
             let func = &builder.func;
             func.layout.inst_block(load)?;
             let (preheader, size) = *preheaders.get(&header)?;
@@ -1863,14 +1904,14 @@ pub(crate) fn hoist_loop_array_lengths(
         .collect();
     let mut counts: std::collections::HashMap<(ir::Block, ir::Value), u32> =
         std::collections::HashMap::new();
-    for (&(header, _, _), entry) in loads.iter().zip(&entries) {
+    for (&(header, _, _, _), entry) in loads.iter().zip(&entries) {
         if let Some((value, _)) = *entry {
             *counts.entry((header, value)).or_default() += 1;
         }
     }
     let mut hoisted: std::collections::HashMap<(ir::Block, ir::Value), ir::Inst> =
         std::collections::HashMap::new();
-    for (&(header, _, load), entry) in loads.iter().zip(&entries) {
+    for (&(header, _, _, load), entry) in loads.iter().zip(&entries) {
         let Some((value, jump)) = *entry else {
             continue;
         };

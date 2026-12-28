@@ -282,6 +282,11 @@ fn declare_locals(
         if let Some(init) = init {
             builder.def_var(local, init);
             builder.set_val_label(init, ValueLabel::new(*next_local));
+        } else {
+            environ
+                .stacks
+                .cast_facts
+                .declare_uninit_non_null_local(*next_local as u32);
         }
         environ.add_state_slot_local(builder, environ.convert_valtype(wasm_type)?, init);
         *next_local += 1;
@@ -319,6 +324,14 @@ fn parse_function_body(
         environ.next_srcloc = cur_srcloc(&reader.get_binary_reader());
         let operand_types =
             validate_op_and_get_operand_types(validator, environ, &mut operand_types, &op, pos)?;
+
+        if matches!(op, wasmparser::Operator::Loop { .. }) && environ.is_reachable() {
+            environ
+                .stacks
+                .cast_facts
+                .scan_loop_if_needed(pos, reader.clone(), validator);
+            environ.stacks.cast_facts.current_loop_pos = Some(pos);
+        }
 
         environ.before_translate_operator(&op, operand_types, builder)?;
         translate_operator(validator, &op, operand_types, builder, environ)?;
@@ -379,22 +392,60 @@ fn validate_op_and_get_operand_types<'a>(
         Some(&operand_types[..])
     });
 
-    // Offscript: casts compare their operand's validated type with the
-    // target in the validator's canonical form (`cast_facts.rs`).
-    if matches!(
-        op,
-        wasmparser::Operator::RefTestNonNull { .. }
+    // Offscript: casts, widening local stores, and single-reference result
+    // joins compare their operand's validated type in the validator's
+    // canonical form (`cast_facts.rs`).
+    environ.stacks.cast_facts.operand = None;
+    environ.stacks.cast_facts.operand2 = None;
+    if environ.is_reachable() {
+        match op {
+            wasmparser::Operator::RefTestNonNull { .. }
             | wasmparser::Operator::RefTestNullable { .. }
             | wasmparser::Operator::RefCastNonNull { .. }
             | wasmparser::Operator::RefCastNullable { .. }
             | wasmparser::Operator::BrOnCast { .. }
             | wasmparser::Operator::BrOnCastFail { .. }
             | wasmparser::Operator::RefAsNonNull
-    ) {
-        environ.stacks.cast_facts.operand = match validator.get_operand_type(0) {
-            Some(Some(wasmparser::ValType::Ref(ty))) => Some(ty),
-            _ => None,
-        };
+            | wasmparser::Operator::BrOnNull { .. }
+            | wasmparser::Operator::BrOnNonNull { .. }
+            | wasmparser::Operator::LocalSet { .. }
+            | wasmparser::Operator::LocalTee { .. }
+            | wasmparser::Operator::Else
+            | wasmparser::Operator::End
+            | wasmparser::Operator::Br { .. } => {
+                if let Some(Some(wasmparser::ValType::Ref(ty))) = validator.get_operand_type(0) {
+                    environ.stacks.cast_facts.operand = Some(ty);
+                }
+            }
+            wasmparser::Operator::BrIf { relative_depth } => {
+                if let Some(idx) = environ
+                    .stacks
+                    .control_stack
+                    .len()
+                    .checked_sub(1 + (*relative_depth as usize))
+                {
+                    let frame = &environ.stacks.control_stack[idx];
+                    if !frame.is_loop() && frame.num_return_values() == 1 {
+                        if let Some(Some(wasmparser::ValType::Ref(ty))) =
+                            validator.get_operand_type(1)
+                        {
+                            environ.stacks.cast_facts.operand = Some(ty);
+                        }
+                    }
+                }
+            }
+            wasmparser::Operator::TypedSelect { .. } => {
+                if let (
+                    Some(Some(wasmparser::ValType::Ref(ty1))),
+                    Some(Some(wasmparser::ValType::Ref(ty2))),
+                ) = (validator.get_operand_type(2), validator.get_operand_type(1))
+                {
+                    environ.stacks.cast_facts.operand = Some(ty1);
+                    environ.stacks.cast_facts.operand2 = Some(ty2);
+                }
+            }
+            _ => {}
+        }
     }
 
     validator.op(pos, &op)?;

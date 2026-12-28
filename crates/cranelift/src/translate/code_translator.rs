@@ -163,19 +163,25 @@ pub fn translate_operator(
          ***********************************************************************************/
         Operator::LocalGet { local_index } => {
             let val = builder.use_var(Variable::from_u32(*local_index));
-            // Offscript: a loop header's parameter for a local of an array
-            // type may be loop-invariant; its length can then be loaded once
-            // before the loop (`gc::hoist_loop_array_lengths`).
-            if let ir::ValueDef::Param(block, _) = builder.func.dfg.value_def(val)
-                && environ.stacks.array_lengths.is_loop_header(block)
-                && validator.get_local_type(*local_index).is_some_and(|ty| {
-                    validator.resources().is_subtype(
+            if let ir::ValueDef::Param(block, _) = builder.func.dfg.value_def(val) {
+                let non_null_at_entry = environ
+                    .stacks
+                    .cast_facts
+                    .link_loop_param(block, *local_index, val);
+                // Offscript: a loop header's parameter for a local of an array
+                // type may be loop-invariant; its length can then be loaded once
+                // before the loop (`gc::hoist_loop_array_lengths`).
+                if environ.stacks.array_lengths.is_loop_header(block)
+                    && let Some(ty) = validator.get_local_type(*local_index)
+                    && validator.resources().is_subtype(
                         ty,
                         wasmparser::ValType::Ref(wasmparser::RefType::ARRAYREF),
                     )
-                })
-            {
-                environ.stacks.array_lengths.record_param(val, block);
+                {
+                    let non_null = non_null_at_entry
+                        || matches!(ty, wasmparser::ValType::Ref(rt) if !rt.is_nullable());
+                    environ.stacks.array_lengths.record_param(val, block, non_null);
+                }
             }
             environ.stacks.push1(val);
             let label = ValueLabel::from_u32(*local_index);
@@ -183,6 +189,7 @@ pub fn translate_operator(
         }
         Operator::LocalSet { local_index } => {
             let mut val = environ.stacks.pop1();
+            offscript_record_local_write(validator, environ, *local_index, val);
 
             // Ensure SIMD values are cast to their default Cranelift type, I8x16.
             let ty = builder.func.dfg.value_type(val);
@@ -197,6 +204,7 @@ pub fn translate_operator(
         }
         Operator::LocalTee { local_index } => {
             let mut val = environ.stacks.peek1();
+            offscript_record_local_write(validator, environ, *local_index, val);
 
             // Ensure SIMD values are cast to their default Cranelift type, I8x16.
             let ty = builder.func.dfg.value_type(val);
@@ -272,6 +280,27 @@ pub fn translate_operator(
                 builder.declare_value_needs_stack_map(val);
             }
 
+            if let Operator::TypedSelect {
+                ty: wasmparser::ValType::Ref(res_rt),
+            } = op
+            {
+                if let (Some(ty1), Some(ty2), Some(res_ty)) = (
+                    environ.stacks.cast_facts.operand.take(),
+                    environ.stacks.cast_facts.operand2.take(),
+                    offscript_cast_target(validator, res_rt.is_nullable(), res_rt.heap_type()),
+                ) {
+                    environ.stacks.cast_facts.join_select(
+                        validator.resources(),
+                        val,
+                        arg1,
+                        ty1,
+                        arg2,
+                        ty2,
+                        res_ty,
+                    );
+                }
+            }
+
             environ.stacks.push1(val);
         }
         Operator::Unreachable => {
@@ -293,12 +322,14 @@ pub fn translate_operator(
             let (params, results) = blocktype_params_results(validator, *blockty)?;
             let next = block_with_params(builder, results.clone(), environ)?;
             environ.stacks.push_block(next, params.len(), results.len());
+            offscript_init_result_join(validator, environ, results);
         }
         Operator::Loop { blockty } => {
             let (params, results) = blocktype_params_results(validator, *blockty)?;
             let loop_body = block_with_params(builder, params.clone(), environ)?;
             let next = block_with_params(builder, results.clone(), environ)?;
             let preheader = builder.current_block();
+            let loop_invariants = offscript_snapshot_loop_invariants(builder, environ);
             canonicalise_then_jump(
                 environ,
                 builder,
@@ -315,6 +346,15 @@ pub fn translate_operator(
             environ
                 .stacks
                 .push_loop(loop_body, next, params.len(), results.len());
+            for (local_index, pre_val, non_null_at_entry) in loop_invariants {
+                environ.stacks.cast_facts.record_loop_invariant(
+                    loop_body,
+                    local_index,
+                    pre_val,
+                    non_null_at_entry,
+                );
+            }
+            offscript_init_result_join(validator, environ, results);
 
             // Pop the initial `Block` actuals and replace them with the loop
             // header's parameters since control flow joins at the top of the
@@ -411,12 +451,29 @@ pub fn translate_operator(
                 *blockty,
                 else_is_cold,
             );
+            offscript_init_result_join(validator, environ, results);
             offscript_check_scopes(environ)?;
             environ.stacks.cast_facts.enter_if(val);
         }
         Operator::Else => {
             let i = environ.stacks.control_stack.len() - 1;
             let reachable = environ.is_reachable();
+            if reachable {
+                if let ControlStackFrame::If {
+                    num_return_values: 1,
+                    ..
+                } = environ.stacks.control_stack[i]
+                {
+                    let val = environ.stacks.peek1();
+                    let operand = environ.stacks.cast_facts.operand.take();
+                    environ.stacks.cast_facts.join_frame_result(
+                        validator.resources(),
+                        i,
+                        val,
+                        operand,
+                    );
+                }
+            }
             match environ.stacks.control_stack[i] {
                 ControlStackFrame::If {
                     ref else_data,
@@ -503,8 +560,19 @@ pub fn translate_operator(
             offscript_enter_else(environ, i)?;
         }
         Operator::End => {
+            let i = environ.stacks.control_stack.len() - 1;
+            if environ.stacks.control_stack[i].num_return_values() == 1 {
+                let val = environ.stacks.peek1();
+                let operand = environ.stacks.cast_facts.operand.take();
+                environ.stacks.cast_facts.join_frame_result(
+                    validator.resources(),
+                    i,
+                    val,
+                    operand,
+                );
+            }
             let frame = environ.stacks.control_stack.pop().unwrap();
-            offscript_leave_frame(environ, &frame, true)?;
+            let joined_result = offscript_leave_frame(environ, &frame, true)?;
             let next_block = frame.following_code();
             let return_count = frame.num_return_values();
 
@@ -538,6 +606,12 @@ pub fn translate_operator(
                 &mut environ.stacks.stack_shape,
             );
             push_block_params(environ, builder, next_block);
+            if let Some(ty) = joined_result {
+                if !environ.stacks.control_stack.is_empty() && return_count == 1 {
+                    let val = environ.stacks.peek1();
+                    environ.stacks.cast_facts.add(val, ty);
+                }
+            }
         }
         /**************************** Branch instructions *********************************
          * The branch instructions all have as arguments a target nesting level, which
@@ -562,17 +636,28 @@ pub fn translate_operator(
          ***********************************************************************************/
         Operator::Br { relative_depth } => {
             let i = environ.stacks.control_stack.len() - 1 - (*relative_depth as usize);
-            let (return_count, br_destination) = {
+            let (return_count, br_destination, is_loop) = {
                 let frame = &mut environ.stacks.control_stack[i];
                 // We signal that all the code that follows until the next End is unreachable
                 frame.set_branched_to_exit();
-                let return_count = if frame.is_loop() {
+                let is_loop = frame.is_loop();
+                let return_count = if is_loop {
                     frame.num_param_values()
                 } else {
                     frame.num_return_values()
                 };
-                (return_count, frame.br_destination())
+                (return_count, frame.br_destination(), is_loop)
             };
+            if !is_loop && return_count == 1 {
+                let val = environ.stacks.peek1();
+                let operand = environ.stacks.cast_facts.operand.take();
+                environ.stacks.cast_facts.join_frame_result(
+                    validator.resources(),
+                    i,
+                    val,
+                    operand,
+                );
+            }
             canonicalise_then_jump(
                 environ,
                 builder,
@@ -583,6 +668,19 @@ pub fn translate_operator(
             environ.stacks.reachable = false;
         }
         Operator::BrIf { relative_depth } => {
+            let target_idx = environ.stacks.control_stack.len() - 1 - (*relative_depth as usize);
+            if !environ.stacks.control_stack[target_idx].is_loop()
+                && environ.stacks.control_stack[target_idx].num_return_values() == 1
+            {
+                let val = environ.stacks.stack[environ.stacks.stack.len() - 2];
+                let operand = environ.stacks.cast_facts.operand.take();
+                environ.stacks.cast_facts.join_frame_result(
+                    validator.resources(),
+                    target_idx,
+                    val,
+                    operand,
+                );
+            }
             let condition = *environ.stacks.stack.last().unwrap();
             translate_br_if(*relative_depth, builder, environ);
             environ.stacks.cast_facts.fall_through_br_if(condition);
@@ -662,6 +760,7 @@ pub fn translate_operator(
                     builder.seal_block(dest_block);
                     let real_dest_block = {
                         let i = environ.stacks.control_stack.len() - 1 - depth;
+                        environ.stacks.cast_facts.invalidate_result_join(i);
                         let frame = &mut environ.stacks.control_stack[i];
                         frame.set_branched_to_exit();
                         frame.br_destination()
@@ -2734,6 +2833,9 @@ pub fn translate_operator(
             let &[.., WasmValType::Ref(r_ty)] = operand_types else {
                 unreachable!("validation")
             };
+            let operand = environ.stacks.cast_facts.operand.take();
+            let target_idx = environ.stacks.control_stack.len() - 1 - (*relative_depth as usize);
+            environ.stacks.cast_facts.invalidate_result_join(target_idx);
             let is_null = environ.translate_ref_is_null(builder.cursor(), r, r_ty)?;
             let (br_destination, inputs) = translate_br_if_args(*relative_depth, environ);
             let else_block = builder.create_block();
@@ -2749,6 +2851,11 @@ pub fn translate_operator(
 
             builder.seal_block(else_block); // The only predecessor is the current block.
             builder.switch_to_block(else_block);
+            if let Some(operand) = operand {
+                if !environ.stacks.cast_facts.non_null(r, Some(operand)) {
+                    environ.stacks.cast_facts.add(r, operand.as_non_null());
+                }
+            }
             environ.stacks.push1(r);
         }
         Operator::BrOnNonNull { relative_depth } => {
@@ -2763,6 +2870,18 @@ pub fn translate_operator(
                 unreachable!("validation")
             };
             let r_ty = *r_ty;
+            let operand = environ.stacks.cast_facts.operand.take();
+            let target_idx = environ.stacks.control_stack.len() - 1 - (*relative_depth as usize);
+            if !environ.stacks.control_stack[target_idx].is_loop()
+                && environ.stacks.control_stack[target_idx].num_return_values() == 1
+            {
+                environ.stacks.cast_facts.join_frame_result(
+                    validator.resources(),
+                    target_idx,
+                    r,
+                    operand.map(|ty| ty.as_non_null()),
+                );
+            }
             let (br_destination, inputs) = translate_br_if_args(*relative_depth, environ);
             let is_null = environ.translate_ref_is_null(builder.cursor(), r, r_ty)?;
             let else_block = builder.create_block();
@@ -3154,6 +3273,18 @@ pub fn translate_operator(
                 validator, builder, environ, to_ref_type, target, r, *r_ty,
             )?;
 
+            let target_idx = environ.stacks.control_stack.len() - 1 - (*relative_depth as usize);
+            if !environ.stacks.control_stack[target_idx].is_loop()
+                && environ.stacks.control_stack[target_idx].num_return_values() == 1
+            {
+                environ.stacks.cast_facts.join_frame_result(
+                    validator.resources(),
+                    target_idx,
+                    r,
+                    target,
+                );
+            }
+
             let (cast_succeeds_block, inputs) = translate_br_if_args(*relative_depth, environ);
             let cast_fails_block = builder.create_block();
             canonicalise_brif(
@@ -3188,10 +3319,23 @@ pub fn translate_operator(
 
             let target =
                 offscript_cast_target(validator, to_ref_type.is_nullable(), to_ref_type.heap_type());
+            let operand = environ.stacks.cast_facts.operand;
             let to_ref_type = environ.convert_ref_type(*to_ref_type)?;
             let cast_is_okay = offscript_ref_test(
                 validator, builder, environ, to_ref_type, target, r, *r_ty,
             )?;
+
+            let target_idx = environ.stacks.control_stack.len() - 1 - (*relative_depth as usize);
+            if !environ.stacks.control_stack[target_idx].is_loop()
+                && environ.stacks.control_stack[target_idx].num_return_values() == 1
+            {
+                environ.stacks.cast_facts.join_frame_result(
+                    validator.resources(),
+                    target_idx,
+                    r,
+                    operand,
+                );
+            }
 
             let (cast_fails_block, inputs) = translate_br_if_args(*relative_depth, environ);
             let cast_succeeds_block = builder.create_block();
@@ -3291,6 +3435,7 @@ pub fn translate_operator(
                 match handle {
                     wasmparser::Handle::OnLabel { tag, label } => {
                         let i = environ.stacks.control_stack.len() - 1 - (*label as usize);
+                        environ.stacks.cast_facts.invalidate_result_join(i);
                         let frame = &mut environ.stacks.control_stack[i];
                         // This is side-effecting!
                         frame.set_branched_to_exit();
@@ -3329,6 +3474,7 @@ pub fn translate_operator(
                 match handle {
                     wasmparser::Handle::OnLabel { tag, label } => {
                         let i = environ.stacks.control_stack.len() - 1 - (*label as usize);
+                        environ.stacks.cast_facts.invalidate_result_join(i);
                         let frame = &mut environ.stacks.control_stack[i];
                         frame.set_branched_to_exit();
                         clif_resume_table.push((*tag, Some(frame.br_destination())));
@@ -3366,6 +3512,7 @@ pub fn translate_operator(
                 match handle {
                     wasmparser::Handle::OnLabel { tag, label } => {
                         let i = environ.stacks.control_stack.len() - 1 - (*label as usize);
+                        environ.stacks.cast_facts.invalidate_result_join(i);
                         let frame = &mut environ.stacks.control_stack[i];
                         frame.set_branched_to_exit();
                         clif_resume_table.push((*tag, Some(frame.br_destination())));
@@ -3613,7 +3760,7 @@ fn translate_unreachable_operator(
         }
         Operator::End => {
             let frame = environ.stacks.control_stack.pop().unwrap();
-            offscript_leave_frame(environ, &frame, false)?;
+            let joined_result = offscript_leave_frame(environ, &frame, false)?;
 
             frame.restore_catch_handlers(&mut environ.stacks.handlers, builder);
 
@@ -3682,6 +3829,12 @@ fn translate_unreachable_operator(
                 // (which corresponds to testing if the stack depth is 1)
                 push_block_params(environ, builder, next_block);
                 environ.stacks.reachable = true;
+                if let Some(ty) = joined_result {
+                    if !environ.stacks.control_stack.is_empty() && frame.num_return_values() == 1 {
+                        let val = environ.stacks.peek1();
+                        environ.stacks.cast_facts.add(val, ty);
+                    }
+                }
             }
         }
         _ => {
@@ -4211,10 +4364,22 @@ fn offscript_cast_target(
     nullable: bool,
     mut heap_type: wasmparser::HeapType,
 ) -> Option<wasmparser::RefType> {
-    validator
-        .resources()
-        .check_heap_type(&mut heap_type, 0)
-        .ok()?;
+    match heap_type {
+        wasmparser::HeapType::Concrete(wasmparser::UnpackedIndex::Module(_))
+        | wasmparser::HeapType::Exact(wasmparser::UnpackedIndex::Module(_)) => {
+            validator
+                .resources()
+                .check_heap_type(&mut heap_type, 0)
+                .ok()?;
+        }
+        wasmparser::HeapType::Concrete(wasmparser::UnpackedIndex::RecGroup(_))
+        | wasmparser::HeapType::Exact(wasmparser::UnpackedIndex::RecGroup(_)) => {
+            return None;
+        }
+        wasmparser::HeapType::Abstract { .. }
+        | wasmparser::HeapType::Concrete(wasmparser::UnpackedIndex::Id(_))
+        | wasmparser::HeapType::Exact(wasmparser::UnpackedIndex::Id(_)) => {}
+    }
     wasmparser::RefType::new(nullable, heap_type)
 }
 
@@ -4301,14 +4466,91 @@ fn offscript_enter_else(environ: &mut FuncEnvironment<'_>, index: usize) -> Wasm
     Ok(())
 }
 
+/// Offscript: record a widening reference store (`local.set`/`local.tee`) into
+/// `CastFacts` and track WasmGC non-nullable local initialization.
+fn offscript_record_local_write(
+    validator: &FuncValidator<impl WasmModuleResources>,
+    environ: &mut FuncEnvironment<'_>,
+    local_index: u32,
+    val: Value,
+) {
+    if let Some(src_ty) = environ.stacks.cast_facts.operand.take() {
+        if let Some(wasmparser::ValType::Ref(dst_ty)) = validator.get_local_type(local_index) {
+            if src_ty != dst_ty
+                && environ
+                    .stacks
+                    .cast_facts
+                    .known(validator.resources(), val, dst_ty, src_ty)
+                    != Known::Always
+            {
+                environ.stacks.cast_facts.add(val, src_ty);
+            }
+        }
+    }
+    environ.stacks.cast_facts.mark_local_init(local_index);
+}
+
+/// Offscript: initialize single-reference-result join tracking on the newly
+/// pushed scope when `results` has exactly one reference type.
+fn offscript_init_result_join(
+    validator: &FuncValidator<impl WasmModuleResources>,
+    environ: &mut FuncEnvironment<'_>,
+    mut results: impl ExactSizeIterator<Item = wasmparser::ValType>,
+) {
+    if results.len() == 1 {
+        if let Some(wasmparser::ValType::Ref(rt)) = results.next() {
+            if let Some(res_ty) = offscript_cast_target(validator, rt.is_nullable(), rt.heap_type())
+            {
+                environ.stacks.cast_facts.set_top_result_join(res_ty);
+            }
+        }
+    }
+}
+
+/// Offscript: while `builder` is still positioned in a loop's preheader,
+/// resolve the preheader SSA value of each loop-invariant reference local read
+/// inside the loop that carries dominating `CastFacts`.
+fn offscript_snapshot_loop_invariants(
+    builder: &mut FunctionBuilder,
+    environ: &mut FuncEnvironment<'_>,
+) -> SmallVec<[(u32, Value, bool); 8]> {
+    let mut invariants = SmallVec::new();
+    let Some(summary) = environ.stacks.cast_facts.take_loop_summary() else {
+        return invariants;
+    };
+    if !environ.stacks.cast_facts.has_any_facts() {
+        return invariants;
+    }
+    summary
+        .read_refs
+        .for_each_diff(&summary.written_refs, |local_index| {
+            if !environ.stacks.cast_facts.is_local_initialized(local_index) {
+                return;
+            }
+            let v_pre = builder.use_var(Variable::from_u32(local_index));
+            if let ir::ValueDef::Param(outer_header, _) = builder.func.dfg.value_def(v_pre) {
+                environ
+                    .stacks
+                    .cast_facts
+                    .link_loop_param(outer_header, local_index, v_pre);
+            }
+            if environ.stacks.cast_facts.has_facts(v_pre) {
+                let non_null_at_entry = environ.stacks.cast_facts.non_null(v_pre, None);
+                invariants.push((local_index, v_pre, non_null_at_entry));
+            }
+        });
+    invariants
+}
+
 /// Offscript: the facts of a frame that just ended no longer hold, except
 /// what an `if`'s condition proved when only one of its arms reaches the code
-/// after it. `end_reachable` is whether the end of the arm that just ended is.
+/// after it, and any joined single-reference result fact. `end_reachable` is
+/// whether the end of the arm that just ended is.
 fn offscript_leave_frame(
     environ: &mut FuncEnvironment<'_>,
     frame: &ControlStackFrame,
     end_reachable: bool,
-) -> WasmResult<()> {
+) -> WasmResult<Option<wasmparser::RefType>> {
     let scope: Option<Scope> = environ.stacks.cast_facts.pop_scope();
     let Some(scope) = scope.filter(|scope| scope.kind == offscript_frame_kind(frame)) else {
         return Err(wasm_unsupported!(
@@ -4335,7 +4577,14 @@ fn offscript_leave_frame(
     if let Some((value, ty)) = fact {
         environ.stacks.cast_facts.add(value, ty);
     }
-    Ok(())
+    let joined_result = match *frame {
+        ControlStackFrame::If {
+            consequent_ends_reachable: None,
+            ..
+        } => None,
+        _ => scope.result_join.into_fact(),
+    };
+    Ok(joined_result)
 }
 
 /// Offscript: a struct or array access needs no null check when its
@@ -4957,6 +5206,7 @@ fn create_catch_block(
 
     // Generate the branch itself.
     let i = environ.stacks.control_stack.len() - 1 - (label as usize);
+    environ.stacks.cast_facts.invalidate_result_join(i);
     let frame = &mut environ.stacks.control_stack[i];
     frame.set_branched_to_exit();
     let br_destination = frame.br_destination();

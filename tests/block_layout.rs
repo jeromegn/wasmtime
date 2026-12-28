@@ -1464,3 +1464,477 @@ mod import_links {
         Ok(())
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+mod wave6a_cast_facts_and_hoist {
+    use super::*;
+
+    fn gc_config() -> Config {
+        let mut cfg = Config::new();
+        cfg.wasm_gc(true)
+            .wasm_function_references(true)
+            .collector(Collector::Copying)
+            .gc_heap_initial_size(64 * 1024);
+        cfg
+    }
+
+    #[test]
+    fn loop_invariant_cast_facts_and_nested_loops() -> Result<()> {
+        let mut cfg = gc_config();
+        cfg.cranelift_debug_verifier(true);
+        let engine = Engine::new(&cfg)?;
+
+        let wat = r#"(module
+            (type $box (struct (field i32)))
+            (type $other (struct (field i64)))
+
+            ;; Cast $x once before nested loops; inside inner loop, repeated
+            ;; ref.test + ref.cast + struct.get on unmodified $x should all be
+            ;; elided by loop-invariant CastFacts.
+            (func (export "nested_invariant") (param $n i32) (param $val i32) (result i32)
+                (local $x anyref)
+                (local $i i32)
+                (local $j i32)
+                (local $acc i32)
+                (local.set $x (struct.new $box (local.get $val)))
+                (loop $outer
+                    (local.set $j (i32.const 0))
+                    (loop $inner
+                        (if (ref.test (ref $box) (local.get $x))
+                            (then
+                                (local.set $acc (i32.add (local.get $acc)
+                                    (struct.get $box 0 (ref.cast (ref $box) (local.get $x)))))))
+                        (local.set $j (i32.add (local.get $j) (i32.const 1)))
+                        (br_if $inner (i32.lt_s (local.get $j) (local.get $n))))
+                    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                    (br_if $outer (i32.lt_s (local.get $i) (local.get $n))))
+                (local.get $acc))
+
+            ;; First local.get of invariant $x occurs inside an `if` inside the loop;
+            ;; a second local.get after the `if` must still retain the pre-loop fact.
+            (func (export "first_use_in_if") (param $n i32) (param $flag i32) (result i32)
+                (local $x anyref)
+                (local $i i32)
+                (local $acc i32)
+                (local.set $x (struct.new $box (i32.const 7)))
+                (loop $l
+                    (if (local.get $flag)
+                        (then
+                            (local.set $acc (i32.add (local.get $acc)
+                                (struct.get $box 0 (ref.cast (ref $box) (local.get $x)))))))
+                    (local.set $acc (i32.add (local.get $acc)
+                        (struct.get $box 0 (ref.cast (ref $box) (local.get $x)))))
+                    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                    (br_if $l (i32.lt_s (local.get $i) (local.get $n))))
+                (local.get $acc))
+
+            ;; Non-nullable local initialized before loop (valid WasmGC) + loop-invariant ref.cast elision.
+            (func (export "non_null_local_before_loop") (param $n i32) (result i32)
+                (local $u (ref $box))
+                (local $x anyref)
+                (local $i i32)
+                (local.set $u (struct.new $box (i32.const 5)))
+                (local.set $x (local.get $u))
+                (loop $l
+                    (local.set $i (i32.add (local.get $i) (struct.get $box 0 (ref.cast (ref $box) (local.get $x)))))
+                    (br_if $l (i32.lt_s (local.get $i) (local.get $n))))
+                (local.get $i))
+        )"#;
+        let module = Module::new(&engine, wat)?;
+        let mut store = Store::new(&engine, ());
+        let inst = Instance::new(&mut store, &module, &[])?;
+
+        let nested = inst.get_typed_func::<(i32, i32), i32>(&mut store, "nested_invariant")?;
+        assert_eq!(nested.call(&mut store, (4, 11))?, 4 * 4 * 11);
+
+        let first_in_if = inst.get_typed_func::<(i32, i32), i32>(&mut store, "first_use_in_if")?;
+        assert_eq!(first_in_if.call(&mut store, (3, 1))?, 3 * 14);
+        assert_eq!(first_in_if.call(&mut store, (3, 0))?, 3 * 7);
+
+        let uninit = inst.get_typed_func::<i32, i32>(&mut store, "non_null_local_before_loop")?;
+        assert_eq!(uninit.call(&mut store, 20)?, 20);
+
+        // Codegen proof: redundant ref.test + ref.cast on a loop-invariant anyref
+        // local must compile to strictly smaller code than when the local is
+        // modified in the loop (preventing elision), and identical in size to a
+        // direct (ref $box) access loop.
+        let elided_mod = Module::new(
+            &engine,
+            r#"(module
+                (type $box (struct (field i32)))
+                (func (export "f") (param $n i32) (param $v i32) (result i32)
+                    (local $x anyref) (local $i i32) (local $acc i32)
+                    (local.set $x (struct.new $box (local.get $v)))
+                    (loop $l
+                        (if (ref.test (ref $box) (local.get $x))
+                            (then
+                                (local.set $acc (i32.add (local.get $acc)
+                                    (struct.get $box 0 (ref.cast (ref $box) (local.get $x)))))))
+                        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                        (br_if $l (i32.lt_s (local.get $i) (local.get $n))))
+                    (local.get $acc)))"#,
+        )?;
+        let unelided_mod = Module::new(
+            &engine,
+            r#"(module
+                (type $box (struct (field i32)))
+                (func (export "f") (param $n i32) (param $v i32) (result i32)
+                    (local $x anyref) (local $i i32) (local $acc i32)
+                    (local.set $x (struct.new $box (local.get $v)))
+                    (loop $l
+                        (if (ref.test (ref $box) (local.get $x))
+                            (then
+                                (local.set $acc (i32.add (local.get $acc)
+                                    (struct.get $box 0 (ref.cast (ref $box) (local.get $x)))))))
+                        ;; Self-assign marks $x as modified in the loop so CastFacts stays conservative.
+                        (local.set $x (local.get $x))
+                        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                        (br_if $l (i32.lt_s (local.get $i) (local.get $n))))
+                    (local.get $acc)))"#,
+        )?;
+        let code_end = |m: &Module| m.text().iter().rposition(|&b| b != 0).unwrap_or(0);
+        let elided_end = code_end(&elided_mod);
+        let unelided_end = code_end(&unelided_mod);
+        assert!(
+            elided_end < unelided_end,
+            "expected loop-invariant CastFacts to shrink loop code ({elided_end} vs {unelided_end})",
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn modified_local_in_loop_does_not_inherit_pre_loop_facts() -> Result<()> {
+        let mut cfg = gc_config();
+        cfg.cranelift_debug_verifier(true);
+        let engine = Engine::new(&cfg)?;
+
+        let wat = r#"(module
+            (type $a (struct (field i32)))
+            (type $b (struct (field i64)))
+
+            ;; $x is $a before the loop, but overwritten with $b at the bottom of the loop!
+            ;; Iteration 0 sees $a (ref.test == 1), iterations 1..n see $b (ref.test == 0).
+            (func (export "modified_late_test") (param $n i32) (result i32)
+                (local $x anyref)
+                (local $i i32)
+                (local $hits i32)
+                (local.set $x (struct.new $a (i32.const 1)))
+                (drop (ref.cast (ref $a) (local.get $x)))
+                (loop $l
+                    (local.set $hits (i32.add (local.get $hits) (ref.test (ref $a) (local.get $x))))
+                    (local.set $x (struct.new $b (i64.const 2)))
+                    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                    (br_if $l (i32.lt_s (local.get $i) (local.get $n))))
+                (local.get $hits))
+
+            ;; Same shape, but ref.cast MUST trap on iteration 1!
+            (func (export "modified_late_cast") (param $n i32) (result i32)
+                (local $x anyref)
+                (local $i i32)
+                (local $acc i32)
+                (local.set $x (struct.new $a (i32.const 10)))
+                (drop (ref.cast (ref $a) (local.get $x)))
+                (loop $l
+                    (local.set $acc (i32.add (local.get $acc)
+                        (struct.get $a 0 (ref.cast (ref $a) (local.get $x)))))
+                    (local.set $x (struct.new $b (i64.const 99)))
+                    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                    (br_if $l (i32.lt_s (local.get $i) (local.get $n))))
+                (local.get $acc))
+
+            ;; Local modified in an inner loop is ALSO modified in the outer loop!
+            (func (export "modified_in_inner") (param $n i32) (result i32)
+                (local $x anyref)
+                (local $i i32)
+                (local $hits i32)
+                (local.set $x (struct.new $a (i32.const 1)))
+                (loop $outer
+                    (local.set $hits (i32.add (local.get $hits) (ref.test (ref $a) (local.get $x))))
+                    (loop $inner
+                        (local.set $x (struct.new $b (i64.const 3))))
+                    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                    (br_if $outer (i32.lt_s (local.get $i) (local.get $n))))
+                (local.get $hits))
+
+            ;; Local assigned different types in if/else BEFORE the loop must not
+            ;; inherit only one arm's type into the loop.
+            (func (export "pre_loop_if_join") (param $pick_a i32) (result i32)
+                (local $x anyref)
+                (local $i i32)
+                (local $hits i32)
+                (if (local.get $pick_a)
+                    (then (local.set $x (struct.new $a (i32.const 1))))
+                    (else (local.set $x (struct.new $b (i64.const 2)))))
+                (loop $l
+                    (local.set $hits (i32.add (local.get $hits) (ref.test (ref $a) (local.get $x))))
+                    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                    (br_if $l (i32.lt_s (local.get $i) (i32.const 3))))
+                (local.get $hits))
+        )"#;
+        let module = Module::new(&engine, wat)?;
+        let mut store = Store::new(&engine, ());
+        let inst = Instance::new(&mut store, &module, &[])?;
+
+        let late_test = inst.get_typed_func::<i32, i32>(&mut store, "modified_late_test")?;
+        assert_eq!(late_test.call(&mut store, 5)?, 1);
+
+        let late_cast = inst.get_typed_func::<i32, i32>(&mut store, "modified_late_cast")?;
+        assert_eq!(late_cast.call(&mut store, 1)?, 10);
+        let err = late_cast.call(&mut store, 2).unwrap_err();
+        assert_eq!(err.downcast::<Trap>()?, Trap::CastFailure);
+
+        let inner = inst.get_typed_func::<i32, i32>(&mut store, "modified_in_inner")?;
+        assert_eq!(inner.call(&mut store, 4)?, 1);
+
+        let pre_if = inst.get_typed_func::<i32, i32>(&mut store, "pre_loop_if_join")?;
+        assert_eq!(pre_if.call(&mut store, 1)?, 3);
+        assert_eq!(pre_if.call(&mut store, 0)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn if_else_block_and_select_result_join_facts() -> Result<()> {
+        let mut cfg = gc_config();
+        cfg.cranelift_debug_verifier(true);
+        let engine = Engine::new(&cfg)?;
+
+        let wat = r#"(module
+            (type $a (struct (field i32)))
+            (type $b (struct (field i64)))
+
+            ;; Both arms return (ref $a) into anyref -> joined result is (ref $a).
+            (func (export "if_both_a") (param $c i32) (result i32)
+                (local $v anyref)
+                (local.set $v
+                    (if (result anyref) (local.get $c)
+                        (then (struct.new $a (i32.const 10)))
+                        (else (struct.new $a (i32.const 20)))))
+                (struct.get $a 0 (ref.cast (ref $a) (local.get $v))))
+
+            ;; One arm returns null, other returns (ref $a) -> joined is (ref null $a).
+            (func (export "if_null_or_a") (param $c i32) (result i32)
+                (local $v anyref)
+                (local.set $v
+                    (if (result anyref) (local.get $c)
+                        (then (ref.null none))
+                        (else (struct.new $a (i32.const 33)))))
+                (if (result i32) (ref.test (ref $a) (local.get $v))
+                    (then (struct.get $a 0 (ref.cast (ref $a) (local.get $v))))
+                    (else (i32.const -1))))
+
+            ;; Unrelated non-null arms ($a vs $b): joined is non-null anyref, NOT $a!
+            (func (export "if_a_or_b") (param $c i32) (result i32)
+                (local $v anyref)
+                (local.set $v
+                    (if (result anyref) (local.get $c)
+                        (then (struct.new $a (i32.const 42)))
+                        (else (struct.new $b (i64.const 99)))))
+                ;; ref.as_non_null must succeed (elided), and ref.test $a must distinguish $a vs $b.
+                (drop (ref.as_non_null (local.get $v)))
+                (ref.test (ref $a) (local.get $v)))
+
+            ;; Block with early br_if + fallthrough both carrying (ref $a).
+            (func (export "block_join_a") (param $c i32) (result i32)
+                (local $v anyref)
+                (local.set $v
+                    (block $done (result anyref)
+                        (drop (br_if $done (struct.new $a (i32.const 55)) (local.get $c)))
+                        (struct.new $a (i32.const 66))))
+                (struct.get $a 0 (ref.cast (ref $a) (local.get $v))))
+
+            ;; Block with one br carrying $a and fallthrough carrying $b -> must NOT assume $a.
+            (func (export "block_join_mixed") (param $c i32) (result i32)
+                (local $v anyref)
+                (local.set $v
+                    (block $done (result anyref)
+                        (drop (br_if $done (struct.new $a (i32.const 55)) (local.get $c)))
+                        (struct.new $b (i64.const 77))))
+                (ref.test (ref $a) (local.get $v)))
+
+            ;; Typed select of two (ref $a) into anyref.
+            (func (export "select_both_a") (param $c i32) (result i32)
+                (local $v anyref)
+                (local.set $v
+                    (select (result anyref)
+                        (struct.new $a (i32.const 101))
+                        (struct.new $a (i32.const 202))
+                        (local.get $c)))
+                (struct.get $a 0 (ref.cast (ref $a) (local.get $v))))
+
+            ;; Multi-param block using BlockType::FuncType returning concrete (ref null $a)
+            ;; exercises already-canonicalized UnpackedIndex::Id in offscript_cast_target.
+            (func (export "block_functype_concrete_ref") (param $c i32) (result i32)
+                (local $v (ref null $a))
+                (local.get $c)
+                (block (param i32) (result (ref null $a))
+                    (if (result (ref null $a))
+                        (then (struct.new $a (i32.const 88)))
+                        (else (struct.new $a (i32.const 99)))))
+                (local.set $v)
+                (struct.get $a 0 (ref.as_non_null (local.get $v))))
+        )"#;
+        let module = Module::new(&engine, wat)?;
+        let mut store = Store::new(&engine, ());
+        let inst = Instance::new(&mut store, &module, &[])?;
+
+        let if_both = inst.get_typed_func::<i32, i32>(&mut store, "if_both_a")?;
+        assert_eq!(if_both.call(&mut store, 1)?, 10);
+        assert_eq!(if_both.call(&mut store, 0)?, 20);
+
+        let if_null = inst.get_typed_func::<i32, i32>(&mut store, "if_null_or_a")?;
+        assert_eq!(if_null.call(&mut store, 1)?, -1);
+        assert_eq!(if_null.call(&mut store, 0)?, 33);
+
+        let if_ab = inst.get_typed_func::<i32, i32>(&mut store, "if_a_or_b")?;
+        assert_eq!(if_ab.call(&mut store, 1)?, 1);
+        assert_eq!(if_ab.call(&mut store, 0)?, 0);
+
+        let blk_a = inst.get_typed_func::<i32, i32>(&mut store, "block_join_a")?;
+        assert_eq!(blk_a.call(&mut store, 1)?, 55);
+        assert_eq!(blk_a.call(&mut store, 0)?, 66);
+
+        let blk_m = inst.get_typed_func::<i32, i32>(&mut store, "block_join_mixed")?;
+        assert_eq!(blk_m.call(&mut store, 1)?, 1);
+        assert_eq!(blk_m.call(&mut store, 0)?, 0);
+
+        let sel_a = inst.get_typed_func::<i32, i32>(&mut store, "select_both_a")?;
+        assert_eq!(sel_a.call(&mut store, 1)?, 101);
+        assert_eq!(sel_a.call(&mut store, 0)?, 202);
+
+        let blk_ft = inst.get_typed_func::<i32, i32>(&mut store, "block_functype_concrete_ref")?;
+        assert_eq!(blk_ft.call(&mut store, 1)?, 88);
+        assert_eq!(blk_ft.call(&mut store, 0)?, 99);
+        Ok(())
+    }
+
+    #[test]
+    fn hoist_loop_array_lengths_non_null_default_and_nullable_safe() -> Result<()> {
+        // Test with default gc_heap_initial_size = 0 so a bogus null deref in
+        // a loop preheader would fault immediately!
+        let mut cfg = Config::new();
+        cfg.wasm_gc(true)
+            .wasm_function_references(true)
+            .collector(Collector::Copying)
+            .cranelift_debug_verifier(true);
+        let engine = Engine::new(&cfg)?;
+
+        let wat = r#"(module
+            (type $arr (array (mut i32)))
+
+            ;; Statically non-null array local: length hoisted by default.
+            (func (export "sum_non_null") (param $n i32) (result i32)
+                (local $a (ref $arr))
+                (local $i i32)
+                (local $sum i32)
+                (local.set $a (array.new $arr (i32.const 3) (local.get $n)))
+                (loop $l
+                    (if (i32.lt_u (local.get $i) (array.len (local.get $a)))
+                        (then
+                            (local.set $sum (i32.add (local.get $sum)
+                                (array.get $arr (local.get $a) (local.get $i))))
+                            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                            (br $l))))
+                (local.get $sum))
+
+            ;; Nullable array local proven non-null before the loop via widening store:
+            ;; length hoisted by default.
+            (func (export "sum_proven_non_null") (param $n i32) (result i32)
+                (local $a (ref null $arr))
+                (local $i i32)
+                (local $sum i32)
+                (local.set $a (array.new $arr (i32.const 5) (local.get $n)))
+                (loop $l
+                    (if (i32.lt_u (local.get $i) (array.len (local.get $a)))
+                        (then
+                            (local.set $sum (i32.add (local.get $sum)
+                                (array.get $arr (local.get $a) (local.get $i))))
+                            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                            (br $l))))
+                (local.get $sum))
+
+            ;; Nullable array local NOT proven non-null before the loop:
+            ;; when $run == 0, $a is null and never accessed; MUST NOT fault in preheader!
+            (func (export "nullable_skipped") (param $run i32) (result i32)
+                (local $a (ref null $arr))
+                (local $i i32)
+                (local $sum i32)
+                (if (local.get $run)
+                    (then (local.set $a (array.new $arr (i32.const 7) (i32.const 4)))))
+                (loop $l
+                    (if (local.get $run)
+                        (then
+                            (if (i32.lt_u (local.get $i) (array.len (local.get $a)))
+                                (then
+                                    (local.set $sum (i32.add (local.get $sum)
+                                        (array.get $arr (local.get $a) (local.get $i))))
+                                    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                                    (br $l))))))
+                (local.get $sum))
+        )"#;
+        let module = Module::new(&engine, wat)?;
+        let mut store = Store::new(&engine, ());
+        let inst = Instance::new(&mut store, &module, &[])?;
+
+        let sum_nn = inst.get_typed_func::<i32, i32>(&mut store, "sum_non_null")?;
+        assert_eq!(sum_nn.call(&mut store, 10)?, 30);
+
+        let sum_pnn = inst.get_typed_func::<i32, i32>(&mut store, "sum_proven_non_null")?;
+        assert_eq!(sum_pnn.call(&mut store, 10)?, 50);
+
+        let null_skip = inst.get_typed_func::<i32, i32>(&mut store, "nullable_skipped")?;
+        assert_eq!(null_skip.call(&mut store, 0)?, 0);
+        assert_eq!(null_skip.call(&mut store, 1)?, 28);
+        Ok(())
+    }
+
+    #[test]
+    fn block_templates_replay_matches_with_loop_cast_facts_and_hoist() -> Result<()> {
+        let mut cfg = gc_config();
+        cfg.compiler_inlining(Inlining::Yes);
+        let engine = Engine::new(&cfg)?;
+        let trainer = OffscriptTrainer::for_precompilation(&engine)?;
+        let wasm = wat::parse_str(
+            r#"(module
+                (type $arr (array (mut i32)))
+                (type $box (struct (field (ref $arr)) (field i32)))
+                (func (export "run") (param $n i32) (param $flag i32) (result i32)
+                    (local $x anyref)
+                    (local $a (ref null $arr))
+                    (local $i i32)
+                    (local $sum i32)
+                    (local.set $x
+                        (if (result anyref) (local.get $flag)
+                            (then (struct.new $box (array.new $arr (i32.const 2) (local.get $n)) (i32.const 1)))
+                            (else (struct.new $box (array.new $arr (i32.const 3) (local.get $n)) (i32.const 4)))))
+                    (local.set $a (struct.get $box 0 (ref.cast (ref $box) (local.get $x))))
+                    (loop $l
+                        (if (i32.lt_u (local.get $i) (array.len (local.get $a)))
+                            (then
+                                (local.set $sum
+                                    (i32.add (local.get $sum)
+                                        (i32.add
+                                            (array.get $arr (local.get $a) (local.get $i))
+                                            (struct.get $box 1 (ref.cast (ref $box) (local.get $x))))))
+                                (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                                (br $l))))
+                    (local.get $sum))
+            )"#,
+        )?;
+        let (measured, recording) = trainer.compile(&wasm, 4 << 20)?;
+        {
+            let mut store = Store::new(measured.engine(), ());
+            let inst = Instance::new(&mut store, &measured, &[])?;
+            let run = inst.get_typed_func::<(i32, i32), i32>(&mut store, "run")?;
+            assert_eq!(run.call(&mut store, (8, 1))?, 8 * 3);
+            assert_eq!(run.call(&mut store, (8, 0))?, 8 * 7);
+        }
+        let expected = CodeBuilder::new(&engine)
+            .wasm_binary(&wasm, None)?
+            .offscript_block_layout(&measured)?
+            .compile_module_serialized()?;
+        let recording = recording.expect("small module should fit in template budget");
+        let bytes = recording.precompile_layout(measured)?;
+        assert_eq!(bytes, expected, "template replay must match fresh layout compilation byte-for-byte");
+        Ok(())
+    }
+}

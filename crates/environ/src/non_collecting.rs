@@ -35,6 +35,8 @@ fn simple(op: &O<'_>) -> bool {
     match op {
         O::Loop { .. } | O::Call { .. } | O::CallIndirect { .. } | O::MemoryGrow { .. } => false,
         O::RefNull { .. } | O::RefIsNull | O::RefEq | O::RefAsNonNull
+        | O::RefFunc { .. } | O::TableGet { .. } | O::TableSize { .. } | O::TableSet { .. }
+        | O::AnyConvertExtern | O::ExternConvertAny
         | O::RefTestNonNull { .. } | O::RefTestNullable { .. }
         | O::RefCastNonNull { .. } | O::RefCastNullable { .. }
         | O::BrOnNull { .. } | O::BrOnNonNull { .. }
@@ -399,5 +401,47 @@ mod tests {
         // $simd_helper, $relaxed_simd_helper, $caller, and export "run" are non-collecting;
         // $simd_loop has a loop and is excluded.
         assert_eq!(nc, [true, true, false, true, true]);
+    }
+
+    #[test]
+    fn reference_types_table_get_size_and_ref_func_are_non_collecting() {
+        let wasm = wat::parse_str(r#"(module
+            (table $t 4 funcref)
+            (elem declare func $target)
+            (func $target (result i32) i32.const 42)
+            (func $uses_ref_func (result funcref)
+                ref.func $target)
+            (func $uses_table_get (param i32) (result funcref)
+                local.get 0
+                table.get $t)
+            (func $uses_table_size (result i32)
+                table.size $t)
+            (func $uses_table_set (param i32 funcref)
+                local.get 0
+                local.get 1
+                table.set $t)
+            (func $uses_convert (param anyref) (result anyref)
+                local.get 0
+                extern.convert_any
+                any.convert_extern)
+            (func $uses_table_grow (result i32)
+                ref.null func
+                i32.const 1
+                table.grow $t)
+            (func $uses_table_fill
+                i32.const 0
+                ref.null func
+                i32.const 1
+                table.fill $t)
+            (func $uses_table_copy
+                i32.const 0
+                i32.const 0
+                i32.const 1
+                table.copy $t $t)
+        )"#).unwrap();
+        let nc = non_collecting_functions(&wasm).unwrap();
+        // $target, $uses_ref_func, $uses_table_get, $uses_table_size, $uses_table_set, $uses_convert: true
+        // $uses_table_grow, $uses_table_fill, $uses_table_copy: false
+        assert_eq!(nc, [true, true, true, true, true, true, false, false, false]);
     }
 }
