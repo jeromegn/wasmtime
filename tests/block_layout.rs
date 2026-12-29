@@ -2427,3 +2427,562 @@ mod wave8a_gc_codegen {
         Ok(())
     }
 }
+
+mod wave9a_fast_indirect_calls {
+    use super::*;
+
+    fn gc_cfg(collector: Collector) -> Config {
+        let mut cfg = Config::new();
+        cfg.wasm_gc(true)
+            .wasm_function_references(true)
+            .wasm_tail_call(true)
+            .wasm_exceptions(true)
+            .collector(collector)
+            .gc_heap_reservation(4 << 30)
+            .gc_heap_guard_size(2 << 30)
+            .cranelift_debug_verifier(true);
+        cfg
+    }
+
+    #[test]
+    fn default_eager_tables_traps_subtyping_and_signals_toggle() -> Result<()> {
+        let wat = r#"(module
+            (type $super_fn (sub (func (param i32) (result i32))))
+            (type $sub_fn (sub final $super_fn (func (param i32) (result i32))))
+            (type $other_fn (sub final (func (param i32 i32) (result i32))))
+
+            ;; Untyped funcref table (dynamic / growable) with active segment + repeated fallbacks.
+            (table $any_tbl 16 funcref)
+            ;; Concrete typed nullable table of $sub_fn (statically matches $sub_fn AND $super_fn;
+            ;; statically traps with BadSignature after null check when called as $other_fn!).
+            (table $sub_tbl 4 4 (ref null $sub_fn))
+            ;; Concrete non-nullable table of $sub_fn.
+            (table $nonnull_tbl 2 2 (ref $sub_fn) (ref.func $f_add10))
+
+            (func $f_add10 (type $sub_fn) (param $x i32) (result i32)
+                (i32.add (local.get $x) (i32.const 10)))
+            (func $f_mul3 (type $sub_fn) (param $x i32) (result i32)
+                (i32.mul (local.get $x) (i32.const 3)))
+            (func $f_super_only (type $super_fn) (param $x i32) (result i32)
+                (i32.sub (local.get $x) (i32.const 5)))
+            (func $f_other (type $other_fn) (param $x i32) (param $y i32) (result i32)
+                (i32.add (local.get $x) (local.get $y)))
+
+            ;; Exercise >8 entries & repeated function references in eager ModuleStartup MRU cache.
+            (elem (table $any_tbl) (i32.const 0) func
+                $f_add10 $f_mul3 $f_super_only $f_other
+                $f_add10 $f_add10 $f_mul3 $f_mul3
+                $f_add10 $f_super_only $f_add10 $f_other)
+
+            (elem (table $sub_tbl) (i32.const 0) (ref null $sub_fn)
+                (ref.func $f_add10)
+                (ref.func $f_mul3)
+                (ref.null $sub_fn))
+
+            (elem (table $nonnull_tbl) (i32.const 1) (ref $sub_fn)
+                (ref.func $f_mul3))
+
+            (func (export "call_any_final") (param $idx i32) (param $x i32) (result i32)
+                (call_indirect $any_tbl (type $sub_fn) (local.get $x) (local.get $idx)))
+
+            (func (export "tail_any_super") (param $idx i32) (param $x i32) (result i32)
+                (return_call_indirect $any_tbl (type $super_fn) (local.get $x) (local.get $idx)))
+
+            (func (export "call_concrete_exact") (param $idx i32) (param $x i32) (result i32)
+                (call_indirect $sub_tbl (type $sub_fn) (local.get $x) (local.get $idx)))
+
+            (func (export "tail_concrete_super") (param $idx i32) (param $x i32) (result i32)
+                (return_call_indirect $sub_tbl (type $super_fn) (local.get $x) (local.get $idx)))
+
+            (func (export "call_concrete_disjoint") (param $idx i32) (result i32)
+                (call_indirect $sub_tbl (type $other_fn) (i32.const 1) (i32.const 2) (local.get $idx)))
+
+            (func (export "loop_nonnull_tbl") (param $n i32) (result i32)
+                (local $i i32)
+                (local $acc i32)
+                (block $done
+                    (loop $l
+                        (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+                        (local.set $acc
+                            (i32.add (local.get $acc)
+                                (call_indirect $nonnull_tbl (type $sub_fn)
+                                    (local.get $i)
+                                    (i32.and (local.get $i) (i32.const 1)))))
+                        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                        (br $l)))
+                (local.get $acc))
+        )"#;
+
+        for signals in [true, false] {
+            let mut cfg = gc_cfg(Collector::Generational);
+            cfg.signals_based_traps(signals);
+            let engine = Engine::new(&cfg)?;
+            let module = Module::new(&engine, wat)?;
+            if signals {
+                let cwasm = module.serialize()?;
+                let mut eager_cfg = gc_cfg(Collector::Generational);
+                eager_cfg.table_lazy_init(false);
+                let eager_engine = Engine::new(&eager_cfg)?;
+                unsafe {
+                    Module::deserialize(&eager_engine, &cwasm)?;
+                }
+                let mut lazy_cfg = gc_cfg(Collector::Generational);
+                lazy_cfg.table_lazy_init(true);
+                let lazy_engine = Engine::new(&lazy_cfg)?;
+                assert!(
+                    unsafe { Module::deserialize(&lazy_engine, &cwasm) }.is_err(),
+                    "default Config must match table_lazy_init(false), not true"
+                );
+            }
+            let mut store = Store::new(&engine, ());
+            let inst = Instance::new(&mut store, &module, &[])?;
+
+            let call_any_final =
+                inst.get_typed_func::<(i32, i32), i32>(&mut store, "call_any_final")?;
+            let tail_any_super =
+                inst.get_typed_func::<(i32, i32), i32>(&mut store, "tail_any_super")?;
+            let call_concrete_exact =
+                inst.get_typed_func::<(i32, i32), i32>(&mut store, "call_concrete_exact")?;
+            let tail_concrete_super =
+                inst.get_typed_func::<(i32, i32), i32>(&mut store, "tail_concrete_super")?;
+            let call_concrete_disjoint =
+                inst.get_typed_func::<i32, i32>(&mut store, "call_concrete_disjoint")?;
+            let loop_nonnull_tbl =
+                inst.get_typed_func::<i32, i32>(&mut store, "loop_nonnull_tbl")?;
+
+            // Valid calls & repeated MRU entries:
+            assert_eq!(call_any_final.call(&mut store, (0, 7))?, 17);
+            assert_eq!(call_any_final.call(&mut store, (5, 7))?, 17);
+            assert_eq!(call_any_final.call(&mut store, (7, 7))?, 21);
+            assert_eq!(call_any_final.call(&mut store, (10, 7))?, 17);
+            // $sub_fn <: $super_fn succeeds on non-final $super_fn check:
+            assert_eq!(tail_any_super.call(&mut store, (1, 7))?, 21);
+            assert_eq!(tail_any_super.call(&mut store, (2, 7))?, 2);
+            // $super_fn is NOT a subtype of final $sub_fn -> BadSignature!
+            assert_eq!(
+                call_any_final
+                    .call(&mut store, (2, 7))
+                    .unwrap_err()
+                    .downcast::<Trap>()?,
+                Trap::BadSignature
+            );
+            // $other_fn -> BadSignature on both final and non-final checks:
+            assert_eq!(
+                call_any_final
+                    .call(&mut store, (3, 7))
+                    .unwrap_err()
+                    .downcast::<Trap>()?,
+                Trap::BadSignature
+            );
+            assert_eq!(
+                tail_any_super
+                    .call(&mut store, (3, 7))
+                    .unwrap_err()
+                    .downcast::<Trap>()?,
+                Trap::BadSignature
+            );
+            // Uninitialized tail slots 12..15 are null -> IndirectCallToNull:
+            assert_eq!(
+                call_any_final
+                    .call(&mut store, (14, 7))
+                    .unwrap_err()
+                    .downcast::<Trap>()?,
+                Trap::IndirectCallToNull
+            );
+            // Out-of-bounds >= 16 -> TableOutOfBounds:
+            assert_eq!(
+                call_any_final
+                    .call(&mut store, (16, 7))
+                    .unwrap_err()
+                    .downcast::<Trap>()?,
+                Trap::TableOutOfBounds
+            );
+            assert_eq!(
+                tail_any_super
+                    .call(&mut store, (-1, 7))
+                    .unwrap_err()
+                    .downcast::<Trap>()?,
+                Trap::TableOutOfBounds
+            );
+
+            // Concrete typed table exact + supertype StaticMatch + null + OOB:
+            assert_eq!(call_concrete_exact.call(&mut store, (0, 9))?, 19);
+            assert_eq!(tail_concrete_super.call(&mut store, (1, 9))?, 27);
+            assert_eq!(
+                call_concrete_exact
+                    .call(&mut store, (2, 9))
+                    .unwrap_err()
+                    .downcast::<Trap>()?,
+                Trap::IndirectCallToNull
+            );
+            assert_eq!(
+                tail_concrete_super
+                    .call(&mut store, (4, 9))
+                    .unwrap_err()
+                    .downcast::<Trap>()?,
+                Trap::TableOutOfBounds
+            );
+
+            // Disjoint concrete signature trap ordering:
+            // - index 0 (non-null $f_add10) -> Trap::BadSignature
+            // - index 2 (null entry) -> Trap::IndirectCallToNull (null checked before sig!)
+            // - index 9 (OOB) -> Trap::TableOutOfBounds
+            assert_eq!(
+                call_concrete_disjoint
+                    .call(&mut store, 0)
+                    .unwrap_err()
+                    .downcast::<Trap>()?,
+                Trap::BadSignature
+            );
+            assert_eq!(
+                call_concrete_disjoint
+                    .call(&mut store, 2)
+                    .unwrap_err()
+                    .downcast::<Trap>()?,
+                Trap::IndirectCallToNull
+            );
+            assert_eq!(
+                call_concrete_disjoint
+                    .call(&mut store, 9)
+                    .unwrap_err()
+                    .downcast::<Trap>()?,
+                Trap::TableOutOfBounds
+            );
+
+            // Non-nullable concrete table loop:
+            let expected_loop: i32 = (0..20)
+                .map(|i| if i & 1 == 0 { i + 10 } else { i * 3 })
+                .sum();
+            assert_eq!(loop_nonnull_tbl.call(&mut store, 20)?, expected_loop);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn call_ref_hoisting_zero_trip_null_safety_and_table_def_dedup() -> Result<()> {
+        // Verifies:
+        // 1. Loop-invariant `VMFuncRef` (`wasm_call`, `vmctx`) hoisting for `(ref $fn)`
+        // 2. Dominated `VMFuncRef` deduplication + trap elision for `(ref null $fn)`
+        // 3. Zero-trip and conditional-inside-loop null safety (must NOT hoist
+        //    nullable `VMFuncRef` loads into preheader above `ref.is_null`!)
+        // 4. Dominated `VMTableDefinition` (`base`, `current_elements`) deduplication
+        //    across `non_collecting` helper calls AND invalidation across `table.grow`.
+        let exporter_wat = r#"(module
+            (type $fn (func (param i32) (result i32)))
+            (table (export "tbl") 2 (ref null $fn))
+            (func $f0 (export "f0") (type $fn) (param $x i32) (result i32)
+                (i32.add (local.get $x) (i32.const 100)))
+            (func $f1 (export "f1") (type $fn) (param $x i32) (result i32)
+                (i32.mul (local.get $x) (i32.const 2)))
+            (elem (table 0) (i32.const 0) (ref $fn) (ref.func $f0) (ref.func $f1))
+        )"#;
+
+        let consumer_wat = r#"(module
+            (type $fn (func (param i32) (result i32)))
+            (import "m" "tbl" (table $imp 2 (ref null $fn)))
+            (import "m" "f0" (func $imp_f0 (type $fn)))
+            (elem declare func $imp_f0 $local_f2)
+
+            (func $nc_helper (param $x i32) (result i32)
+                (i32.add (local.get $x) (i32.const 1)))
+
+            (func $local_f2 (type $fn) (param $x i32) (result i32)
+                (i32.add (local.get $x) (i32.const 77)))
+
+            (func $call_nonnull_helper (param $f (ref $fn)) (param $x i32) (result i32)
+                (call_ref $fn (local.get $x) (local.get $f)))
+
+            ;; Statically non-nullable `(ref $fn)` called in a loop (cross-instance vmctx!).
+            (func $run_nonnull_loop (param $f (ref $fn)) (param $n i32) (result i32)
+                (local $i i32)
+                (local $sum i32)
+                (block $done
+                    (loop $l
+                        (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+                        (local.set $sum
+                            (i32.add (local.get $sum)
+                                (i32.add
+                                    (call_ref $fn (local.get $i) (local.get $f))
+                                    (call $call_nonnull_helper (local.get $f) (local.get $i)))))
+                        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                        (br $l)))
+                (local.get $sum))
+
+            (func (export "test_nonnull_loop") (param $n i32) (result i32)
+                (call $run_nonnull_loop (ref.func $imp_f0) (local.get $n)))
+
+            ;; Nullable `(ref null $fn)` guarded ONLY inside the loop:
+            ;; must NOT crash when $f is null (even with $n > 0 or $n == 0)!
+            (func (export "test_nullable_guarded_in_loop") (param $use_null i32) (param $n i32) (result i32)
+                (local $f (ref null $fn))
+                (local $i i32)
+                (local $sum i32)
+                (if (i32.eqz (local.get $use_null))
+                    (then (local.set $f (ref.func $imp_f0))))
+                (block $done
+                    (loop $l
+                        (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+                        (if (i32.eqz (ref.is_null (local.get $f)))
+                            (then
+                                (local.set $sum
+                                    (i32.add (local.get $sum)
+                                        (call_ref $fn (local.get $i) (local.get $f))))))
+                        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                        (br $l)))
+                (local.get $sum))
+
+            ;; Nullable `(ref null $fn)` called unconditionally when null -> Trap::NullReference.
+            (func (export "test_null_ref_trap") (result i32)
+                (return_call_ref $fn (i32.const 5) (ref.null $fn)))
+
+            ;; Two imported-table `call_indirect`s separated by a `non_collecting` call
+            ;; (deduplicates `VMTableDefinition.{base, current_elements}`), followed by
+            ;; `table.grow` (barrier!) and calling the newly grown slot 2!
+            (func (export "test_imported_table_dedup_and_grow") (param $x i32) (result i32)
+                (local $a i32)
+                (local $b i32)
+                (local $old_sz i32)
+                (local.set $a (call_indirect $imp (type $fn) (local.get $x) (i32.const 0)))
+                (local.set $a (call $nc_helper (local.get $a)))
+                (local.set $b (call_indirect $imp (type $fn) (local.get $a) (i32.const 1)))
+                (local.set $old_sz (table.grow $imp (ref.func $local_f2) (i32.const 1)))
+                (if (i32.lt_s (local.get $old_sz) (i32.const 0)) (then unreachable))
+                (call_indirect $imp (type $fn) (local.get $b) (local.get $old_sz)))
+        )"#;
+
+        let mut cfg = gc_cfg(Collector::Generational);
+        cfg.compiler_inlining(Inlining::Yes);
+        let engine = Engine::new(&cfg)?;
+        let exporter = Module::new(&engine, exporter_wat)?;
+        let consumer = Module::new(&engine, consumer_wat)?;
+
+        let mut store = Store::new(&engine, ());
+        let exp_inst = Instance::new(&mut store, &exporter, &[])?;
+        let tbl = exp_inst.get_table(&mut store, "tbl").unwrap();
+        let f0 = exp_inst.get_func(&mut store, "f0").unwrap();
+        let cons_inst = Instance::new(&mut store, &consumer, &[tbl.into(), f0.into()])?;
+
+        let test_nonnull_loop =
+            cons_inst.get_typed_func::<i32, i32>(&mut store, "test_nonnull_loop")?;
+        assert_eq!(
+            test_nonnull_loop.call(&mut store, 10)?,
+            (0..10).map(|i| 2 * (i + 100)).sum::<i32>()
+        );
+
+        let test_nullable = cons_inst
+            .get_typed_func::<(i32, i32), i32>(&mut store, "test_nullable_guarded_in_loop")?;
+        assert_eq!(test_nullable.call(&mut store, (1, 0))?, 0);
+        assert_eq!(test_nullable.call(&mut store, (1, 8))?, 0);
+        assert_eq!(
+            test_nullable.call(&mut store, (0, 5))?,
+            (0..5).map(|i| i + 100).sum::<i32>()
+        );
+
+        let test_null_trap =
+            cons_inst.get_typed_func::<(), i32>(&mut store, "test_null_ref_trap")?;
+        assert_eq!(
+            test_null_trap
+                .call(&mut store, ())
+                .unwrap_err()
+                .downcast::<Trap>()?,
+            Trap::NullReference
+        );
+
+        let test_dedup_grow = cons_inst
+            .get_typed_func::<i32, i32>(&mut store, "test_imported_table_dedup_and_grow")?;
+        // x = 5: a = 105 -> nc_helper = 106 -> b = 212 -> grow slot 2 ($local_f2: +77) = 289
+        assert_eq!(test_dedup_grow.call(&mut store, 5)?, 289);
+        Ok(())
+    }
+
+    #[test]
+    fn moving_gc_across_wide_and_scalar_indirect_and_tail_calls() -> Result<()> {
+        // Exercises 10-ref-argument wide `return_call_indirect` and `call_indirect`
+        // under forced moving GC (`gc_heap_initial_size(0)`) across all 3 collectors.
+        let wat = r#"(module
+            (type $box (struct (field i32)))
+            (type $wide_fn (func
+                (param (ref $box) (ref $box) (ref $box) (ref $box) (ref $box)
+                       (ref $box) (ref $box) (ref $box) (ref $box) (ref $box))
+                (result i32)))
+
+            (table $wide_tbl 2 2 (ref null $wide_fn))
+            (elem (table $wide_tbl) (i32.const 0) (ref $wide_fn)
+                (ref.func $sum_alloc)
+                (ref.func $sum_plain))
+
+            (func $sum_alloc (type $wide_fn)
+                (param $a0 (ref $box)) (param $a1 (ref $box)) (param $a2 (ref $box))
+                (param $a3 (ref $box)) (param $a4 (ref $box)) (param $a5 (ref $box))
+                (param $a6 (ref $box)) (param $a7 (ref $box)) (param $a8 (ref $box))
+                (param $a9 (ref $box))
+                (result i32)
+                (local $tmp (ref $box))
+                ;; Allocate inside the callee to trigger moving GC while caller/tail
+                ;; references are live!
+                (local.set $tmp (struct.new $box (i32.const 1)))
+                (i32.add
+                    (struct.get $box 0 (local.get $tmp))
+                    (i32.add
+                        (i32.add
+                            (i32.add (struct.get $box 0 (local.get $a0)) (struct.get $box 0 (local.get $a1)))
+                            (i32.add (struct.get $box 0 (local.get $a2)) (struct.get $box 0 (local.get $a3))))
+                        (i32.add
+                            (i32.add
+                                (i32.add (struct.get $box 0 (local.get $a4)) (struct.get $box 0 (local.get $a5)))
+                                (i32.add (struct.get $box 0 (local.get $a6)) (struct.get $box 0 (local.get $a7))))
+                            (i32.add (struct.get $box 0 (local.get $a8)) (struct.get $box 0 (local.get $a9)))))))
+
+            (func $sum_plain (type $wide_fn)
+                (param $a0 (ref $box)) (param $a1 (ref $box)) (param $a2 (ref $box))
+                (param $a3 (ref $box)) (param $a4 (ref $box)) (param $a5 (ref $box))
+                (param $a6 (ref $box)) (param $a7 (ref $box)) (param $a8 (ref $box))
+                (param $a9 (ref $box))
+                (result i32)
+                (i32.add (struct.get $box 0 (local.get $a0)) (struct.get $box 0 (local.get $a9))))
+
+            (func $dispatch_tail (param $idx i32)
+                (param $a0 (ref $box)) (param $a1 (ref $box)) (param $a2 (ref $box))
+                (param $a3 (ref $box)) (param $a4 (ref $box)) (param $a5 (ref $box))
+                (param $a6 (ref $box)) (param $a7 (ref $box)) (param $a8 (ref $box))
+                (param $a9 (ref $box))
+                (result i32)
+                (return_call_indirect $wide_tbl (type $wide_fn)
+                    (local.get $a0) (local.get $a1) (local.get $a2) (local.get $a3) (local.get $a4)
+                    (local.get $a5) (local.get $a6) (local.get $a7) (local.get $a8) (local.get $a9)
+                    (local.get $idx)))
+
+            (func (export "stress_wide_gc") (param $n i32) (result i32)
+                (local $i i32)
+                (local $acc i32)
+                (local $keep (ref $box))
+                (local.set $keep (struct.new $box (i32.const 7)))
+                (block $done
+                    (loop $l
+                        (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+                        (local.set $acc
+                            (i32.add (local.get $acc)
+                                (i32.add
+                                    (struct.get $box 0 (local.get $keep))
+                                    (call $dispatch_tail
+                                        (i32.and (local.get $i) (i32.const 1))
+                                        (struct.new $box (local.get $i))
+                                        (struct.new $box (i32.const 1))
+                                        (struct.new $box (i32.const 2))
+                                        (struct.new $box (i32.const 3))
+                                        (struct.new $box (i32.const 4))
+                                        (struct.new $box (i32.const 5))
+                                        (struct.new $box (i32.const 6))
+                                        (struct.new $box (i32.const 7))
+                                        (struct.new $box (i32.const 8))
+                                        (struct.new $box (i32.const 9))))))
+                        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                        (br $l)))
+                (local.get $acc))
+        )"#;
+
+        for collector in [
+            Collector::Generational,
+            Collector::Copying,
+            Collector::MarkCompact,
+        ] {
+            let mut cfg = gc_cfg(collector);
+            cfg.gc_heap_initial_size(0);
+            let engine = Engine::new(&cfg)?;
+            let module = Module::new(&engine, wat)?;
+            let mut store = Store::new(&engine, ());
+            let inst = Instance::new(&mut store, &module, &[])?;
+            let stress = inst.get_typed_func::<i32, i32>(&mut store, "stress_wide_gc")?;
+            let expected: i32 = (0..1200)
+                .map(|i| {
+                    7 + if i & 1 == 0 {
+                        1 + i + (1..=9).sum::<i32>()
+                    } else {
+                        i + 9
+                    }
+                })
+                .sum();
+            assert_eq!(stress.call(&mut store, 1200)?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn block_templates_replay_matches_with_wave9a_fast_indirect_calls() -> Result<()> {
+        let mut cfg = gc_cfg(Collector::Generational);
+        cfg.compiler_inlining(Inlining::Yes);
+        let engine = Engine::new(&cfg)?;
+        let trainer = OffscriptTrainer::for_precompilation(&engine)?;
+        let wasm = wat::parse_str(
+            r#"(module
+                (type $fn (func (param i32) (result i32)))
+                (table $typed_tbl 4 4 (ref null $fn))
+                (table $any_tbl 4 funcref)
+                (elem (table $typed_tbl) (i32.const 0) (ref $fn)
+                    (ref.func $a) (ref.func $b) (ref.func $a) (ref.func $b))
+                (elem (table $any_tbl) (i32.const 0) func $a $b $a $b)
+
+                (func $a (type $fn) (param $x i32) (result i32)
+                    (i32.add (local.get $x) (i32.const 3)))
+                (func $b (type $fn) (param $x i32) (result i32)
+                    (i32.mul (local.get $x) (i32.const 2)))
+                (func $apply_ref (param $f (ref $fn)) (param $x i32) (result i32)
+                    (call_ref $fn (local.get $x) (local.get $f)))
+
+                (func $tail_step (param $idx i32) (param $x i32) (result i32)
+                    (return_call_indirect $typed_tbl (type $fn) (local.get $x) (local.get $idx)))
+
+                (func (export "run") (param $n i32) (param $mode i32) (result i32)
+                    (local $i i32)
+                    (local $sum i32)
+                    (local $f (ref $fn))
+                    (local.set $f (ref.func $a))
+                    (block $done
+                        (loop $l
+                            (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+                            (if (local.get $mode)
+                                (then
+                                    (local.set $sum
+                                        (i32.add (local.get $sum)
+                                            (i32.add
+                                                (call $tail_step (i32.and (local.get $i) (i32.const 3)) (local.get $i))
+                                                (call $apply_ref (local.get $f) (local.get $i))))))
+                                (else
+                                    (local.set $sum
+                                        (i32.add (local.get $sum)
+                                            (call_indirect $any_tbl (type $fn)
+                                                (local.get $i)
+                                                (i32.and (local.get $i) (i32.const 3)))))))
+                            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                            (br $l)))
+                    (local.get $sum))
+            )"#,
+        )?;
+
+        let (measured, recording) = trainer.compile(&wasm, 4 << 20)?;
+        {
+            let mut store = Store::new(measured.engine(), ());
+            let inst = Instance::new(&mut store, &measured, &[])?;
+            let run = inst.get_typed_func::<(i32, i32), i32>(&mut store, "run")?;
+            let exp_mode1: i32 = (0..16)
+                .map(|i| (if i & 1 == 0 { i + 3 } else { i * 2 }) + (i + 3))
+                .sum();
+            let exp_mode0: i32 = (0..16)
+                .map(|i| if i & 1 == 0 { i + 3 } else { i * 2 })
+                .sum();
+            assert_eq!(run.call(&mut store, (16, 1))?, exp_mode1);
+            assert_eq!(run.call(&mut store, (16, 0))?, exp_mode0);
+        }
+        let expected = CodeBuilder::new(&engine)
+            .wasm_binary(&wasm, None)?
+            .offscript_block_layout(&measured)?
+            .compile_module_serialized()?;
+        let recording = recording.expect("small module should fit in template budget");
+        let bytes = recording.precompile_layout(measured)?;
+        assert_eq!(
+            bytes, expected,
+            "template replay must match fresh layout compilation byte-for-byte"
+        );
+        Ok(())
+    }
+}

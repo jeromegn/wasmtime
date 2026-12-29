@@ -47,6 +47,24 @@ use wasmtime_environ::{
 };
 use wasmtime_environ::{FUNCREF_INIT_BIT, FUNCREF_MASK};
 
+/// Known nullability of a function reference callee at a `call_ref` /
+/// `return_call_ref` site.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CalleeNullability {
+    /// Callee may be null; dereferencing it must trap with `TRAP_NULL_REFERENCE`.
+    Nullable,
+    /// Callee is proven non-null at this program point (e.g. via `CastFacts`).
+    NonNullAtSite,
+    /// Callee's Wasm value type is statically non-nullable `(ref $t)`.
+    StaticallyNonNull,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DynamicTableSlot {
+    Defined(u32),
+    Imported(u32),
+}
+
 /// Function-local stack slots backing a continuation's
 /// `VMPayloads::values`.
 ///
@@ -292,6 +310,15 @@ pub struct FuncEnvironment<'module_environment> {
     /// entry check (`wasmtime_environ::bounded_entry_functions`).
     bounded_entry_function: bool,
 
+    /// Offscript: whether this function emitted any `VMFuncRef` field loads.
+    pub(crate) has_func_ref_loads: bool,
+
+    /// Offscript: dynamic tables referenced by this function.
+    pub(crate) dynamic_table_slots: SmallVec<[DynamicTableSlot; 4]>,
+
+    /// Offscript: `ir::Inst`s of calls proven `non_collecting` in this function.
+    pub(crate) non_collecting_calls: SmallVec<[ir::Inst; 16]>,
+
     /// Cached alias regions for alias analysis.
     pub(crate) alias_regions: AliasRegions<VMOffsets<u8>>,
 }
@@ -324,6 +351,9 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
         Self {
             non_collecting_function: func_index.is_some_and(|i| translation.module.functions[i].non_collecting),
             bounded_entry_function: func_index.is_some_and(|i| translation.module.functions[i].bounded_entry),
+            has_func_ref_loads: false,
+            dynamic_table_slots: SmallVec::new(),
+            non_collecting_calls: SmallVec::new(),
             key,
             isa,
             module: &translation.module,
@@ -1894,10 +1924,22 @@ impl FuncEnvironment<'_> {
         index: TableIndex,
     ) -> (VmctxLoadChain, TableSize) {
         let table = self.module.tables[index];
-        let bound_ty = ir::Type::int(
-            u16::from(self.offsets.size_of_vmtable_definition_current_elements()) * 8,
-        )
-        .unwrap();
+        // `Table::limit_new` caps every `IndexType::I32` table's maximum size
+        // at `u32::MAX`, so on little-endian targets its 4-byte low word at
+        // `VMTableDefinition::current_elements` holds the exact element count.
+        // Loading `I32` directly avoids an `ireduce.i32` on every dynamic
+        // bounds check and lets x86-64 fold `cmp idx, dword ptr [table + 8]`.
+        let bound_ty = if gc::offscript_fast_indirect_calls()
+            && table.idx_type == IndexType::I32
+            && self.isa.endianness() == Endianness::Little
+        {
+            ir::types::I32
+        } else {
+            ir::Type::int(
+                u16::from(self.offsets.size_of_vmtable_definition_current_elements()) * 8,
+            )
+            .unwrap()
+        };
 
         // A fixed-size table can't be resized, so its base address won't change
         // and its base load is `readonly` and `can_move`.
@@ -1907,6 +1949,10 @@ impl FuncEnvironment<'_> {
             // A defined table's `VMTableDefinition` is inlined into the vmctx,
             // reached at an absolute `vmctx` offset.
             let vmctx_off = self.offsets.tables().at(def_index);
+            if !is_static {
+                self.dynamic_table_slots
+                    .push(DynamicTableSlot::Defined(vmctx_off));
+            }
             let base = VmctxLoadChain::new(smallvec![
                 self.alias_regions
                     .vm_table_definition()
@@ -1937,6 +1983,10 @@ impl FuncEnvironment<'_> {
             // An imported table is reached through a `*mut VMTableDefinition`
             // loaded from the `vmctx`.
             let import_off = self.offsets.imported_tables().at(index);
+            if !is_static {
+                self.dynamic_table_slots
+                    .push(DynamicTableSlot::Imported(import_off));
+            }
             let from = self
                 .alias_regions
                 .vm_table_import()
@@ -2368,11 +2418,11 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
         // If necessary, check the signature.
         let check = self.check_indirect_call_type_signature(table_index, ty_index, funcref_ptr);
 
-        let trap_code = match check {
+        let (trap_code, can_move) = match check {
             // `funcref_ptr` is checked at runtime that its type matches,
             // meaning that if code gets this far it's guaranteed to not be
             // null. That means nothing in `unchecked_call` can fail.
-            CheckIndirectCallTypeSignature::Runtime => None,
+            CheckIndirectCallTypeSignature::Runtime => (None, false),
 
             // No type check was performed on `funcref_ptr` because it's
             // statically known to have the right type. Note that whether or
@@ -2384,9 +2434,9 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
             // functions, though, then there's no possibility of a trap.
             CheckIndirectCallTypeSignature::StaticMatch { may_be_null } => {
                 if may_be_null {
-                    Some(crate::TRAP_INDIRECT_CALL_TO_NULL)
+                    (Some(crate::TRAP_INDIRECT_CALL_TO_NULL), false)
                 } else {
-                    None
+                    (None, gc::offscript_fast_indirect_calls())
                 }
             }
 
@@ -2395,7 +2445,7 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
             CheckIndirectCallTypeSignature::StaticTrap => return Ok(None),
         };
 
-        Ok(Some(self.load_code_and_vmctx(funcref_ptr, trap_code)))
+        Ok(Some(self.load_code_and_vmctx(funcref_ptr, trap_code, can_move)))
     }
 
     fn check_indirect_call_type_signature(
@@ -2416,17 +2466,45 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
             WasmHeapType::Func => {}
 
             // Functions that have a statically known type are either going to
-            // always succeed or always fail. Figure out by inspecting the types
-            // further.
+            // always succeed, always fail, or require a downcast check to a
+            // subtype. Figure out by inspecting the types further.
             WasmHeapType::ConcreteFunc(EngineOrModuleTypeIndex::Module(table_ty)) => {
-                // If `ty_index` matches `table_ty`, then this call is
-                // statically known to have the right type, so no checks are
-                // necessary.
                 let specified_ty = self.env.module.types[ty_index].unwrap_module_type_index();
-                if specified_ty == table_ty {
+                if specified_ty == table_ty
+                    || (gc::offscript_fast_indirect_calls()
+                        && module_type_is_subtype(self.env.types, table_ty, specified_ty))
+                {
                     return CheckIndirectCallTypeSignature::StaticMatch {
                         may_be_null: table.ref_type.nullable,
                     };
+                }
+                if gc::offscript_fast_indirect_calls()
+                    && !module_type_is_subtype(self.env.types, specified_ty, table_ty)
+                {
+                    // Single-inheritance WasmGC subtyping: neither type is a
+                    // subtype of the other, so they share no inhabitants.
+                    // Check null first per Wasm trap ordering, then trap with
+                    // `TRAP_BAD_SIGNATURE`.
+                    if table.ref_type.nullable {
+                        if self.env.clif_memory_traps_enabled() {
+                            self.env.has_func_ref_loads = true;
+                            let _ = self
+                                .env
+                                .alias_regions
+                                .vm_func_ref()
+                                .type_index()
+                                .trap_code(Some(crate::TRAP_INDIRECT_CALL_TO_NULL))
+                                .load(&mut self.builder.cursor(), funcref_ptr);
+                        } else {
+                            self.env.trapz(
+                                self.builder,
+                                funcref_ptr,
+                                crate::TRAP_INDIRECT_CALL_TO_NULL,
+                            );
+                        }
+                    }
+                    self.env.trap(self.builder, crate::TRAP_BAD_SIGNATURE);
+                    return CheckIndirectCallTypeSignature::StaticTrap;
                 }
             }
 
@@ -2481,6 +2559,7 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
                 .trapz(self.builder, funcref_ptr, crate::TRAP_INDIRECT_CALL_TO_NULL);
             None
         };
+        self.env.has_func_ref_loads = true;
         let callee_sig_id = self
             .env
             .alias_regions
@@ -2489,13 +2568,23 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
             .trap_code(trap_code)
             .load(&mut self.builder.cursor(), funcref_ptr);
 
-        // Check that they match: in the case of Wasm GC, this means doing a
-        // full subtype check. Otherwise, we do a simple equality check.
-        let matches = self
-            .env
-            .is_subtype(self.builder, callee_sig_id, caller_sig_id, interned_ty);
-        self.env
-            .trapz(self.builder, matches, crate::TRAP_BAD_SIGNATURE);
+        // Check that they match: for `sub final` function types, exact 32-bit
+        // type-id equality is both necessary and sufficient; otherwise fall
+        // back to the WasmGC subtype check.
+        if gc::offscript_fast_indirect_calls() && self.env.types[interned_ty].is_final {
+            let mismatch =
+                self.builder
+                    .ins()
+                    .icmp(IntCC::NotEqual, callee_sig_id, caller_sig_id);
+            self.env
+                .trapnz(self.builder, mismatch, crate::TRAP_BAD_SIGNATURE);
+        } else {
+            let matches =
+                self.env
+                    .is_subtype(self.builder, callee_sig_id, caller_sig_id, interned_ty);
+            self.env
+                .trapz(self.builder, matches, crate::TRAP_BAD_SIGNATURE);
+        }
         CheckIndirectCallTypeSignature::Runtime
     }
 
@@ -2504,17 +2593,20 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
         self,
         sig_ref: ir::SigRef,
         callee: ir::Value,
+        nullability: CalleeNullability,
         args: &[ir::Value],
     ) -> WasmResult<CallRets> {
-        // FIXME: the wasm type system tracks enough information to know whether
-        // `callee` is a null reference or not. In some situations it can be
-        // statically known here that `callee` cannot be null in which case this
-        // can be `None` instead. This requires feeding type information from
-        // wasmparser's validator into this function, however, which is not
-        // easily done at this time.
-        let callee_load_trap_code = Some(crate::TRAP_NULL_REFERENCE);
+        let (callee_load_trap_code, can_move) = if gc::offscript_fast_indirect_calls() {
+            match nullability {
+                CalleeNullability::Nullable => (Some(crate::TRAP_NULL_REFERENCE), false),
+                CalleeNullability::NonNullAtSite => (None, false),
+                CalleeNullability::StaticallyNonNull => (None, true),
+            }
+        } else {
+            (Some(crate::TRAP_NULL_REFERENCE), false)
+        };
 
-        self.unchecked_call(sig_ref, callee, callee_load_trap_code, args)
+        self.unchecked_call(sig_ref, callee, callee_load_trap_code, can_move, args)
     }
 
     /// This calls a function by reference without checking the signature.
@@ -2527,9 +2619,11 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
         sig_ref: ir::SigRef,
         callee: ir::Value,
         callee_load_trap_code: Option<ir::TrapCode>,
+        can_move: bool,
         call_args: &[ir::Value],
     ) -> WasmResult<CallRets> {
-        let (func_addr, callee_vmctx) = self.load_code_and_vmctx(callee, callee_load_trap_code);
+        let (func_addr, callee_vmctx) =
+            self.load_code_and_vmctx(callee, callee_load_trap_code, can_move);
         self.unchecked_call_impl(sig_ref, func_addr, callee_vmctx, call_args)
     }
 
@@ -2537,7 +2631,9 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
         &mut self,
         callee: ir::Value,
         callee_load_trap_code: Option<ir::TrapCode>,
+        can_move: bool,
     ) -> (ir::Value, ir::Value) {
+        self.env.has_func_ref_loads = true;
         // Dereference callee pointer to get the function address.
         //
         // Note that this may trap if `callee` hasn't previously been verified
@@ -2553,18 +2649,25 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
             }
             None
         };
+        let is_cold = self
+            .builder
+            .current_block()
+            .is_some_and(|b| self.builder.func.layout.is_cold(b));
+        let can_move = can_move && callee_load_trap_code.is_none() && !is_cold;
         let func_addr = self
             .env
             .alias_regions
             .vm_func_ref()
             .wasm_call()
             .trap_code(callee_load_trap_code)
+            .can_move_if(can_move)
             .load(&mut self.builder.cursor(), callee);
         let callee_vmctx = self
             .env
             .alias_regions
             .vm_func_ref()
             .vmctx()
+            .can_move_if(can_move)
             .load(&mut self.builder.cursor(), callee);
 
         (func_addr, callee_vmctx)
@@ -2692,7 +2795,10 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
     }
 
     fn finish_non_collecting_call(&mut self, inst: ir::Inst, guard: Option<(ir::Value, ir::Value)>) {
-        if self.non_collecting { self.builder.declare_call_non_collecting(inst); }
+        if self.non_collecting {
+            self.builder.declare_call_non_collecting(inst);
+            self.env.non_collecting_calls.push(inst);
+        }
         if let Some((ptr, depth)) = guard {
             self.env.alias_regions.vm_store_context().non_collecting_depth()
                 .store(&mut self.builder.cursor(), ptr, depth);
@@ -3831,9 +3937,10 @@ impl FuncEnvironment<'_> {
         srcloc: ir::SourceLoc,
         sig_ref: ir::SigRef,
         callee: ir::Value,
+        nullability: CalleeNullability,
         call_args: &[ir::Value],
     ) -> WasmResult<CallRets> {
-        Call::new(builder, self, srcloc).call_ref(sig_ref, callee, call_args)
+        Call::new(builder, self, srcloc).call_ref(sig_ref, callee, nullability, call_args)
     }
 
     pub fn translate_return_call(
@@ -3875,9 +3982,10 @@ impl FuncEnvironment<'_> {
         srcloc: ir::SourceLoc,
         sig_ref: ir::SigRef,
         callee: ir::Value,
+        nullability: CalleeNullability,
         call_args: &[ir::Value],
     ) -> WasmResult<()> {
-        Call::new_tail(builder, self, srcloc).call_ref(sig_ref, callee, call_args)?;
+        Call::new_tail(builder, self, srcloc).call_ref(sig_ref, callee, nullability, call_args)?;
         Ok(())
     }
 
@@ -5891,6 +5999,7 @@ impl FuncEnvironment<'_> {
         if self.tunables.consume_fuel && self.is_reachable() {
             self.fuel_function_exit(builder);
         }
+        gc::optimize_indirect_calls_pre_finalize(self, builder);
         self.finish_debug_metadata(builder);
         Ok(())
     }
@@ -6718,7 +6827,7 @@ impl FuncEnvironment<'_> {
         );
 
         // Check the bounds first before mutating anything.
-        self.translate_entity_bounds_check(
+        let checked_base = self.translate_entity_bounds_check(
             builder,
             CheckedEntity::Table {
                 table: segment.table_index,
@@ -6733,6 +6842,102 @@ impl FuncEnvironment<'_> {
             .variable()
             .table_init_per_element;
         let fuel = self.pre_translate_bulk_op(builder, segment_len, cost);
+
+        // When initializing a funcref table segment whose range `[offset,
+        // offset + segment_len)` has already passed `translate_entity_bounds_check`
+        // above, compute the table segment base address once, memoize repeated
+        // `ref_func` lookups (such as shared scalar/wide fallback entries) in a
+        // bounded 8-entry MRU cache, and store each element directly by static
+        // byte displacement without per-element bounds checks, Spectre guards,
+        // or `VMTableDefinition` reloads.
+        if segment.elements.len() > 0
+            && offscript_fast_table_startup()
+            && self.module.tables[segment.table_index]
+                .ref_type
+                .heap_type
+                .top()
+                == WasmHeapTopType::Func
+        {
+            let elem_size = i64::from(
+                self.get_or_create_table(builder.func, segment.table_index)
+                    .element_size,
+            );
+            let mut cur_base = checked_base;
+            let mut base_elem_idx: usize = 0;
+            let region = self.table_alias_region(builder.func, segment.table_index);
+            let flags = ir::MemFlagsData::trusted().with_alias_region(Some(region));
+            let pointer_type = self.pointer_type();
+            let lazy_init = self.tunables.table_lazy_init;
+            let mut ref_cache: SmallVec<[(FuncIndex, ir::Value); 8]> = SmallVec::new();
+            let mut null_val: Option<ir::Value> = None;
+
+            let resolve_func =
+                |env: &mut Self,
+                 builder: &mut FunctionBuilder,
+                 func_idx: FuncIndex,
+                 cache: &mut SmallVec<[(FuncIndex, ir::Value); 8]>|
+                 -> WasmResult<ir::Value> {
+                    if let Some(pos) = cache.iter().position(|&(k, _)| k == func_idx) {
+                        let entry = cache.remove(pos);
+                        cache.insert(0, entry);
+                        return Ok(entry.1);
+                    }
+                    let val = env.translate_ref_func(builder.cursor(), func_idx)?;
+                    if cache.len() == 8 {
+                        cache.pop();
+                    }
+                    cache.insert(0, (func_idx, val));
+                    Ok(val)
+                };
+
+            let store_elem =
+                |builder: &mut FunctionBuilder,
+                 i: usize,
+                 val: ir::Value,
+                 cur_base: &mut ir::Value,
+                 base_elem_idx: &mut usize| {
+                    let rel_bytes = ((i - *base_elem_idx) as i64) * elem_size;
+                    let disp = match i32::try_from(rel_bytes) {
+                        Ok(d) => d,
+                        Err(_) => {
+                            *cur_base = builder.ins().iadd_imm_s(*cur_base, rel_bytes);
+                            *base_elem_idx = i;
+                            0
+                        }
+                    };
+                    let stored = if lazy_init {
+                        builder
+                            .ins()
+                            .bor_imm_u(val, Imm64::from(FUNCREF_INIT_BIT as i64))
+                    } else {
+                        val
+                    };
+                    builder.ins().store(flags, stored, *cur_base, disp);
+                };
+
+            match &segment.elements {
+                TableSegmentElements::Functions(indices) => {
+                    for (i, func_idx) in indices.iter().enumerate() {
+                        let val = resolve_func(self, builder, *func_idx, &mut ref_cache)?;
+                        store_elem(builder, i, val, &mut cur_base, &mut base_elem_idx);
+                    }
+                }
+                TableSegmentElements::Expressions { exprs, ty: _ } => {
+                    for (i, expr) in exprs.iter().enumerate() {
+                        let val = match expr.ops() {
+                            &[ConstOp::RefFunc(func_idx)] => {
+                                resolve_func(self, builder, func_idx, &mut ref_cache)?
+                            }
+                            &[ConstOp::RefNull(_)] => *null_val
+                                .get_or_insert_with(|| builder.ins().iconst(pointer_type, 0)),
+                            _ => self.translate_const_expr(builder, expr)?,
+                        };
+                        store_elem(builder, i, val, &mut cur_base, &mut base_elem_idx);
+                    }
+                }
+            }
+            return self.post_translate_bulk_op(builder, fuel);
+        }
 
         // Re-use the `table.set` translation for making this a simple function
         // to define. That re-executes the bounds check which is a bit
@@ -7165,6 +7370,30 @@ impl CheckedEntity {
             CheckedEntity::Table { .. } => false,
         }
     }
+}
+
+fn module_type_is_subtype(
+    types: &ModuleTypesBuilder,
+    mut sub: ModuleInternedTypeIndex,
+    sup: ModuleInternedTypeIndex,
+) -> bool {
+    loop {
+        if sub == sup {
+            return true;
+        }
+        let Some(parent) = types[sub].supertype else {
+            return false;
+        };
+        sub = parent.unwrap_module_type_index();
+    }
+}
+
+/// Whether `ModuleStartup` initializes active funcref table segments using a
+/// single range check, base pointer, and bounded `ref_func` MRU cache
+/// (`OFFSCRIPT_FAST_TABLE_STARTUP=0` restores per-element `table.set` lowering).
+fn offscript_fast_table_startup() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OFFSCRIPT_FAST_TABLE_STARTUP").as_deref() != Ok("0"))
 }
 
 /// Whether a fresh array's few zeros are stored inline rather than through

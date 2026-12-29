@@ -3006,8 +3006,465 @@ pub(crate) fn post_inline_gc_optimize(
 ) {
     alias_single_pred_jump_params(func);
     hoist_gc_metadata_func(tunables, ptr_size, func, true);
+    if offscript_fast_indirect_calls() {
+        hoist_vm_func_ref_loads(ptr_size, func, true);
+    }
     if pointer_type == ir::types::I64 && offscript_coalesce_gc_allocs() {
         coalesce_post_inline_gc_allocs(ptr_size, func);
+    }
+}
+
+/// Offscript: post-inlining `VMFuncRef` deduplication and loop hoisting for
+/// functions that do not allocate on the GC heap (`!needs_gc_heap`).
+pub(crate) fn post_inline_call_optimize(ptr_size: u8, func: &mut ir::Function) {
+    if !offscript_fast_indirect_calls() || !has_candidate_vm_func_ref_loads(ptr_size, func) {
+        return;
+    }
+    alias_single_pred_jump_params(func);
+    hoist_vm_func_ref_loads(ptr_size, func, true);
+}
+
+/// Offscript: fast indirect-call / `call_ref` lowering and dominated
+/// `VMFuncRef` / `VMTableDefinition` load deduplication
+/// (`OFFSCRIPT_FAST_INDIRECT_CALLS=0` disables for A/B measurement).
+pub(crate) fn offscript_fast_indirect_calls() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OFFSCRIPT_FAST_INDIRECT_CALLS").as_deref() != Ok("0"))
+}
+
+pub(crate) fn optimize_indirect_calls_pre_finalize(
+    func_env: &mut FuncEnvironment<'_>,
+    builder: &mut FunctionBuilder<'_>,
+) {
+    if !offscript_fast_indirect_calls() {
+        return;
+    }
+    if func_env.has_func_ref_loads {
+        hoist_vm_func_ref_loads(func_env.isa.pointer_bytes(), builder.func, false);
+    }
+    if !func_env.non_collecting_calls.is_empty() && !func_env.dynamic_table_slots.is_empty() {
+        dedup_table_def_loads_across_non_collecting(
+            func_env.isa.pointer_bytes(),
+            builder.func,
+            &func_env.dynamic_table_slots,
+            &func_env.non_collecting_calls,
+        );
+    }
+}
+
+fn has_candidate_vm_func_ref_loads(ptr_size: u8, func: &ir::Function) -> bool {
+    let off_wasm_call = i32::from(ptr_size.vm_func_ref().wasm_call());
+    let off_vmctx = i32::from(ptr_size.vm_func_ref().vmctx());
+    let off_type_index = i32::from(ptr_size.vm_func_ref().type_index());
+    for block in func.layout.blocks() {
+        for inst in func.layout.block_insts(block) {
+            if let ir::InstructionData::Load {
+                opcode: ir::Opcode::Load,
+                offset,
+                flags,
+                ..
+            } = func.dfg.insts[inst]
+            {
+                let off = i32::from(offset);
+                if (off == off_wasm_call || off == off_vmctx || off == off_type_index)
+                    && func.dfg.mem_flags[flags].readonly()
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn hoist_vm_func_ref_loads(ptr_size: u8, func: &mut ir::Function, post_inline: bool) {
+    use cranelift_codegen::cursor::Cursor;
+
+    let num_blocks = func.layout.blocks().count();
+    if post_inline && num_blocks > 48 {
+        return;
+    }
+    if !has_candidate_vm_func_ref_loads(ptr_size, func) {
+        return;
+    }
+
+    let mut alias_regions = crate::alias_region::AliasRegions::new(ptr_size);
+    let descs = [
+        alias_regions.vm_func_ref().wasm_call().to_deferred_load(func),
+        alias_regions.vm_func_ref().vmctx().to_deferred_load(func),
+        alias_regions.vm_func_ref().type_index().to_deferred_load(func),
+    ];
+
+    #[derive(Clone, Copy)]
+    struct Entry {
+        block: ir::Block,
+        inst: ir::Inst,
+        ptr: ir::Value,
+        kind: u8,
+        flags: ir::MemFlagsData,
+        can_move: bool,
+        has_trap: bool,
+    }
+
+    let mut loads: SmallVec<[Entry; 8]> = SmallVec::new();
+    for block in func.layout.blocks() {
+        for inst in func.layout.block_insts(block) {
+            let ir::InstructionData::Load {
+                opcode: ir::Opcode::Load,
+                arg,
+                offset,
+                flags,
+            } = func.dfg.insts[inst]
+            else {
+                continue;
+            };
+            let f = func.dfg.mem_flags[flags];
+            if !f.readonly() || !f.aligned() {
+                continue;
+            }
+            let off = i32::from(offset);
+            let res_ty = func.dfg.value_type(func.dfg.first_result(inst));
+            for (kind, desc) in descs.iter().enumerate() {
+                if off == i32::try_from(desc.offset).unwrap()
+                    && res_ty == desc.ty
+                    && f.alias_region() == desc.flags.alias_region()
+                {
+                    loads.push(Entry {
+                        block,
+                        inst,
+                        ptr: func.dfg.resolve_aliases(arg),
+                        kind: kind as u8,
+                        flags: f,
+                        can_move: f.can_move(),
+                        has_trap: f.trap_code().is_some(),
+                    });
+                    break;
+                }
+            }
+        }
+    }
+    if loads.is_empty() {
+        return;
+    }
+
+    let cfg = cranelift_codegen::flowgraph::ControlFlowGraph::with_function(func);
+    let domtree = cranelift_codegen::dominator_tree::DominatorTree::with_function(func, &cfg);
+    loads.retain(|e| domtree.is_reachable(e.block));
+    if loads.is_empty() {
+        return;
+    }
+
+    let pinned_notrap = |desc: &Load| {
+        ir::MemFlagsData::trusted()
+            .with_readonly()
+            .with_alias_region(desc.flags.alias_region())
+    };
+    let set_inst_flags = |func: &mut ir::Function, inst: ir::Inst, new_f: ir::MemFlagsData| {
+        let handle = func.dfg.mem_flags.insert(new_f).unwrap();
+        if let ir::InstructionData::Load { flags, .. } = &mut func.dfg.insts[inst] {
+            *flags = handle;
+        }
+    };
+
+    // Pass 1: Call-free dominated redundant-load elimination (never extending
+    // `(wasm_call, vmctx)` live ranges across `tail`-ABI calls, where turning
+    // one `VMFuncRef*` into two live-across-call 64-bit values would evict
+    // callee-saved GPRs and block direct `mov rdi, [ptr + 24]` into the first
+    // argument register), plus full-CFG dominated null-trap elision across
+    // calls and loops.
+    let mut kept: SmallVec<[Entry; 8]> = SmallVec::with_capacity(loads.len());
+    for mut cur in loads {
+        if let Some(prev) = kept.iter().find(|prev| {
+            prev.ptr == cur.ptr
+                && prev.kind == cur.kind
+                && (prev.block == cur.block || domtree.block_dominates(prev.block, cur.block))
+                && no_safepoint_between_insts(func, &cfg, prev.inst, cur.inst)
+        }) {
+            func.layout.remove_inst(cur.inst);
+            func.dfg.replace_with_aliases(cur.inst, prev.inst);
+            continue;
+        }
+        if cur.has_trap
+            && kept.iter().any(|prev| {
+                prev.ptr == cur.ptr
+                    && (prev.block == cur.block || domtree.block_dominates(prev.block, cur.block))
+            })
+        {
+            let new_f = pinned_notrap(&descs[usize::from(cur.kind)]);
+            set_inst_flags(func, cur.inst, new_f);
+            cur.flags = new_f;
+            cur.has_trap = false;
+        }
+        kept.push(cur);
+    }
+
+    // Pass 2: Hoist loop-invariant `VMFuncRef::type_index` (`kind == 2`) out of
+    // compact loops (`<= 32` blocks) when `ptr` is defined before the loop and
+    // guaranteed non-null at the loop preheader, while leaving `wasm_call` and
+    // `vmctx` pinned at the `call_indirect` site to preserve 1-register
+    // `VMFuncRef*` pressure across calls. Pin all surviving loads afterward so
+    // Cranelift's egraph never speculates them above fast-path guards.
+    if num_blocks <= 32
+        && kept
+            .iter()
+            .any(|e| e.kind == 2 && !func.layout.is_cold(e.block))
+    {
+        let mut loops = cranelift_codegen::loop_analysis::LoopAnalysis::new();
+        loops.compute(func, &cfg, &domtree);
+
+        let mut keys: SmallVec<[(ir::Value, u8); 8]> = SmallVec::new();
+        for e in &kept {
+            if e.kind == 2 && !func.layout.is_cold(e.block) && !keys.contains(&(e.ptr, e.kind)) {
+                keys.push((e.ptr, e.kind));
+            }
+        }
+
+        for (ptr, kind) in keys {
+            let ptr_def_block = match func.dfg.value_def(ptr) {
+                ir::ValueDef::Result(def_inst, _) => func.layout.inst_block(def_inst),
+                ir::ValueDef::Param(def_block, _) => Some(def_block),
+                ir::ValueDef::Union(_, _) => None,
+            };
+            let Some(ptr_def_block) = ptr_def_block else {
+                continue;
+            };
+            let group: SmallVec<[Entry; 4]> = kept
+                .iter()
+                .copied()
+                .filter(|e| e.ptr == ptr && e.kind == kind && !func.layout.is_cold(e.block))
+                .collect();
+            if group.is_empty() {
+                continue;
+            }
+            let statically_non_null = group.iter().any(|e| e.can_move);
+            let mut common = group[0].block;
+            for e in &group[1..] {
+                while !domtree.block_dominates(common, e.block) {
+                    common = domtree
+                        .idom(common)
+                        .expect("reachable blocks have a common dominator");
+                }
+            }
+            if !domtree.block_dominates(ptr_def_block, common) {
+                continue;
+            }
+            let mut hoisted_from_loop = false;
+            while let Some(lp) = loops.innermost_loop(common) {
+                let Some(parent) = domtree.idom(loops.loop_header(lp)) else {
+                    break;
+                };
+                if !domtree.block_dominates(ptr_def_block, parent) {
+                    break;
+                }
+                let non_null_at_parent = statically_non_null
+                    || kept
+                        .iter()
+                        .any(|e| e.ptr == ptr && domtree.block_dominates(e.block, parent));
+                if !non_null_at_parent {
+                    break;
+                }
+                common = parent;
+                hoisted_from_loop = true;
+            }
+            if !hoisted_from_loop {
+                continue;
+            }
+            let Some(anchor) = group
+                .iter()
+                .find(|e| e.block == common)
+                .map(|e| e.inst)
+                .or_else(|| func.layout.last_inst(common))
+            else {
+                continue;
+            };
+            let srcloc = func.srcloc(anchor);
+            let mut cursor = FuncCursor::new(func).at_inst(anchor);
+            cursor.set_srcloc(srcloc);
+            let mut desc = descs[usize::from(kind)];
+            desc.flags = pinned_notrap(&desc);
+            let value = desc.emit(&mut cursor, ptr);
+            let replacement = cursor.func.dfg.value_def(value).unwrap_inst();
+            kept.retain(|e| {
+                if e.ptr == ptr && e.kind == kind && domtree.block_dominates(common, e.block) {
+                    cursor.func.layout.remove_inst(e.inst);
+                    cursor.func.dfg.replace_with_aliases(e.inst, replacement);
+                    false
+                } else {
+                    true
+                }
+            });
+            kept.push(Entry {
+                block: common,
+                inst: replacement,
+                ptr,
+                kind,
+                flags: desc.flags,
+                can_move: false,
+                has_trap: false,
+            });
+        }
+    }
+
+    for e in &kept {
+        if e.can_move {
+            let new_f = pinned_notrap(&descs[usize::from(e.kind)]);
+            set_inst_flags(func, e.inst, new_f);
+        }
+    }
+}
+
+fn dedup_table_def_loads_across_non_collecting(
+    ptr_size: u8,
+    func: &mut ir::Function,
+    slots: &[ crate::func_environ::DynamicTableSlot ],
+    non_collecting_calls: &[ir::Inst],
+) {
+    use crate::func_environ::DynamicTableSlot;
+
+    if func.layout.blocks().count() > 24 {
+        return;
+    }
+    let Some(vmctx) = func.special_param(ir::ArgumentPurpose::VMContext) else {
+        return;
+    };
+    let mut alias_regions = crate::alias_region::AliasRegions::new(ptr_size);
+    let base_desc = alias_regions.vm_table_definition().base().to_deferred_load(func);
+    let elems_desc = alias_regions
+        .vm_table_definition()
+        .current_elements()
+        .to_deferred_load(func);
+    let from_desc = alias_regions.vm_table_import().from().to_deferred_load(func);
+
+    let base_rel = i32::try_from(base_desc.offset).unwrap();
+    let elems_rel = i32::try_from(elems_desc.offset).unwrap();
+    let from_rel = i32::try_from(from_desc.offset).unwrap();
+
+    #[derive(Clone, Copy)]
+    struct TableLoad {
+        block: ir::Block,
+        inst: ir::Inst,
+        key: (u8, u32, u8), // (0=defined/1=imported, table_slot_off, 0=base/1=elems)
+        ty: ir::Type,
+    }
+
+    let match_imported_from = |arg: ir::Value| -> Option<u32> {
+        let def_inst = func.dfg.value_def(arg).inst()?;
+        let ir::InstructionData::Load {
+            opcode: ir::Opcode::Load,
+            arg: base_arg,
+            offset,
+            flags,
+        } = func.dfg.insts[def_inst]
+        else {
+            return None;
+        };
+        if func.dfg.resolve_aliases(base_arg) != vmctx {
+            return None;
+        }
+        let f = func.dfg.mem_flags[flags];
+        if f.alias_region() != from_desc.flags.alias_region() {
+            return None;
+        }
+        let off = i32::from(offset);
+        slots.iter().find_map(|slot| match *slot {
+            DynamicTableSlot::Imported(import_off)
+                if off == i32::try_from(import_off).unwrap() + from_rel =>
+            {
+                Some(import_off)
+            }
+            _ => None,
+        })
+    };
+
+    let mut candidates: SmallVec<[TableLoad; 8]> = SmallVec::new();
+    for block in func.layout.blocks() {
+        for inst in func.layout.block_insts(block) {
+            let ir::InstructionData::Load {
+                opcode: ir::Opcode::Load,
+                arg,
+                offset,
+                flags,
+            } = func.dfg.insts[inst]
+            else {
+                continue;
+            };
+            let f = func.dfg.mem_flags[flags];
+            if f.readonly() {
+                continue;
+            }
+            let region = f.alias_region();
+            let field_kind = if region == base_desc.flags.alias_region() {
+                0u8
+            } else if region == elems_desc.flags.alias_region() {
+                1u8
+            } else {
+                continue;
+            };
+            let rel_expected = if field_kind == 0 { base_rel } else { elems_rel };
+            let off = i32::from(offset);
+            let resolved_arg = func.dfg.resolve_aliases(arg);
+            let ty = func.dfg.value_type(func.dfg.first_result(inst));
+            if resolved_arg == vmctx {
+                if let Some(vmctx_off) = slots.iter().find_map(|slot| match *slot {
+                    DynamicTableSlot::Defined(vmctx_off)
+                        if off == i32::try_from(vmctx_off).unwrap() + rel_expected =>
+                    {
+                        Some(vmctx_off)
+                    }
+                    _ => None,
+                }) {
+                    candidates.push(TableLoad {
+                        block,
+                        inst,
+                        key: (0, vmctx_off, field_kind),
+                        ty,
+                    });
+                }
+            } else if off == rel_expected
+                && let Some(import_off) = match_imported_from(resolved_arg)
+            {
+                candidates.push(TableLoad {
+                    block,
+                    inst,
+                    key: (1, import_off, field_kind),
+                    ty,
+                });
+            }
+        }
+    }
+    if candidates.len() < 2 {
+        return;
+    }
+
+    let cfg = cranelift_codegen::flowgraph::ControlFlowGraph::with_function(func);
+    let domtree = cranelift_codegen::dominator_tree::DominatorTree::with_function(func, &cfg);
+    candidates.retain(|c| domtree.is_reachable(c.block));
+    if candidates.len() < 2 {
+        return;
+    }
+
+    let mut kept: SmallVec<[TableLoad; 8]> = SmallVec::with_capacity(candidates.len());
+    for cur in candidates {
+        let found_prev = kept
+            .iter()
+            .rev()
+            .find(|prev| {
+                prev.key == cur.key
+                    && prev.ty == cur.ty
+                    && (prev.block == cur.block || domtree.block_dominates(prev.block, cur.block))
+                    && no_barrier_between_insts(func, &cfg, prev.inst, cur.inst, |inst| {
+                        let opcode = func.dfg.insts[inst].opcode();
+                        (opcode.is_call() && !non_collecting_calls.contains(&inst))
+                            || opcode == ir::Opcode::StackSwitch
+                    })
+            })
+            .copied();
+        if let Some(prev) = found_prev {
+            func.layout.remove_inst(cur.inst);
+            func.dfg.replace_with_aliases(cur.inst, prev.inst);
+            continue;
+        }
+        kept.push(cur);
     }
 }
 
@@ -4299,6 +4756,19 @@ fn no_safepoint_between_insts(
     start_inst: ir::Inst,
     end_inst: ir::Inst,
 ) -> bool {
+    no_barrier_between_insts(func, cfg, start_inst, end_inst, |inst| {
+        let opcode = func.dfg.insts[inst].opcode();
+        opcode.is_call() || opcode == ir::Opcode::StackSwitch
+    })
+}
+
+fn no_barrier_between_insts(
+    func: &ir::Function,
+    cfg: &cranelift_codegen::flowgraph::ControlFlowGraph,
+    start_inst: ir::Inst,
+    end_inst: ir::Inst,
+    is_barrier: impl Fn(ir::Inst) -> bool,
+) -> bool {
     const MAX_BLOCKS: usize = 64;
     if start_inst == end_inst {
         return false;
@@ -4309,17 +4779,13 @@ fn no_safepoint_between_insts(
     let Some(end_block) = func.layout.inst_block(end_inst) else {
         return false;
     };
-    let is_safepoint = |inst: ir::Inst| {
-        let opcode = func.dfg.insts[inst].opcode();
-        opcode.is_call() || opcode == ir::Opcode::StackSwitch
-    };
     if start_block == end_block {
         let mut seen_start = false;
         for inst in func.layout.block_insts(start_block) {
             if inst == end_inst {
                 return seen_start;
             }
-            if seen_start && is_safepoint(inst) {
+            if seen_start && is_barrier(inst) {
                 return false;
             }
             if inst == start_inst {
@@ -4330,7 +4796,7 @@ fn no_safepoint_between_insts(
     }
     let mut after_start = false;
     for inst in func.layout.block_insts(start_block) {
-        if after_start && is_safepoint(inst) {
+        if after_start && is_barrier(inst) {
             return false;
         }
         if inst == start_inst {
@@ -4344,7 +4810,7 @@ fn no_safepoint_between_insts(
         func.layout
             .block_insts(block)
             .take_while(|&inst| Some(inst) != stop)
-            .all(|inst| !is_safepoint(inst))
+            .all(|inst| !is_barrier(inst))
     };
     let mut seen = std::collections::HashSet::new();
     let mut stack: Vec<ir::Block> = cfg.pred_iter(end_block).map(|p| p.block).collect();
@@ -5592,6 +6058,7 @@ impl FuncEnvironment<'_> {
         }
 
         let diff_tys_block = builder.create_block();
+        builder.set_cold_block(diff_tys_block);
         let continue_block = builder.create_block();
 
         builder.ins().brif(

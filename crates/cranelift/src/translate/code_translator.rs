@@ -72,7 +72,7 @@
 //!     ("Relax verification to allow I8X16 to act as a default vector type")
 
 use crate::bounds_checks::{BoundsCheck, bounds_check_and_compute_addr};
-use crate::func_environ::{Extension, FuncEnvironment};
+use crate::func_environ::{CalleeNullability, Extension, FuncEnvironment};
 use crate::translate::TargetEnvironment;
 use crate::translate::cast_facts::{FrameKind, Known, Scope};
 use crate::translate::environ::StructFieldsVec;
@@ -1018,12 +1018,26 @@ pub fn translate_operator(
             let sigref = environ.get_or_create_sig_ref(builder.func, type_index);
             let num_args = environ.num_params_for_function_type(type_index);
             let callee = environ.stacks.pop1();
+            let nullability = match operand_types.last() {
+                Some(WasmValType::Ref(r)) if !r.nullable => CalleeNullability::StaticallyNonNull,
+                _ if environ.stacks.cast_facts.non_null(callee, None) => {
+                    CalleeNullability::NonNullAtSite
+                }
+                _ => CalleeNullability::Nullable,
+            };
 
             // Bitcast any vector arguments to their default type, I8X16, before calling.
             let mut args = environ.stacks.peekn(num_args).to_vec();
             bitcast_wasm_params(environ, sigref, &mut args, builder);
 
-            environ.translate_return_call_ref(builder, srcloc, sigref, callee, &args)?;
+            environ.translate_return_call_ref(
+                builder,
+                srcloc,
+                sigref,
+                callee,
+                nullability,
+                &args,
+            )?;
 
             environ.stacks.popn(num_args);
             environ.stacks.reachable = false;
@@ -2912,13 +2926,26 @@ pub fn translate_operator(
             let sigref = environ.get_or_create_sig_ref(builder.func, type_index);
             let num_args = environ.num_params_for_function_type(type_index);
             let callee = environ.stacks.pop1();
+            let nullability = match operand_types.last() {
+                Some(WasmValType::Ref(r)) if !r.nullable => CalleeNullability::StaticallyNonNull,
+                _ if environ.stacks.cast_facts.non_null(callee, None) => {
+                    CalleeNullability::NonNullAtSite
+                }
+                _ => CalleeNullability::Nullable,
+            };
 
             // Bitcast any vector arguments to their default type, I8X16, before calling.
             let mut args = environ.stacks.peekn(num_args).to_vec();
             bitcast_wasm_params(environ, sigref, &mut args, builder);
 
-            let inst_results =
-                environ.translate_call_ref(builder, environ.next_srcloc, sigref, callee, &args)?;
+            let inst_results = environ.translate_call_ref(
+                builder,
+                environ.next_srcloc,
+                sigref,
+                callee,
+                nullability,
+                &args,
+            )?;
 
             debug_assert_eq!(
                 inst_results.len(),

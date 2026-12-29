@@ -1708,13 +1708,20 @@ impl InliningCompiler for Compiler {
             }
         }
         #[cfg(feature = "gc")]
-        if needs_gc_heap && inlined_any {
-            crate::func_environ::gc::post_inline_gc_optimize(
-                &self.tunables,
-                self.isa.pointer_bytes(),
-                self.isa.pointer_type(),
-                &mut cx.codegen_context.func,
-            );
+        if inlined_any {
+            if needs_gc_heap {
+                crate::func_environ::gc::post_inline_gc_optimize(
+                    &self.tunables,
+                    self.isa.pointer_bytes(),
+                    self.isa.pointer_type(),
+                    &mut cx.codegen_context.func,
+                );
+            } else {
+                crate::func_environ::gc::post_inline_call_optimize(
+                    self.isa.pointer_bytes(),
+                    &mut cx.codegen_context.func,
+                );
+            }
         }
         return Ok(());
 

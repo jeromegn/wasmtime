@@ -249,6 +249,18 @@ define_tunables! {
     }
 }
 
+#[inline]
+fn default_table_lazy_init() -> bool {
+    #[cfg(any(feature = "std", test))]
+    {
+        static LAZY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        return *LAZY
+            .get_or_init(|| std::env::var("OFFSCRIPT_TABLE_LAZY_INIT").as_deref() == Ok("1"));
+    }
+    #[cfg(not(any(feature = "std", test)))]
+    false
+}
+
 impl Tunables {
     /// Returns a `Tunables` configuration assumed for running code on the host.
     pub fn default_host() -> Self {
@@ -309,7 +321,7 @@ impl Tunables {
             offscript_non_collecting_max_live: 8,
             memory_may_move: true,
             guard_before_linear_memory: true,
-            table_lazy_init: true,
+            table_lazy_init: default_table_lazy_init(),
             generate_address_map: true,
             debug_adapter_modules: false,
             relaxed_simd_deterministic: false,
