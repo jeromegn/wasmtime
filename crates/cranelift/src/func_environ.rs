@@ -3716,6 +3716,28 @@ impl FuncEnvironment<'_> {
         gc::translate_ref_test(self, builder, test_ty, gc_ref, gc_ref_ty)
     }
 
+    /// Representation bits proven when a `ref.test` / `br_on_cast` against
+    /// `test_ty` fails.
+    pub(crate) fn failed_test_bits(&self, test_ty: WasmRefType) -> u8 {
+        let (non_i31, non_smi) = match test_ty.heap_type {
+            WasmHeapType::I31 => (true, false),
+            WasmHeapType::Eq => (true, true),
+            WasmHeapType::Struct => (false, true),
+            WasmHeapType::ConcreteStruct(ty)
+                if wasmtime_environ::offscript_small_integers()
+                    && wasmtime_environ::offscript_is_number_type(
+                        &self.types[ty.unwrap_module_type_index()],
+                    ) =>
+            {
+                (false, true)
+            }
+            _ => (false, false),
+        };
+        self.stacks
+            .cast_facts
+            .failed_bits(test_ty.nullable, non_i31, non_smi)
+    }
+
     pub fn translate_ref_null(
         &mut self,
         mut pos: cranelift_codegen::cursor::FuncCursor,
@@ -3742,7 +3764,11 @@ impl FuncEnvironment<'_> {
     ) -> WasmResult<ir::Value> {
         // If we know the type is not nullable, then we don't actually need to
         // check for null.
-        if !ty.nullable {
+        let resolved = pos.func.dfg.resolve_aliases(value);
+        if !ty.nullable
+            || (self.stacks.cast_facts.fast_enabled()
+                && self.stacks.cast_facts.non_null(resolved, None))
+        {
             return Ok(pos.ins().iconst(ir::types::I32, 0));
         }
 

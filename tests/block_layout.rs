@@ -2986,3 +2986,380 @@ mod wave9a_fast_indirect_calls {
         Ok(())
     }
 }
+
+mod wave10d_chained_casts_and_cse {
+    use super::*;
+
+    fn gc_cfg(collector: Collector) -> Config {
+        let mut cfg = Config::new();
+        cfg.wasm_gc(true)
+            .wasm_function_references(true)
+            .wasm_tail_call(true)
+            .wasm_exceptions(true)
+            .collector(collector)
+            .gc_heap_reservation(4 << 30)
+            .gc_heap_guard_size(2 << 30)
+            .cranelift_debug_verifier(true);
+        cfg
+    }
+
+    const CHAINED_CASTS_WAT: &str = r#"(module
+        (type $num (struct (field f64)))
+        (type $s_static (struct (field i32) (field i32)))
+        (type $s_dyn (struct (field i32) (field (mut i32)) (field (mut anyref))))
+        (rec
+            (type $base (sub (struct (field i32) (field i32))))
+            (type $mid (sub $base (struct (field i32) (field i32) (field i32))))
+            (type $leaf (sub final $mid (struct (field i32) (field i32) (field i32) (field i32)))))
+        (type $arr (array (mut anyref)))
+
+        (import "" "churn" (func $churn (param i32)))
+
+        ;; Allocate garbage + call host `churn` to force moving GC relocation.
+        (func $force_gc (param $step i32)
+            (local $j i32)
+            (local $sink anyref)
+            (block $done
+                (loop $l
+                    (br_if $done (i32.ge_u (local.get $j) (i32.const 8)))
+                    (local.set $sink
+                        (struct.new $s_dyn
+                            (local.get $j)
+                            (local.get $step)
+                            (array.new_fixed $arr 2 (ref.i31 (local.get $j)) (ref.i31 (local.get $step)))))
+                    (local.set $j (i32.add (local.get $j) (i32.const 1)))
+                    (br $l)))
+            (call $churn (local.get $step)))
+
+        ;; 9-way `br_on_cast` chain on the SAME `anyref` SSA value `$x`,
+        ;; reading multiple struct/array fields (`obj_ptr` CSE), triggering
+        ;; a moving-GC safepoint (`$force_gc`), and then re-testing `$x`
+        ;; (`header_type_id` invariant across safepoints!) and reading `$x`'s
+        ;; relocated fields (`obj_ptr` MUST NOT be reused stale across `$force_gc`!).
+        (func $classify_br_chain (param $x anyref) (param $step i32) (result i32)
+            (local $s1 (ref $s_static))
+            (local $s2 (ref $s_dyn))
+            (local $n (ref $num))
+            (local $lf (ref $leaf))
+            (local $md (ref $mid))
+            (local $bs (ref $base))
+            (local $ar (ref $arr))
+            (local $pre i32)
+            (local $post i32)
+
+            (block $on_null
+                (drop (br_on_null $on_null (local.get $x)))
+                (block $on_arr (result (ref $arr))
+                (block $on_base (result (ref $base))
+                (block $on_mid (result (ref $mid))
+                (block $on_leaf (result (ref $leaf))
+                (block $on_num (result (ref $num))
+                (block $on_dyn (result (ref $s_dyn))
+                (block $on_stat (result (ref $s_static))
+                (block $on_i31 (result (ref i31))
+                    (local.get $x)
+                    (br_on_cast $on_i31 anyref (ref i31))
+                    (br_on_cast $on_stat anyref (ref $s_static))
+                    (br_on_cast $on_dyn anyref (ref $s_dyn))
+                    (br_on_cast $on_num anyref (ref $num))
+                    (br_on_cast $on_leaf anyref (ref $leaf))
+                    (br_on_cast $on_mid anyref (ref $mid))
+                    (br_on_cast $on_base anyref (ref $base))
+                    (br_on_cast $on_arr anyref (ref $arr))
+                    ;; Fallthrough: non-null, non-i31, non-matching (e.g. converted externref!).
+                    ;; Verify `header_type_id` (`u32::MAX`) still rejects final, non-final, and abstract tests!
+                    drop
+                    (call $force_gc (local.get $step))
+                    (if (ref.test (ref $base) (local.get $x)) (then unreachable))
+                    (if (ref.test (ref $s_static) (local.get $x)) (then unreachable))
+                    (if (ref.test (ref eq) (local.get $x)) (then unreachable))
+                    (return (i32.const 9000)))
+                ;; $on_i31
+                i31.get_s (i32.const 1000) i32.add return)
+                ;; $on_stat
+                (local.set $s1)
+                (local.set $pre
+                    (i32.add (struct.get $s_static 0 (local.get $s1))
+                             (struct.get $s_static 1 (local.get $s1))))
+                (call $force_gc (local.get $step))
+                (if (i32.eqz (ref.test (ref $s_static) (local.get $x))) (then unreachable))
+                (if (ref.test (ref $s_dyn) (local.get $x)) (then unreachable))
+                (return (i32.add (i32.const 2000)
+                    (i32.add (local.get $pre) (struct.get $s_static 1 (local.get $s1))))))
+                ;; $on_dyn
+                (local.set $s2)
+                (local.set $pre
+                    (i32.add (struct.get $s_dyn 0 (local.get $s2))
+                             (struct.get $s_dyn 1 (local.get $s2))))
+                (struct.set $s_dyn 1 (local.get $s2)
+                    (i32.add (struct.get $s_dyn 1 (local.get $s2)) (i32.const 5)))
+                (call $force_gc (local.get $step))
+                (if (i32.eqz (ref.test (ref $s_dyn) (local.get $x))) (then unreachable))
+                (if (ref.test (ref $num) (local.get $x)) (then unreachable))
+                (local.set $post (struct.get $s_dyn 1 (local.get $s2)))
+                (return (i32.add (i32.const 3000) (i32.add (local.get $pre) (local.get $post)))))
+                ;; $on_num
+                (local.set $n)
+                (local.set $pre (i32.trunc_sat_f64_s (struct.get $num 0 (local.get $n))))
+                (call $force_gc (local.get $step))
+                (if (i32.eqz (ref.test (ref $num) (local.get $x))) (then unreachable))
+                (if (ref.test (ref $arr) (local.get $x)) (then unreachable))
+                (return (i32.add (i32.const 4000)
+                    (i32.add (local.get $pre)
+                             (i32.trunc_sat_f64_s (struct.get $num 0 (local.get $n)))))))
+                ;; $on_leaf
+                (local.set $lf)
+                (local.set $pre
+                    (i32.add
+                        (i32.add (struct.get $leaf 0 (local.get $lf)) (struct.get $leaf 1 (local.get $lf)))
+                        (i32.add (struct.get $leaf 2 (local.get $lf)) (struct.get $leaf 3 (local.get $lf)))))
+                (call $force_gc (local.get $step))
+                ;; $leaf <: $mid <: $base must ALL succeed from cached `header_type_id`!
+                (if (i32.eqz (ref.test (ref $leaf) (local.get $x))) (then unreachable))
+                (if (i32.eqz (ref.test (ref $mid) (local.get $x))) (then unreachable))
+                (if (i32.eqz (ref.test (ref $base) (local.get $x))) (then unreachable))
+                (return (i32.add (i32.const 5000)
+                    (i32.add (local.get $pre) (struct.get $leaf 3 (local.get $lf))))))
+                ;; $on_mid (failed $leaf -> negative fact not-$leaf!)
+                (local.set $md)
+                (local.set $pre
+                    (i32.add (struct.get $mid 0 (local.get $md))
+                             (i32.add (struct.get $mid 1 (local.get $md))
+                                      (struct.get $mid 2 (local.get $md)))))
+                (call $force_gc (local.get $step))
+                (if (ref.test (ref $leaf) (local.get $x)) (then unreachable))
+                (if (i32.eqz (ref.test (ref $mid) (local.get $x))) (then unreachable))
+                (if (i32.eqz (ref.test (ref $base) (local.get $x))) (then unreachable))
+                (return (i32.add (i32.const 6000)
+                    (i32.add (local.get $pre) (struct.get $mid 2 (local.get $md))))))
+                ;; $on_base (failed $leaf & $mid!)
+                (local.set $bs)
+                (local.set $pre
+                    (i32.add (struct.get $base 0 (local.get $bs))
+                             (struct.get $base 1 (local.get $bs))))
+                (call $force_gc (local.get $step))
+                (if (ref.test (ref $mid) (local.get $x)) (then unreachable))
+                (if (i32.eqz (ref.test (ref $base) (local.get $x))) (then unreachable))
+                (return (i32.add (i32.const 7000)
+                    (i32.add (local.get $pre) (struct.get $base 1 (local.get $bs))))))
+                ;; $on_arr
+                (local.set $ar)
+                (local.set $pre
+                    (i32.add
+                        (array.len (local.get $ar))
+                        (i32.add
+                            (i31.get_s (ref.cast (ref i31) (array.get $arr (local.get $ar) (i32.const 0))))
+                            (i31.get_s (ref.cast (ref i31) (array.get $arr (local.get $ar) (i32.const 1)))))))
+                (array.set $arr (local.get $ar) (i32.const 1)
+                    (ref.i31 (i32.add
+                        (i31.get_s (ref.cast (ref i31) (array.get $arr (local.get $ar) (i32.const 1))))
+                        (i32.const 3))))
+                (call $force_gc (local.get $step))
+                (if (i32.eqz (ref.test (ref $arr) (local.get $x))) (then unreachable))
+                (local.set $post
+                    (i31.get_s (ref.cast (ref i31) (array.get $arr (local.get $ar) (i32.const 1)))))
+                (return (i32.add (i32.const 8000) (i32.add (local.get $pre) (local.get $post)))))
+            ;; $on_null
+            (if (i32.eqz (ref.test (ref null $s_static) (local.get $x))) (then unreachable))
+            (if (i32.eqz (ref.test (ref null i31) (local.get $x))) (then unreachable))
+            (if (ref.test (ref $s_static) (local.get $x)) (then unreachable))
+            (i32.const 500))
+
+        ;; Chained `if (ref.test ...)` + abstract kind CSE (`eq` -> `struct` -> `array`)
+        ;; + nullable `ref.test` on `anyref`.
+        (func $classify_if_chain (param $x anyref) (result i32)
+            (if (ref.is_null (local.get $x))
+                (then
+                    (if (i32.eqz (ref.test (ref null array) (local.get $x))) (then unreachable))
+                    (return (i32.const 11))))
+            ;; `$x` is now proven `FACT_NON_NULL` via `ref.is_null` else/fallthrough!
+            (if (ref.is_null (local.get $x)) (then unreachable))
+            (if (i32.eqz (ref.test (ref eq) (local.get $x)))
+                (then
+                    ;; Failed `eq`: proven `FACT_NON_I31 | FACT_NON_SMI` AND cached `header_kind`!
+                    (if (ref.test (ref struct) (local.get $x)) (then unreachable))
+                    (if (ref.test (ref array) (local.get $x)) (then unreachable))
+                    (if (ref.test (ref i31) (local.get $x)) (then unreachable))
+                    (return (i32.const 99))))
+            ;; Passed `eq` (`header_kind` cached!): check `array`, `struct`, `i31`.
+            (if (ref.test (ref array) (local.get $x))
+                (then (return (i32.add (i32.const 80) (array.len (ref.cast (ref $arr) (local.get $x)))))))
+            (if (ref.test (ref struct) (local.get $x))
+                (then
+                    (if (ref.test (ref $num) (local.get $x))
+                        (then (return (i32.add (i32.const 40)
+                            (i32.trunc_sat_f64_s (struct.get $num 0 (ref.cast (ref $num) (local.get $x))))))))
+                    (if (ref.test (ref $s_static) (local.get $x))
+                        (then (return (i32.add (i32.const 20)
+                            (struct.get $s_static 0 (ref.cast (ref $s_static) (local.get $x)))))))
+                    (return (i32.const 30))))
+            (i32.add (i32.const 10) (i31.get_s (ref.cast (ref i31) (local.get $x)))))
+
+        (func (export "stress_all") (param $ext externref) (param $rounds i32) (result i32)
+            (local $i i32)
+            (local $sum i32)
+            (local $v anyref)
+            (local $kind i32)
+            (block $done
+                (loop $l
+                    (br_if $done (i32.ge_u (local.get $i) (local.get $rounds)))
+                    (local.set $kind (i32.rem_u (local.get $i) (i32.const 11)))
+                    (local.set $v
+                        (if (result anyref) (i32.eq (local.get $kind) (i32.const 0))
+                            (then (ref.null any))
+                        (else (if (result anyref) (i32.eq (local.get $kind) (i32.const 1))
+                            (then (ref.i31 (i32.const 7)))
+                        (else (if (result anyref) (i32.eq (local.get $kind) (i32.const 2))
+                            (then (struct.new $s_static (i32.const 3) (i32.const 4)))
+                        (else (if (result anyref) (i32.eq (local.get $kind) (i32.const 3))
+                            (then (struct.new $s_dyn (i32.const 2) (i32.const 6) (ref.null any)))
+                        (else (if (result anyref) (i32.eq (local.get $kind) (i32.const 4))
+                            ;; Immediate SMI Number
+                            (then (struct.new $num (f64.const 12.0)))
+                        (else (if (result anyref) (i32.eq (local.get $kind) (i32.const 5))
+                            ;; Heap-boxed fractional Number
+                            (then (struct.new $num (f64.const 15.75)))
+                        (else (if (result anyref) (i32.eq (local.get $kind) (i32.const 6))
+                            (then (struct.new $leaf (i32.const 1) (i32.const 2) (i32.const 3) (i32.const 4)))
+                        (else (if (result anyref) (i32.eq (local.get $kind) (i32.const 7))
+                            (then (struct.new $mid (i32.const 2) (i32.const 3) (i32.const 5)))
+                        (else (if (result anyref) (i32.eq (local.get $kind) (i32.const 8))
+                            (then (struct.new $base (i32.const 4) (i32.const 9)))
+                        (else (if (result anyref) (i32.eq (local.get $kind) (i32.const 9))
+                            (then (array.new_fixed $arr 2 (ref.i31 (i32.const 5)) (ref.i31 (i32.const 8))))
+                        (else
+                            (any.convert_extern (local.get $ext)))))))))))))))))))))))
+                    (local.set $sum
+                        (i32.add (local.get $sum)
+                            (i32.add
+                                (call $classify_br_chain (local.get $v) (local.get $i))
+                                (call $classify_if_chain (local.get $v)))))
+                    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                    (br $l)))
+            (local.get $sum))
+
+        (func (export "bad_cast_after_negative") (param $mode i32) (result i32)
+            (local $x anyref)
+            (local.set $x
+                (if (result anyref) (local.get $mode)
+                    (then (struct.new $s_static (i32.const 1) (i32.const 2)))
+                    (else (ref.null any))))
+            (if (ref.test (ref $s_static) (local.get $x))
+                (then
+                    ;; `$x` is `$s_static`, disjoint from `$s_dyn` (`Known::Never`):
+                    ;; `ref.cast (ref $s_dyn)` MUST trap with `CastFailure`!
+                    (return (struct.get $s_dyn 0 (ref.cast (ref $s_dyn) (local.get $x))))))
+            ;; `$x` is `null`: `ref.cast (ref $s_static)` MUST trap with `CastFailure`!
+            (struct.get $s_static 0 (ref.cast (ref $s_static) (local.get $x))))
+    )"#;
+
+    fn expected_for_kind(kind: i32) -> i32 {
+        match kind {
+            0 => 500 + 11,
+            1 => (1000 + 7) + (10 + 7),
+            2 => (2000 + (3 + 4) + 4) + (20 + 3),
+            3 => (3000 + (2 + 6) + 11) + 30,
+            4 => (4000 + 12 + 12) + (40 + 12),
+            5 => (4000 + 15 + 15) + (40 + 15),
+            6 => (5000 + (1 + 2 + 3 + 4) + 4) + 30,
+            7 => (6000 + (2 + 3 + 5) + 5) + 30,
+            8 => (7000 + (4 + 9) + 9) + 30,
+            9 => (8000 + (2 + 5 + 8) + 11) + (80 + 2),
+            10 => 9000 + 99,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn chained_br_on_cast_header_cse_and_obj_ptr_across_moving_gc() -> Result<()> {
+        for collector in [
+            Collector::Generational,
+            Collector::Copying,
+            Collector::MarkCompact,
+        ] {
+            for signals in [true, false] {
+                let mut cfg = gc_cfg(collector);
+                cfg.gc_heap_initial_size(0)
+                    .signals_based_traps(signals)
+                    .compiler_inlining(Inlining::Yes);
+                let engine = Engine::new(&cfg)?;
+                let module = Module::new(&engine, CHAINED_CASTS_WAT)?;
+                let mut store = Store::new(&engine, ());
+                let mut linker = Linker::new(&engine);
+                linker.func_wrap("", "churn", |mut caller: Caller<'_, ()>, step: i32| {
+                    if step & 3 == 0 {
+                        caller.gc(None)?;
+                    }
+                    Ok(())
+                })?;
+                let inst = linker.instantiate(&mut store, &module)?;
+                let ext = ExternRef::new(&mut store, 999_u32)?;
+                let stress = inst.get_typed_func::<(Option<Rooted<ExternRef>>, i32), i32>(
+                    &mut store,
+                    "stress_all",
+                )?;
+                let rounds = 66;
+                let expected: i32 = (0..rounds).map(|i| expected_for_kind(i % 11)).sum();
+                assert_eq!(
+                    stress.call(&mut store, (Some(ext), rounds))?,
+                    expected,
+                    "collector={collector:?}, signals={signals}"
+                );
+
+                let bad_cast =
+                    inst.get_typed_func::<i32, i32>(&mut store, "bad_cast_after_negative")?;
+                for mode in [0, 1] {
+                    let err = bad_cast.call(&mut store, mode).unwrap_err();
+                    assert_eq!(
+                        err.downcast::<Trap>()?,
+                        Trap::CastFailure,
+                        "mode={mode}, collector={collector:?}, signals={signals}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn block_templates_replay_matches_with_wave10d_chained_casts() -> Result<()> {
+        let mut cfg = gc_cfg(Collector::Generational);
+        cfg.compiler_inlining(Inlining::Yes);
+        let engine = Engine::new(&cfg)?;
+        let trainer = OffscriptTrainer::for_precompilation(&engine)?;
+        let wasm = wat::parse_str(CHAINED_CASTS_WAT)?;
+
+        let (measured, recording) = trainer.compile(&wasm, 8 << 20)?;
+        {
+            let mut store = Store::new(measured.engine(), ());
+            let mut linker = Linker::new(measured.engine());
+            linker.func_wrap("", "churn", |mut caller: Caller<'_, ()>, step: i32| {
+                if step == 5 {
+                    caller.gc(None)?;
+                }
+                Ok(())
+            })?;
+            let inst = linker.instantiate(&mut store, &measured)?;
+            let ext = ExternRef::new(&mut store, 42_u32)?;
+            let stress = inst.get_typed_func::<(Option<Rooted<ExternRef>>, i32), i32>(
+                &mut store,
+                "stress_all",
+            )?;
+            let rounds = 33;
+            let expected: i32 = (0..rounds).map(|i| expected_for_kind(i % 11)).sum();
+            assert_eq!(stress.call(&mut store, (Some(ext), rounds))?, expected);
+        }
+
+        let expected = CodeBuilder::new(&engine)
+            .wasm_binary(&wasm, None)?
+            .offscript_block_layout(&measured)?
+            .compile_module_serialized()?;
+        let recording = recording.expect("module should fit in template budget");
+        let bytes = recording.precompile_layout(measured)?;
+        assert_eq!(
+            bytes, expected,
+            "template replay must match fresh layout compilation byte-for-byte"
+        );
+        Ok(())
+    }
+}

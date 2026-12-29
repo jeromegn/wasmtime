@@ -1129,11 +1129,14 @@ pub fn translate_struct_get(
 
     let field_index = usize::try_from(field_index).unwrap();
     let interned_type_index = func_env.module.types[struct_type_index].unwrap_module_type_index();
+    let struct_ref_canon = builder.func.dfg.resolve_aliases(struct_ref);
 
     // Offscript: an immediate Number's value is its payload, not a field
     // in the heap (`wasmtime_environ::offscript_small_integers`).
     if wasmtime_environ::offscript_small_integers()
         && wasmtime_environ::offscript_is_number_type(&func_env.types[interned_type_index])
+        && !(func_env.stacks.cast_facts.fast_enabled()
+            && func_env.stacks.cast_facts.non_smi(struct_ref_canon))
     {
         let immediate_block = builder.create_block();
         let boxed_block = builder.create_block();
@@ -1197,7 +1200,7 @@ pub fn translate_struct_get(
     let field_size = wasmtime_environ::byte_size_of_wasm_ty_in_gc_heap(&field_ty.element_type);
     assert!(field_offset + field_size <= struct_size);
 
-    let field_addr = func_env.prepare_gc_ref_access(
+    let field_addr = func_env.prepare_gc_ref_access_with_dom(
         builder,
         struct_ref,
         BoundsCheck::StaticObjectField {
@@ -1205,6 +1208,7 @@ pub fn translate_struct_get(
             access_size: u8::try_from(field_size).unwrap(),
             object_size: struct_size,
         },
+        true,
     );
 
     let result = read_field_at_addr(
@@ -1250,7 +1254,7 @@ pub fn translate_struct_set(
     let field_size = wasmtime_environ::byte_size_of_wasm_ty_in_gc_heap(&field_ty.element_type);
     assert!(field_offset + field_size <= struct_size);
 
-    let field_addr = func_env.prepare_gc_ref_access(
+    let field_addr = func_env.prepare_gc_ref_access_with_dom(
         builder,
         struct_ref,
         BoundsCheck::StaticObjectField {
@@ -1258,6 +1262,7 @@ pub fn translate_struct_set(
             access_size: u8::try_from(field_size).unwrap(),
             object_size: struct_size,
         },
+        true,
     );
 
     write_field_of(
@@ -1322,7 +1327,7 @@ pub fn translate_exn_unbox(
     for (field_index, field_offset, field_ty) in accesses {
         let field_size = wasmtime_environ::byte_size_of_wasm_ty_in_gc_heap(&field_ty);
         assert!(field_offset + field_size <= exn_size);
-        let field_addr = func_env.prepare_gc_ref_access(
+        let field_addr = func_env.prepare_gc_ref_access_with_dom(
             builder,
             exn_ref,
             BoundsCheck::StaticObjectField {
@@ -1330,6 +1335,7 @@ pub fn translate_exn_unbox(
                 access_size: u8::try_from(field_size).unwrap(),
                 object_size: exn_size,
             },
+            true,
         );
 
         let value = read_field_at_addr(
@@ -1660,7 +1666,7 @@ pub fn translate_array_len(
     trap_null_access(func_env, builder, array_ref);
 
     let len_offset = gc_compiler(func_env)?.layouts().array_length_field_offset();
-    let len_field = func_env.prepare_gc_ref_access(
+    let len_field = func_env.prepare_gc_ref_access_with_dom(
         builder,
         array_ref,
         // Note: We can't bounds check the whole array object's size because we
@@ -1669,6 +1675,7 @@ pub fn translate_array_len(
             offset: len_offset,
             access_size: u8::try_from(ir::types::I32.bytes()).unwrap(),
         },
+        true,
     );
     let flags = func_env
         .gc_memflags(&mut builder.func, GcAccess::ArrayLength)
@@ -4747,6 +4754,62 @@ fn elide_fresh_card_marks(func_env: &mut FuncEnvironment<'_>, builder: &mut Func
     state.fresh.clear();
 }
 
+/// Offscript: whether every instruction emitted into `func.layout` after
+/// `def_inst` (in `def_block`) through `cur_block` (and any out-of-line blocks
+/// inserted after `def_block`) is free of safepoints (`is_call` / `StackSwitch`).
+/// Callers must first verify `def_inst` dominates `cur_block` within the same
+/// `CastFacts::active_loop_id`.
+fn no_safepoint_since_in_layout(
+    func: &ir::Function,
+    def_block: ir::Block,
+    def_inst: ir::Inst,
+    cur_block: ir::Block,
+) -> bool {
+    const MAX_BLOCKS: usize = 16;
+    if func.layout.inst_block(def_inst) != Some(def_block) {
+        return false;
+    }
+    let is_safepoint = |inst: ir::Inst| {
+        let opcode = func.dfg.insts[inst].opcode();
+        opcode.is_call() || opcode == ir::Opcode::StackSwitch
+    };
+    let mut seen_def = false;
+    for inst in func.layout.block_insts(def_block) {
+        if seen_def {
+            if is_safepoint(inst) {
+                return false;
+            }
+        } else if inst == def_inst {
+            seen_def = true;
+        }
+    }
+    if !seen_def {
+        return false;
+    }
+    if def_block == cur_block {
+        return true;
+    }
+    let mut scanned = 0usize;
+    let mut seen_cur = false;
+    let mut next = func.layout.next_block(def_block);
+    while let Some(blk) = next {
+        scanned += 1;
+        if scanned > MAX_BLOCKS {
+            return false;
+        }
+        if blk == cur_block {
+            seen_cur = true;
+        }
+        for inst in func.layout.block_insts(blk) {
+            if is_safepoint(inst) {
+                return false;
+            }
+        }
+        next = func.layout.next_block(blk);
+    }
+    seen_cur
+}
+
 /// Offscript: whether every path from immediately after `start_inst` to
 /// `end_inst` that does not pass through `start_inst`'s block again is free
 /// of safepoints. Assumes `start_inst`'s block dominates `end_inst`'s block.
@@ -5039,6 +5102,20 @@ fn array_elem_addr(
             // before. On x64 the sum is one 32-bit `lea`, which also
             // zero-extends it. `OFFSCRIPT_GC_ADDRESS_CHECK=1` restores the
             // check.
+            if let Some(offset) = constant_offset
+                && func_env.stacks.cast_facts.fast_enabled()
+                && let Ok(access_size) = u8::try_from(elem_size)
+            {
+                return Ok(func_env.prepare_gc_ref_access_with_dom(
+                    builder,
+                    array_ref,
+                    BoundsCheck::StaticOffset {
+                        offset,
+                        access_size,
+                    },
+                    true,
+                ));
+            }
             let (address_index, address_offset) = match constant_offset {
                 Some(offset) => (builder.ins().uextend(ir::types::I64, array_ref), offset),
                 None => {
@@ -5215,6 +5292,14 @@ pub fn translate_ref_test(
 ) -> WasmResult<ir::Value> {
     log::trace!("translate_ref_test({test_ty:?}, {val:?})");
 
+    if matches!(test_ty.heap_type, WasmHeapType::ConcreteCont(_)) {
+        // TODO(#10248) GC integration for stack switching
+        return stack_switching_unsupported();
+    }
+
+    let fast_casts = func_env.stacks.cast_facts.fast_enabled();
+    let val_canon = builder.func.dfg.resolve_aliases(val);
+
     // First special case: testing for references to bottom types.
     if test_ty.heap_type.is_bottom() {
         let result = if test_ty.nullable {
@@ -5250,6 +5335,15 @@ pub fn translate_ref_test(
     // `i31ref`s are a little interesting because they don't point to GC
     // objects; we test the bit pattern of the reference itself.
     if test_ty.heap_type == WasmHeapType::I31 {
+        if fast_casts && func_env.stacks.cast_facts.non_i31(val_canon) {
+            let result = if test_ty.nullable {
+                func_env.translate_ref_is_null(builder.cursor(), val, val_ty)?
+            } else {
+                builder.ins().iconst(ir::types::I32, 0)
+            };
+            log::trace!("translate_ref_test(..) -> {result:?}");
+            return Ok(result);
+        }
         let i31_mask = builder.ins().iconst(
             ir::types::I32,
             i64::from(wasmtime_environ::I31_DISCRIMINANT),
@@ -5270,29 +5364,123 @@ pub fn translate_ref_test(
 
     let is_any_hierarchy = test_ty.heap_type.top() == WasmHeapTopType::Any;
     let small = wasmtime_environ::offscript_small_integers();
-    let val_might_be_null = val_ty.nullable && !func_env.stacks.cast_facts.non_null(val, None);
-    let val_might_be_low_bit = is_any_hierarchy
+    let proven_non_null = func_env.stacks.cast_facts.non_null(val_canon, None);
+    let proven_non_i31 = fast_casts && func_env.stacks.cast_facts.non_i31(val_canon);
+    let proven_non_smi = fast_casts && func_env.stacks.cast_facts.non_smi(val_canon);
+
+    let val_might_be_null = val_ty.nullable && !proven_non_null;
+    let static_might_be_i31 = is_any_hierarchy
         && match val_ty.heap_type {
             WasmHeapType::Any | WasmHeapType::Eq => true,
-            WasmHeapType::Struct => small,
+            WasmHeapType::Struct
+            | WasmHeapType::ConcreteStruct(_)
+            | WasmHeapType::Array
+            | WasmHeapType::ConcreteArray(_)
+            | WasmHeapType::None => false,
+            _ => true,
+        };
+    let static_might_be_smi = is_any_hierarchy
+        && small
+        && match val_ty.heap_type {
+            WasmHeapType::Any | WasmHeapType::Eq | WasmHeapType::Struct => true,
             WasmHeapType::ConcreteStruct(ty) => {
-                small && {
-                    let sub = &func_env.types[ty.unwrap_module_type_index()];
-                    !sub.is_final || wasmtime_environ::offscript_is_number_type(sub)
-                }
+                let sub = &func_env.types[ty.unwrap_module_type_index()];
+                !sub.is_final || wasmtime_environ::offscript_is_number_type(sub)
             }
             WasmHeapType::Array | WasmHeapType::ConcreteArray(_) | WasmHeapType::None => false,
             _ => true,
         };
+    let val_might_be_i31 = static_might_be_i31 && !proven_non_i31;
+    let val_might_be_smi = static_might_be_smi && !proven_non_smi;
+    let val_might_be_low_bit = val_might_be_i31 || val_might_be_smi;
 
-    let continue_block = builder.create_block();
+    // Wave 10D: If an earlier dominating test already loaded `VMGcHeader.ty`
+    // (or `VMGcKind`) into a GC-invariant `I32` SSA value, answer concrete and
+    // abstract kind tests directly from that SSA integer with zero heap loads!
+    if fast_casts {
+        match test_ty.heap_type {
+            WasmHeapType::ConcreteArray(ty)
+            | WasmHeapType::ConcreteStruct(ty)
+            | WasmHeapType::ConcreteExn(ty)
+            | WasmHeapType::ConcreteFunc(ty) => {
+                if let Some(cached_ty) = func_env.stacks.cast_facts.header_type_id(val_canon) {
+                    let expected_interned_ty = ty.unwrap_module_type_index();
+                    let expected_shared_ty = func_env
+                        .module_interned_to_shared_ty(&mut builder.cursor(), expected_interned_ty);
+                    let mut result = func_env.is_subtype_with_sentinel(
+                        builder,
+                        cached_ty,
+                        expected_shared_ty,
+                        expected_interned_ty,
+                        true,
+                    );
+                    if val_might_be_smi
+                        && matches!(test_ty.heap_type, WasmHeapType::ConcreteStruct(_))
+                        && wasmtime_environ::offscript_is_number_type(
+                            &func_env.types[expected_interned_ty],
+                        )
+                    {
+                        let is_smi = if !val_might_be_i31 {
+                            let bit = builder
+                                .ins()
+                                .band_imm_u(val, i64::from(wasmtime_environ::SMALL_INTEGER_TAG));
+                            builder.ins().ushr_imm_u(bit, 1)
+                        } else {
+                            let low = builder
+                                .ins()
+                                .band_imm_u(val, i64::from(wasmtime_environ::SMALL_INTEGER_MASK));
+                            let eq = builder.ins().icmp_imm_u(
+                                IntCC::Equal,
+                                low,
+                                i64::from(wasmtime_environ::SMALL_INTEGER_TAG),
+                            );
+                            builder.ins().uextend(ir::types::I32, eq)
+                        };
+                        result = builder.ins().bor(result, is_smi);
+                    }
+                    if test_ty.nullable && val_might_be_null {
+                        let is_null =
+                            func_env.translate_ref_is_null(builder.cursor(), val, val_ty)?;
+                        result = builder.ins().bor(result, is_null);
+                    }
+                    log::trace!("translate_ref_test(cached_ty) -> {result:?}");
+                    return Ok(result);
+                }
+            }
+            WasmHeapType::Eq | WasmHeapType::Struct | WasmHeapType::Array => {
+                if let Some(cached_kind) = func_env.stacks.cast_facts.header_kind(val_canon) {
+                    let expected_kind = match test_ty.heap_type {
+                        WasmHeapType::Eq => VMGcKind::EqRef,
+                        WasmHeapType::Struct => VMGcKind::StructRef,
+                        WasmHeapType::Array => VMGcKind::ArrayRef,
+                        _ => unreachable!(),
+                    };
+                    let exp = builder
+                        .ins()
+                        .iconst(ir::types::I32, i64::from(expected_kind.as_u32()));
+                    let and = builder.ins().band(cached_kind, exp);
+                    let cmp = builder.ins().icmp(IntCC::Equal, and, exp);
+                    let mut result = builder.ins().uextend(ir::types::I32, cmp);
+                    if test_ty.nullable && val_might_be_null {
+                        let is_null =
+                            func_env.translate_ref_is_null(builder.cursor(), val, val_ty)?;
+                        result = builder.ins().bor(result, is_null);
+                    }
+                    log::trace!("translate_ref_test(cached_kind) -> {result:?}");
+                    return Ok(result);
+                }
+            }
+            _ => {}
+        }
+    }
 
     // MarkCompactHeap::initialize_null_header reserves granule zero with
     // no matching kind and a type index unequal to every registered type.
     // Only read it when the heap is already required at instantiation. An
     // otherwise heap-free module may test a null reference without ever
     // allocating a heap. Never pass the reserved index to is_subtype: a
-    // non-final type needs the kind check below to reject null first.
+    // non-final type checks `actual_shared_ty != u32::MAX` (or kind when
+    // `!fast_casts`) before calling the `is_subtype` libcall.
     let check_kind_before_subtype = val_ty.heap_type == WasmHeapType::Any;
     let null_fails_header_test = !test_ty.nullable
         && (func_env.needs_gc_heap || func_env.module.needs_gc_heap)
@@ -5304,14 +5492,49 @@ pub fn translate_ref_test(
         && match test_ty.heap_type {
             WasmHeapType::Eq | WasmHeapType::Struct | WasmHeapType::Array => true,
             WasmHeapType::ConcreteArray(ty) | WasmHeapType::ConcreteStruct(ty) => {
-                check_kind_before_subtype || func_env.types[ty.unwrap_module_type_index()].is_final
+                fast_casts
+                    || check_kind_before_subtype
+                    || func_env.types[ty.unwrap_module_type_index()].is_final
             }
             _ => false,
         };
 
+    let is_concrete_test = matches!(
+        test_ty.heap_type,
+        WasmHeapType::ConcreteArray(_)
+            | WasmHeapType::ConcreteStruct(_)
+            | WasmHeapType::ConcreteExn(_)
+            | WasmHeapType::ConcreteFunc(_)
+    );
+    let is_kind_test = matches!(
+        test_ty.heap_type,
+        WasmHeapType::Eq | WasmHeapType::Struct | WasmHeapType::Array
+    );
+    let needs_null_guard = val_might_be_null && !null_fails_header_test;
+    let needs_kind_guard = !fast_casts
+        && check_kind_before_subtype
+        && match test_ty.heap_type {
+            WasmHeapType::ConcreteArray(ty)
+            | WasmHeapType::ConcreteStruct(ty)
+            | WasmHeapType::ConcreteExn(ty) => {
+                !func_env.types[ty.unwrap_module_type_index()].is_final
+            }
+            _ => false,
+        };
+    let needs_continue_block =
+        !fast_casts || needs_null_guard || val_might_be_low_bit || needs_kind_guard;
+    // Never add a second block parameter to `continue_block`: `branch_facts`
+    // only jump-threads `continue_block` when its sole block parameter is
+    // `result` (used nowhere else). When `!needs_continue_block`, the header
+    // load executes in the dominating straight-line block and its `I32` SSA
+    // result remains valid across moving-GC safepoints and calls.
+    let track_meta = fast_casts && !needs_continue_block && (is_concrete_test || is_kind_test);
+    let continue_block = needs_continue_block.then(|| builder.create_block());
+
     // Keep canonical `val == 0` and `(val & mask) != 0` predicates for
     // branch_facts to thread across chains of tests, including Number.
-    if val_might_be_null && !null_fails_header_test {
+    if needs_null_guard {
+        let continue_block = continue_block.unwrap();
         let is_null = func_env.translate_ref_is_null(builder.cursor(), val, val_ty)?;
         let result_when_is_null = builder
             .ins()
@@ -5329,7 +5552,8 @@ pub fn translate_ref_test(
     }
 
     if val_might_be_low_bit {
-        let is_low_bit = if small {
+        let continue_block = continue_block.unwrap();
+        let is_low_bit = if val_might_be_smi {
             builder
                 .ins()
                 .band_imm_u(val, i64::from(wasmtime_environ::SMALL_INTEGER_MASK))
@@ -5338,7 +5562,7 @@ pub fn translate_ref_test(
                 .ins()
                 .band_imm_u(val, i64::from(wasmtime_environ::I31_DISCRIMINANT))
         };
-        let number_or_struct = small
+        let is_number_or_struct = val_might_be_smi
             && match test_ty.heap_type {
                 WasmHeapType::Struct => true,
                 WasmHeapType::ConcreteStruct(ty) => wasmtime_environ::offscript_is_number_type(
@@ -5347,7 +5571,7 @@ pub fn translate_ref_test(
                 _ => false,
             };
         let not_low_bit_block = builder.create_block();
-        if number_or_struct {
+        if is_number_or_struct {
             let low_block = builder.create_block();
             builder
                 .ins()
@@ -5356,10 +5580,12 @@ pub fn translate_ref_test(
             builder.seal_block(low_block);
             // Inside `low_block`, `(val & 3) != 0`, so `val` is either an `i31`
             // (bit 0 = 1) or an immediate Number (bit 1 = 1, bit 0 = 0).
-            let result_when_low_bit = if matches!(
-                val_ty.heap_type,
-                WasmHeapType::Struct | WasmHeapType::ConcreteStruct(_)
-            ) {
+            let result_when_low_bit = if !val_might_be_i31
+                || matches!(
+                    val_ty.heap_type,
+                    WasmHeapType::Struct | WasmHeapType::ConcreteStruct(_)
+                )
+            {
                 builder.ins().iconst(ir::types::I32, 1)
             } else {
                 let is_i31_bit = builder
@@ -5371,6 +5597,15 @@ pub fn translate_ref_test(
             builder
                 .ins()
                 .jump(continue_block, &[result_when_low_bit.into()]);
+        } else if !val_might_be_i31 && test_ty.heap_type == WasmHeapType::Eq {
+            let one = builder.ins().iconst(ir::types::I32, 1);
+            builder.ins().brif(
+                is_low_bit,
+                continue_block,
+                &[one.into()],
+                not_low_bit_block,
+                &[],
+            );
         } else {
             let result_when_low_bit = builder.ins().iconst(
                 ir::types::I32,
@@ -5391,12 +5626,13 @@ pub fn translate_ref_test(
     // The operand now addresses an object or the reserved null header.
     // The loads retain their trap metadata and cannot move above the guards.
     log::trace!("translate_ref_test: header test");
-    let check_header_kind = |func_env: &mut FuncEnvironment<'_>,
-                             builder: &mut FunctionBuilder,
-                             val: ir::Value,
-                             expected_kind: VMGcKind|
-     -> ir::Value {
-        let kind_addr = func_env.prepare_gc_ref_access(
+    let dom_access = fast_casts && !needs_continue_block && !val_might_be_null;
+    let load_and_check_kind = |func_env: &mut FuncEnvironment<'_>,
+                               builder: &mut FunctionBuilder,
+                               val: ir::Value,
+                               expected_kind: VMGcKind|
+     -> (ir::Value, ir::Value) {
+        let kind_addr = func_env.prepare_gc_ref_access_with_dom(
             builder,
             val,
             BoundsCheck::StaticObjectField {
@@ -5404,20 +5640,29 @@ pub fn translate_ref_test(
                 access_size: wasmtime_environ::VM_GC_KIND_SIZE,
                 object_size: wasmtime_environ::VM_GC_HEADER_SIZE,
             },
+            dom_access,
         );
         let kind_flags = func_env
             .gc_memflags(&mut builder.func, GcAccess::HeaderKind)
             .with_readonly();
         let actual_kind = builder.ins().load(ir::types::I32, kind_flags, kind_addr, 0);
+        let masked_kind = if track_meta {
+            let mask = builder
+                .ins()
+                .iconst(ir::types::I32, i64::from(VMGcKind::MASK));
+            builder.ins().band(actual_kind, mask)
+        } else {
+            actual_kind
+        };
         // Match the complete kind mask. The other bits are used by the GC.
         let expected_kind = builder
             .ins()
             .iconst(ir::types::I32, i64::from(expected_kind.as_u32()));
-        let and = builder.ins().band(actual_kind, expected_kind);
+        let and = builder.ins().band(masked_kind, expected_kind);
         let kind_matches = builder.ins().icmp(IntCC::Equal, and, expected_kind);
-        builder.ins().uextend(ir::types::I32, kind_matches)
+        (builder.ins().uextend(ir::types::I32, kind_matches), masked_kind)
     };
-    let result = match test_ty.heap_type {
+    let (result, heap_meta) = match test_ty.heap_type {
         WasmHeapType::Any
         | WasmHeapType::None
         | WasmHeapType::Extern
@@ -5428,34 +5673,34 @@ pub fn translate_ref_test(
         | WasmHeapType::NoCont
         | WasmHeapType::Exn
         | WasmHeapType::NoExn
-        | WasmHeapType::I31 => unreachable!("handled top, bottom, and i31 types above"),
+        | WasmHeapType::I31
+        | WasmHeapType::ConcreteCont(_) => {
+            unreachable!("handled top, bottom, i31, and cont types above")
+        }
 
         // For these abstract but non-top and non-bottom types, we check the
         // `VMGcKind` that is in the object's header.
-        WasmHeapType::Eq => check_header_kind(func_env, builder, val, VMGcKind::EqRef),
-        WasmHeapType::Struct => check_header_kind(func_env, builder, val, VMGcKind::StructRef),
-        WasmHeapType::Array => check_header_kind(func_env, builder, val, VMGcKind::ArrayRef),
+        WasmHeapType::Eq => load_and_check_kind(func_env, builder, val, VMGcKind::EqRef),
+        WasmHeapType::Struct => load_and_check_kind(func_env, builder, val, VMGcKind::StructRef),
+        WasmHeapType::Array => load_and_check_kind(func_env, builder, val, VMGcKind::ArrayRef),
 
         // For concrete types, we need to do a full subtype check between the
         // `VMSharedTypeIndex` in the object's header and the
         // `ModuleInternedTypeIndex` we have here.
-        //
-        // TODO: This check should ideally be done inline, but we don't have a
-        // good way to access the `TypeRegistry`'s supertypes arrays from Wasm
-        // code at the moment.
         WasmHeapType::ConcreteArray(ty)
         | WasmHeapType::ConcreteStruct(ty)
         | WasmHeapType::ConcreteExn(ty) => {
             // An `anyref` can be a host `externref` internalized by
-            // `any.convert_extern`, and such an object's header holds the
-            // reserved type index rather than a real one, so check the object's
-            // kind before reading it.
-            //
-            // Offscript: unless the expected type is final. Then the subtype
-            // check below is a comparison with the expected type's index,
-            // which is a registered one and never the reserved index.
-            let expected_is_final = func_env.types[ty.unwrap_module_type_index()].is_final;
-            if check_kind_before_subtype && !expected_is_final {
+            // `any.convert_extern` (or granule-0 null header), and such an
+            // object's header holds `VMSharedTypeIndex::reserved_value()`
+            // (`u32::MAX`) rather than a registered type index. When
+            // `fast_casts` is enabled, `is_subtype_with_sentinel` rejects
+            // `u32::MAX` in the cold non-final slow path without reading
+            // `HeaderKind` on the hot path.
+            let expected_interned_ty = ty.unwrap_module_type_index();
+            let expected_is_final = func_env.types[expected_interned_ty].is_final;
+            if !fast_casts && check_kind_before_subtype && !expected_is_final {
+                let continue_block = continue_block.unwrap();
                 let expected_kind = match test_ty.heap_type {
                     WasmHeapType::ConcreteArray(_) => VMGcKind::ArrayRef,
                     WasmHeapType::ConcreteStruct(_) => VMGcKind::StructRef,
@@ -5463,7 +5708,7 @@ pub fn translate_ref_test(
                         "checked all of the `any` hierarchy (top, bottom, and i31ref further above)"
                     ),
                 };
-                let kind_matches = check_header_kind(func_env, builder, val, expected_kind);
+                let (kind_matches, _) = load_and_check_kind(func_env, builder, val, expected_kind);
                 let kind_matches_block = builder.create_block();
                 let zero = builder.ins().iconst(ir::types::I32, 0);
                 builder.ins().brif(
@@ -5477,29 +5722,38 @@ pub fn translate_ref_test(
                 builder.switch_to_block(kind_matches_block);
             }
 
-            let expected_interned_ty = ty.unwrap_module_type_index();
             let expected_shared_ty =
                 func_env.module_interned_to_shared_ty(&mut builder.cursor(), expected_interned_ty);
 
-            let ty_addr = func_env.prepare_gc_ref_access(
-                builder,
-                val,
+            let bounds = if fast_casts {
+                BoundsCheck::StaticObjectField {
+                    offset: wasmtime_environ::VM_GC_HEADER_TYPE_INDEX_OFFSET,
+                    access_size: func_env.offsets.size_of_vmshared_type_index(),
+                    object_size: wasmtime_environ::VM_GC_HEADER_SIZE,
+                }
+            } else {
                 BoundsCheck::StaticOffset {
                     offset: wasmtime_environ::VM_GC_HEADER_TYPE_INDEX_OFFSET,
                     access_size: func_env.offsets.size_of_vmshared_type_index(),
-                },
-            );
+                }
+            };
+            let ty_addr =
+                func_env.prepare_gc_ref_access_with_dom(builder, val, bounds, dom_access);
             let ty_flags = func_env
                 .gc_memflags(&mut builder.func, GcAccess::HeaderTypeIndex)
                 .with_readonly();
             let actual_shared_ty = builder.ins().load(ir::types::I32, ty_flags, ty_addr, 0);
 
-            func_env.is_subtype(
+            let may_be_reserved =
+                fast_casts && (check_kind_before_subtype || null_fails_header_test);
+            let res = func_env.is_subtype_with_sentinel(
                 builder,
                 actual_shared_ty,
                 expected_shared_ty,
                 expected_interned_ty,
-            )
+                may_be_reserved,
+            );
+            (res, actual_shared_ty)
         }
 
         // Same as for concrete arrays and structs except that a `VMFuncRef`
@@ -5516,18 +5770,34 @@ pub fn translate_ref_test(
                 .type_index()
                 .load(&mut builder.cursor(), val);
 
-            func_env.is_subtype(
+            let res = func_env.is_subtype(
                 builder,
                 actual_shared_ty,
                 expected_shared_ty,
                 expected_interned_ty,
-            )
-        }
-        WasmHeapType::ConcreteCont(_) => {
-            // TODO(#10248) GC integration for stack switching
-            return stack_switching_unsupported();
+            );
+            (res, actual_shared_ty)
         }
     };
+
+    let Some(continue_block) = continue_block else {
+        if track_meta {
+            if is_concrete_test {
+                func_env
+                    .stacks
+                    .cast_facts
+                    .record_header_type_id(val_canon, heap_meta);
+            } else if is_kind_test {
+                func_env
+                    .stacks
+                    .cast_facts
+                    .record_header_kind(val_canon, heap_meta);
+            }
+        }
+        log::trace!("translate_ref_test(direct) -> {result:?}");
+        return Ok(result);
+    };
+
     builder.ins().jump(continue_block, &[result.into()]);
 
     // Control flow join point with the result.
@@ -5918,11 +6188,97 @@ impl FuncEnvironment<'_> {
         gc_ref: ir::Value,
         bounds_check: BoundsCheck,
     ) -> ir::Value {
-        log::trace!("prepare_gc_ref_access({gc_ref:?}, {bounds_check:?})");
+        self.prepare_gc_ref_access_with_dom(builder, gc_ref, bounds_check, false)
+    }
+
+    /// Same as `prepare_gc_ref_access`, additionally reusing a safepoint-free
+    /// dominating `obj_ptr = heap_base + uextend(gc_ref)` (when the GC heap's
+    /// virtual-memory guard region covers the access without explicit bounds
+    /// checks) and recording `obj_ptr` into `CastFacts` when `dominating` holds.
+    fn prepare_gc_ref_access_with_dom(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        gc_ref: ir::Value,
+        bounds_check: BoundsCheck,
+        dominating: bool,
+    ) -> ir::Value {
+        log::trace!("prepare_gc_ref_access({gc_ref:?}, {bounds_check:?}, dom={dominating})");
         assert_eq!(builder.func.dfg.value_type(gc_ref), ir::types::I32);
 
         let gc_heap = self.get_gc_heap(&mut builder.func);
         let gc_heap = self.heaps[gc_heap].clone();
+
+        if self.stacks.cast_facts.fast_enabled()
+            && self.pointer_type() == ir::types::I64
+        {
+            let static_req = match bounds_check {
+                BoundsCheck::StaticObjectField {
+                    offset,
+                    access_size,
+                    object_size,
+                } => {
+                    let end = offset.checked_add(u32::from(access_size)).unwrap();
+                    assert!(end <= object_size);
+                    Some((offset, object_size))
+                }
+                BoundsCheck::StaticOffset {
+                    offset,
+                    access_size,
+                } => offset
+                    .checked_add(u32::from(access_size))
+                    .map(|needed| (offset, needed)),
+                BoundsCheck::DynamicObjectField { .. } => None,
+            };
+            if let Some((offset, needed_size)) = static_req
+                && let Some(slack) = crate::bounds_checks::index_space_slack(self, &gc_heap)
+                && u64::from(needed_size) <= slack
+            {
+                builder.ensure_inserted_block();
+                let cur_block = builder.current_block().unwrap();
+                let val_canon = builder.func.dfg.resolve_aliases(gc_ref);
+                if let Some((obj_ptr, def_block, def_inst)) =
+                    self.stacks.cast_facts.lookup_obj_ptr(val_canon, needed_size)
+                    && no_safepoint_since_in_layout(&builder.func, def_block, def_inst, cur_block)
+                {
+                    let addr = if offset == 0 {
+                        obj_ptr
+                    } else {
+                        builder.ins().iadd_imm_s(obj_ptr, i64::from(offset))
+                    };
+                    log::trace!("prepare_gc_ref_access(reused obj_ptr) -> {addr:?}");
+                    return addr;
+                }
+                let idx64 = builder.ins().uextend(ir::types::I64, gc_ref);
+                let obj_ptr = crate::bounds_checks::compute_addr(
+                    &mut builder.cursor(),
+                    &gc_heap,
+                    ir::types::I64,
+                    idx64,
+                    0,
+                );
+                if dominating
+                    && let Some(def_inst) = builder.func.dfg.value_def(obj_ptr).inst()
+                {
+                    let max_checked =
+                        u32::try_from(slack.min(u64::from(u32::MAX))).unwrap_or(needed_size);
+                    self.stacks.cast_facts.record_obj_ptr(
+                        val_canon,
+                        obj_ptr,
+                        cur_block,
+                        def_inst,
+                        max_checked,
+                    );
+                }
+                let addr = if offset == 0 {
+                    obj_ptr
+                } else {
+                    builder.ins().iadd_imm_s(obj_ptr, i64::from(offset))
+                };
+                log::trace!("prepare_gc_ref_access(obj_ptr) -> {addr:?}");
+                return addr;
+            }
+        }
+
         let result = match crate::bounds_checks::bounds_check_and_compute_addr(
             builder,
             self,
@@ -5964,47 +6320,52 @@ impl FuncEnvironment<'_> {
         assert_eq!(builder.func.dfg.value_type(gc_ref), ir::types::I32);
         assert!(ty.is_vmgcref_type_and_not_i31());
 
-        let might_be_i31 = match ty.heap_type {
-            // If we are definitely dealing with an i31, we shouldn't be
-            // emitting dynamic checks for it, and the caller shouldn't call
-            // this function. Should have been caught by the assertion at the
-            // start of the function.
-            WasmHeapType::I31 => unreachable!(),
+        let fast_casts = self.stacks.cast_facts.fast_enabled();
+        let val_canon = builder.func.dfg.resolve_aliases(gc_ref);
+        let might_be_null =
+            ty.nullable && !(fast_casts && self.stacks.cast_facts.non_null(val_canon, None));
+        let might_be_i31 = !((fast_casts && self.stacks.cast_facts.non_i31(val_canon)))
+            && match ty.heap_type {
+                // If we are definitely dealing with an i31, we shouldn't be
+                // emitting dynamic checks for it, and the caller shouldn't call
+                // this function. Should have been caught by the assertion at the
+                // start of the function.
+                WasmHeapType::I31 => unreachable!(),
 
-            // Could potentially be an i31.
-            WasmHeapType::Any | WasmHeapType::Eq => true,
+                // Could potentially be an i31.
+                WasmHeapType::Any | WasmHeapType::Eq => true,
 
-            // If it is definitely a struct, array, or uninhabited type, then it
-            // is definitely not an i31.
-            WasmHeapType::Array
-            | WasmHeapType::ConcreteArray(_)
-            | WasmHeapType::Struct
-            | WasmHeapType::ConcreteStruct(_)
-            | WasmHeapType::None => false,
+                // If it is definitely a struct, array, or uninhabited type, then it
+                // is definitely not an i31.
+                WasmHeapType::Array
+                | WasmHeapType::ConcreteArray(_)
+                | WasmHeapType::Struct
+                | WasmHeapType::ConcreteStruct(_)
+                | WasmHeapType::None => false,
 
-            // Despite being a different type hierarchy, this *could* be an
-            // `i31` if it is the result of
-            //
-            //     (extern.convert_any (ref.i31 ...))
-            WasmHeapType::Extern => true,
+                // Despite being a different type hierarchy, this *could* be an
+                // `i31` if it is the result of
+                //
+                //     (extern.convert_any (ref.i31 ...))
+                WasmHeapType::Extern => true,
 
-            // Can only ever be `null`.
-            WasmHeapType::NoExtern => false,
+                // Can only ever be `null`.
+                WasmHeapType::NoExtern => false,
 
-            WasmHeapType::Exn | WasmHeapType::ConcreteExn(_) | WasmHeapType::NoExn => false,
+                WasmHeapType::Exn | WasmHeapType::ConcreteExn(_) | WasmHeapType::NoExn => false,
 
-            // Wrong type hierarchy, and also funcrefs are not GC-managed
-            // types. Should have been caught by the assertion at the start of
-            // the function.
-            WasmHeapType::Func | WasmHeapType::ConcreteFunc(_) | WasmHeapType::NoFunc => {
-                unreachable!()
-            }
-            WasmHeapType::Cont | WasmHeapType::ConcreteCont(_) | WasmHeapType::NoCont => {
-                unreachable!()
-            }
-        };
+                // Wrong type hierarchy, and also funcrefs are not GC-managed
+                // types. Should have been caught by the assertion at the start of
+                // the function.
+                WasmHeapType::Func | WasmHeapType::ConcreteFunc(_) | WasmHeapType::NoFunc => {
+                    unreachable!()
+                }
+                WasmHeapType::Cont | WasmHeapType::ConcreteCont(_) | WasmHeapType::NoCont => {
+                    unreachable!()
+                }
+            };
 
-        match (ty.nullable, might_be_i31) {
+        match (might_be_null, might_be_i31) {
             // This GC reference statically cannot be null nor an i31. (Let
             // Cranelift's optimizer const-propagate this value and erase any
             // unnecessary control flow resulting from branching on this value.)
@@ -6039,19 +6400,29 @@ impl FuncEnvironment<'_> {
         b: ir::Value,
         b_ty: ModuleInternedTypeIndex,
     ) -> ir::Value {
-        log::trace!("is_subtype({a:?}, {b:?})");
+        self.is_subtype_with_sentinel(builder, a, b, b_ty, false)
+    }
+
+    /// Emit code to check whether `a <: b` for two `VMSharedTypeIndex`es,
+    /// optionally guarding against `a == u32::MAX` (`VMSharedTypeIndex::reserved_value()`)
+    /// in the cold slow path when `a` may come from an `externref`, granule-0
+    /// null header, or `CastFacts` non-heap sentinel.
+    pub(crate) fn is_subtype_with_sentinel(
+        &mut self,
+        builder: &mut FunctionBuilder<'_>,
+        a: ir::Value,
+        b: ir::Value,
+        b_ty: ModuleInternedTypeIndex,
+        may_be_reserved: bool,
+    ) -> ir::Value {
+        log::trace!("is_subtype({a:?}, {b:?}, may_be_reserved={may_be_reserved})");
 
         // Current block: fast path for when `a == b`.
-        log::trace!("is_subtype: fast path check for exact same types");
         let same_ty = builder.ins().icmp(IntCC::Equal, a, b);
         let same_ty = builder.ins().uextend(ir::types::I32, same_ty);
 
-        // When `b` is final the equality check above is already a complete
-        // subtype check, so there is nothing more to do: a final type cannot be
-        // the supertype of any other type, so `a <: b` holds if and only if `a
-        // == b`; in that case we can avoid emitting the slow-path `is_subtype`
-        // libcall and its control flow entirely (the slow path would only ever
-        // return `false` here anyway).
+        // When `b` is final (and `b` is always a registered type `!= u32::MAX`),
+        // `a == b` is a complete check even when `a == u32::MAX`.
         let b_is_final = self.types[b_ty].is_final;
         if b_is_final {
             return same_ty;
@@ -6069,8 +6440,26 @@ impl FuncEnvironment<'_> {
             &[],
         );
 
-        // Different types block: fall back to the `is_subtype` libcall.
+        // Different types block: reject reserved `u32::MAX` if possible, else
+        // fall back to the `is_subtype` libcall.
         builder.switch_to_block(diff_tys_block);
+        builder.seal_block(diff_tys_block);
+        if may_be_reserved {
+            let call_block = builder.create_block();
+            builder.set_cold_block(call_block);
+            let reserved = builder.ins().iconst(ir::types::I32, i64::from(u32::MAX));
+            let is_res = builder.ins().icmp(IntCC::Equal, a, reserved);
+            let zero = builder.ins().iconst(ir::types::I32, 0);
+            builder.ins().brif(
+                is_res,
+                continue_block,
+                &[zero.into()],
+                call_block,
+                &[],
+            );
+            builder.switch_to_block(call_block);
+            builder.seal_block(call_block);
+        }
         log::trace!("is_subtype: slow path to do full `is_subtype` libcall");
         let is_subtype = self.builtin_functions.is_subtype(builder.func);
         let vmctx = self.vmctx_val(&mut builder.cursor());
@@ -6083,7 +6472,6 @@ impl FuncEnvironment<'_> {
         let result = builder.append_block_param(continue_block, ir::types::I32);
         log::trace!("is_subtype(..) -> {result:?}");
 
-        builder.seal_block(diff_tys_block);
         builder.seal_block(continue_block);
 
         result

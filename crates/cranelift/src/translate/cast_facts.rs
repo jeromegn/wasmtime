@@ -1,55 +1,57 @@
 //! Offscript: what a function's earlier type tests and casts already proved
 //! about a reference, so that a later `ref.test`, `ref.cast`, `br_on_cast`
 //! or null check of the same reference can be answered without inspecting the
-//! object again.
+//! object again, or by comparing an already-loaded `VMGcHeader` type index.
 //!
-//! A fact says that one SSA value (a reference) has a reference type. SSA
-//! values never change, so the only question is where a fact holds:
+//! A fact says that one SSA value (a reference) has a reference type, lacks a
+//! tested reference type / low-bit tag / nullability, or carries a cached
+//! `VMGcHeader` shared type index (or `VMGcKind`) or safepoint-free native
+//! object base pointer. SSA values never change, so the only question is where
+//! a fact holds:
 //!
 //! - after a `ref.cast` or `ref.as_non_null` that did not trap, after a
 //!   `struct.get`/`array.get`-like access that did not trap on null, after a
 //!   `br_on_null` fall-through, after the fall-through of a `br_on_cast_fail`,
-//!   and when a narrower reference is stored into a wider local via
-//!   `local.set`/`local.tee`: in the rest of the current Wasm control frame;
-//! - in the consequent of an `if` whose condition is a `ref.test` of the
-//!   value, and in the alternative of one whose condition is its `i32.eqz`;
-//! - after a `br_if` on the `i32.eqz` of a `ref.test`: in the rest of the
-//!   current frame;
+//!   after the fall-through of a `br_on_cast` (negative fact!), and when a
+//!   narrower reference is stored into a wider local via `local.set`/`local.tee`:
+//!   in the rest of the current Wasm control frame;
+//! - in the consequent of an `if` whose condition is a `ref.test` / `ref.is_null`
+//!   of the value, and in the alternative (positive on one side, negative on the
+//!   other);
+//! - after a `br_if` on a `ref.test` / `ref.is_null` or its `i32.eqz`: in the
+//!   rest of the current frame;
 //! - after an `if` whose condition decides a test and one of whose arms
 //!   cannot reach the `end` (it returns, branches elsewhere or traps), when
 //!   nothing branches to the `if`'s label: in the rest of the enclosing frame;
 //! - across a loop header for a reference local that has no `local.set` or
 //!   `local.tee` anywhere inside the `loop .. end` span: the unsealed header
 //!   parameter aliases the exact SSA value entering the loop from its
-//!   preheader, so every fact dominating the loop holds throughout the loop;
+//!   preheader, so every GC-invariant fact dominating the loop holds throughout
+//!   the loop;
 //! - at a single-reference-result join (`if .. else .. end`, `block .. end`,
 //!   `loop .. end`, or `select`) when every incoming edge carries a proven
 //!   subtype or non-null fact: the common supertype / non-nullness holds on
 //!   the joined result value in the enclosing frame.
-//!
-//! Structured Wasm control flow cannot enter a frame in the middle: everything
-//! after a point in a frame, nested frames included, is dominated by that
-//! point, and the code after a frame's `end` is reached from wherever the
-//! frame was left. So facts are kept in a stack that is cut back to its length
-//! at a frame's entry when the frame ends (and when an `if` turns to its
-//! `else`).
-//!
-//! Test results are recognized by SSA value too: the `i32` that
-//! `translate_ref_test` produced, or the `i32.eqz` of one. A condition that is
-//! any other value proves nothing.
-//!
-//! Scopes are pushed by `FuncTranslationStacks`'s `push_block_impl`,
-//! `push_loop` and `push_if`, popped at every `end`, and record the kind of
-//! frame they belong to. Each `if`, `else` and `end` checks that the scopes
-//! match the control stack, in count and in the innermost kind, and the
-//! function fails to compile otherwise (`code_translator.rs`), so a control
-//! frame pushed or popped elsewhere cannot leave facts in force where they do
-//! not hold.
 
-use cranelift_codegen::ir::{Block, Value};
+use cranelift_codegen::ir::{Block, Inst, Value};
 use std::collections::HashMap;
 use std::vec::Vec;
-use wasmparser::{FuncValidator, Operator, OperatorsReader, RefType, ValType, WasmModuleResources};
+use wasmparser::{
+    AbstractHeapType, FuncValidator, HeapType, Operator, OperatorsReader, RefType, ValType,
+    WasmModuleResources,
+};
+
+/// Gate for Wave 10D dominated negative cast facts, `VMGcHeader` type-id CSE,
+/// and safepoint-bounded `obj_ptr` reuse (`OFFSCRIPT_FAST_GC_CASTS=0` disables
+/// for A/B measurement).
+pub(crate) fn offscript_fast_gc_casts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OFFSCRIPT_FAST_GC_CASTS").as_deref() != Ok("0"))
+}
+
+pub(crate) const FACT_NON_NULL: u8 = 1 << 0;
+pub(crate) const FACT_NON_I31: u8 = 1 << 1;
+pub(crate) const FACT_NON_SMI: u8 = 1 << 2;
 
 /// What is already known about the outcome of testing a reference against a
 /// type.
@@ -59,23 +61,68 @@ pub(crate) enum Known {
     Always,
     /// The test succeeds exactly when the reference is not null.
     UnlessNull,
+    /// The test fails: the reference's type is disjoint from the target.
+    Never,
+    /// The test succeeds only when the reference is null.
+    OnlyNull,
     /// The object must be inspected.
     Unknown,
 }
 
 #[derive(Clone, Copy)]
+pub(crate) enum BranchFact {
+    Positive {
+        value: Value,
+        ty: Option<RefType>,
+        bits: u8,
+    },
+    Negative {
+        value: Value,
+        bits: u8,
+        not_ty: Option<RefType>,
+    },
+}
+
+#[derive(Clone, Copy)]
 struct Test {
     reference: Value,
-    ty: RefType,
-    /// The value is 1 when the test failed (an `i32.eqz` of the test).
+    /// Positive type when the underlying test succeeds (`None` for pure non-null).
+    ty: Option<RefType>,
+    /// Bits proven when the underlying test succeeds.
+    pos_bits: u8,
+    /// Bits proven when the underlying test fails.
+    neg_bits: u8,
+    /// The value is 1 when the underlying test failed (`i32.eqz` of `ref.test`,
+    /// or `ref.is_null`).
     negated: bool,
+}
+
+#[derive(Clone, Copy)]
+enum EntryKind {
+    Positive(RefType),
+    Negative {
+        bits: u8,
+        not_ty: Option<RefType>,
+    },
+    ObjPtr {
+        ptr: Value,
+        def_block: Block,
+        def_inst: Inst,
+        checked_size: u32,
+        loop_id: u32,
+    },
 }
 
 struct Entry {
     value: Value,
-    ty: RefType,
+    kind: EntryKind,
     /// The previous entry for the same value, or `u32::MAX`.
     previous: u32,
+}
+
+struct HeaderEntry {
+    value: Value,
+    previous: Option<Value>,
 }
 
 /// Compact bitset of Wasm local indices: zero heap allocations for functions
@@ -215,11 +262,18 @@ pub(crate) enum FrameKind {
 pub(crate) struct Scope {
     pub(crate) kind: FrameKind,
     mark: u32,
+    hdr_ty_mark: u32,
+    hdr_kind_mark: u32,
     init_mark: u32,
     invariant_mark: u32,
+    prev_loop_id: u32,
+    /// True while this is a plain `Block` whose `next_block` has received zero
+    /// branch/catch predecessors so far, so any point reached before the first
+    /// exit branch dominates `next_block` and the code after `End`.
+    unconditional: bool,
     /// For an `if`: the fact its consequent may assume, and its alternative.
-    pub(crate) consequent: Option<(Value, RefType)>,
-    pub(crate) alternative: Option<(Value, RefType)>,
+    pub(crate) consequent: Option<BranchFact>,
+    pub(crate) alternative: Option<BranchFact>,
     /// Joined reference-type fact for a single-reference-result frame.
     pub(crate) result_join: ResultJoin,
 }
@@ -229,12 +283,19 @@ pub(crate) struct CastFacts {
     entries: Vec<Entry>,
     /// The latest entry for each value with facts.
     heads: HashMap<Value, u32>,
+    /// Dominated GC-invariant `VMGcHeader` shared type-index SSA values (`I32`,
+    /// with `u32::MAX` sentinel for null / `i31` / immediate `Number` / `extern`).
+    header_type_ids: HashMap<Value, Value>,
+    header_type_log: Vec<HeaderEntry>,
+    /// Dominated GC-invariant `VMGcHeader` kind SSA values (`I32`, `0` sentinel
+    /// for null / `i31` / immediate `Number`).
+    header_kinds: HashMap<Value, Value>,
+    header_kind_log: Vec<HeaderEntry>,
     scopes: Vec<Scope>,
     tests: HashMap<Value, Test>,
     /// Maps an unsealed loop-header parameter `v_loop` of a loop-invariant
     /// local to the exact SSA value `v_pre` entering the loop from its
-    /// preheader. Since the local is unmodified in the loop, `v_loop` and
-    /// `v_pre` are identically equal everywhere `v_loop` exists.
+    /// preheader.
     aliases: HashMap<Value, Value>,
     /// Active loop-invariant reference locals with dominating facts, scoped
     /// to their enclosing `Loop` frames.
@@ -252,6 +313,10 @@ pub(crate) struct CastFacts {
     /// End byte offset of the last top-level loop scanned; inner loops inside
     /// it already have summaries in `loop_summaries`.
     loop_scanned_until: u64,
+    /// Monotonic counter assigning a distinct id to each `Loop` frame.
+    next_loop_id: u32,
+    /// Id of the innermost enclosing `Loop` frame (`0` outside all loops).
+    active_loop_id: u32,
     /// Byte offset of the `Operator::Loop` currently being translated.
     pub(crate) current_loop_pos: Option<u64>,
     /// The validator's type of the operand of the operator being translated,
@@ -264,10 +329,102 @@ pub(crate) struct CastFacts {
     pub(crate) non_null_access: Option<Value>,
 }
 
+#[inline]
+fn positive_type_bits(ty: RefType) -> u8 {
+    let mut bits = 0;
+    if !ty.is_nullable() {
+        bits |= FACT_NON_NULL;
+    }
+    match ty.heap_type() {
+        HeapType::Abstract {
+            ty:
+                AbstractHeapType::Struct
+                | AbstractHeapType::Array
+                | AbstractHeapType::None
+                | AbstractHeapType::NoExtern
+                | AbstractHeapType::Exn
+                | AbstractHeapType::NoExn
+                | AbstractHeapType::Func
+                | AbstractHeapType::NoFunc,
+            ..
+        }
+        | HeapType::Concrete(_)
+        | HeapType::Exact(_) => {
+            bits |= FACT_NON_I31;
+        }
+        _ => {}
+    }
+    match ty.heap_type() {
+        HeapType::Abstract {
+            ty:
+                AbstractHeapType::I31
+                | AbstractHeapType::Array
+                | AbstractHeapType::None
+                | AbstractHeapType::NoExtern
+                | AbstractHeapType::Exn
+                | AbstractHeapType::NoExn
+                | AbstractHeapType::Func
+                | AbstractHeapType::NoFunc,
+            ..
+        } => {
+            bits |= FACT_NON_SMI;
+        }
+        _ => {}
+    }
+    bits
+}
+
+#[inline]
+fn is_uninhabited_bottom(ty: RefType) -> bool {
+    matches!(
+        ty.heap_type(),
+        HeapType::Abstract {
+            ty: AbstractHeapType::None
+                | AbstractHeapType::NoFunc
+                | AbstractHeapType::NoExtern
+                | AbstractHeapType::NoExn
+                | AbstractHeapType::NoCont,
+            ..
+        }
+    )
+}
+
 impl CastFacts {
+    #[inline]
+    pub(crate) fn fast_enabled(&self) -> bool {
+        offscript_fast_gc_casts()
+    }
+
+    #[inline]
+    pub(crate) fn failed_bits(
+        &self,
+        nullable: bool,
+        proves_non_i31: bool,
+        proves_non_smi: bool,
+    ) -> u8 {
+        if !offscript_fast_gc_casts() {
+            return 0;
+        }
+        let mut bits = 0;
+        if nullable {
+            bits |= FACT_NON_NULL;
+        }
+        if proves_non_i31 {
+            bits |= FACT_NON_I31;
+        }
+        if proves_non_smi {
+            bits |= FACT_NON_SMI;
+        }
+        bits
+    }
+
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
         self.heads.clear();
+        self.header_type_ids.clear();
+        self.header_type_log.clear();
+        self.header_kinds.clear();
+        self.header_kind_log.clear();
         self.scopes.clear();
         self.tests.clear();
         self.aliases.clear();
@@ -277,6 +434,8 @@ impl CastFacts {
         self.non_null_local_init_set.clear();
         self.loop_summaries.clear();
         self.loop_scanned_until = 0;
+        self.next_loop_id = 0;
+        self.active_loop_id = 0;
         self.current_loop_pos = None;
         self.operand = None;
         self.operand2 = None;
@@ -284,11 +443,20 @@ impl CastFacts {
     }
 
     pub(crate) fn push_scope(&mut self, kind: FrameKind) {
+        let prev_loop_id = self.active_loop_id;
+        if kind == FrameKind::Loop {
+            self.next_loop_id = self.next_loop_id.wrapping_add(1);
+            self.active_loop_id = self.next_loop_id;
+        }
         self.scopes.push(Scope {
             kind,
             mark: self.entries.len() as u32,
+            hdr_ty_mark: self.header_type_log.len() as u32,
+            hdr_kind_mark: self.header_kind_log.len() as u32,
             init_mark: self.non_null_local_inits.len() as u32,
             invariant_mark: self.loop_invariants.len() as u32,
+            prev_loop_id,
+            unconditional: kind == FrameKind::Block && self.scopes.len() > 0,
             consequent: None,
             alternative: None,
             result_join: ResultJoin::None,
@@ -306,6 +474,34 @@ impl CastFacts {
         }
     }
 
+    fn truncate_header_types(&mut self, len: u32) {
+        while self.header_type_log.len() as u32 > len {
+            let entry = self.header_type_log.pop().unwrap();
+            match entry.previous {
+                Some(prev) => {
+                    self.header_type_ids.insert(entry.value, prev);
+                }
+                None => {
+                    self.header_type_ids.remove(&entry.value);
+                }
+            }
+        }
+    }
+
+    fn truncate_header_kinds(&mut self, len: u32) {
+        while self.header_kind_log.len() as u32 > len {
+            let entry = self.header_kind_log.pop().unwrap();
+            match entry.previous {
+                Some(prev) => {
+                    self.header_kinds.insert(entry.value, prev);
+                }
+                None => {
+                    self.header_kinds.remove(&entry.value);
+                }
+            }
+        }
+    }
+
     fn truncate_inits(&mut self, len: u32) {
         while self.non_null_local_inits.len() as u32 > len {
             let idx = self.non_null_local_inits.pop().unwrap();
@@ -317,10 +513,33 @@ impl CastFacts {
     pub(crate) fn pop_scope(&mut self) -> Option<Scope> {
         let scope = self.scopes.pop()?;
         self.truncate(scope.mark);
+        self.truncate_header_types(scope.hdr_ty_mark);
+        self.truncate_header_kinds(scope.hdr_kind_mark);
         self.truncate_inits(scope.init_mark);
         self.loop_invariants
             .truncate(scope.invariant_mark as usize);
+        self.active_loop_id = scope.prev_loop_id;
         Some(scope)
+    }
+
+    /// Record that a branch or catch edge targets `scope_idx`: `scope_idx`'s
+    /// `next_block` (and every inner scope) now has a predecessor before any
+    /// subsequent instruction.
+    #[inline]
+    pub(crate) fn mark_branched(&mut self, scope_idx: usize) {
+        if let Some(tail) = self.scopes.get_mut(scope_idx..) {
+            for s in tail {
+                s.unconditional = false;
+            }
+        }
+    }
+
+    /// Mark the innermost scope non-unconditional (e.g. `TryTable`).
+    #[inline]
+    pub(crate) fn mark_top_non_unconditional(&mut self) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.unconditional = false;
+        }
     }
 
     /// Whether there is one scope per control frame and the innermost
@@ -452,12 +671,11 @@ impl CastFacts {
     #[inline]
     pub(crate) fn has_any_facts(&self) -> bool {
         !self.entries.is_empty()
+            || !self.header_type_ids.is_empty()
+            || !self.header_kinds.is_empty()
     }
 
     /// Record a loop-invariant local with dominating preheader value `pre_val`.
-    /// Must be called after the loop's scope has been pushed, or right before
-    /// pushing it — wait: we call it right AFTER `push_loop` so that
-    /// `pop_scope` truncates it back to `scope.invariant_mark`.
     pub(crate) fn record_loop_invariant(
         &mut self,
         header: Block,
@@ -496,26 +714,211 @@ impl CastFacts {
         false
     }
 
-    /// `value` has type `ty` from here to the end of the current frame.
-    pub(crate) fn add(&mut self, value: Value, ty: RefType) {
+    fn push_entry(&mut self, value: Value, kind: EntryKind) {
         let previous = self.heads.get(&value).copied().unwrap_or(u32::MAX);
         let index = self.entries.len() as u32;
         self.entries.push(Entry {
             value,
-            ty,
+            kind,
             previous,
         });
         self.heads.insert(value, index);
     }
 
+    /// `value` has type `ty` from here to the end of the current frame.
+    pub(crate) fn add(&mut self, value: Value, ty: RefType) {
+        self.push_entry(value, EntryKind::Positive(ty));
+    }
+
+    /// Record negative / bit facts proven on `value` in the current frame.
+    pub(crate) fn add_negative(&mut self, value: Value, bits: u8, not_ty: Option<RefType>) {
+        if !offscript_fast_gc_casts() || (bits == 0 && not_ty.is_none()) {
+            return;
+        }
+        self.push_entry(value, EntryKind::Negative { bits, not_ty });
+    }
+
+    /// Apply a `BranchFact` to the current frame.
+    pub(crate) fn apply_branch_fact(&mut self, fact: BranchFact) {
+        match fact {
+            BranchFact::Positive { value, ty, bits } => {
+                if let Some(ty) = ty {
+                    self.add(value, ty);
+                }
+                if bits != 0 {
+                    self.add_negative(value, bits, None);
+                }
+            }
+            BranchFact::Negative {
+                value,
+                bits,
+                not_ty,
+            } => {
+                self.add_negative(value, bits, not_ty);
+            }
+        }
+    }
+
+    /// Record a GC-invariant `VMGcHeader` shared type-index SSA value (`I32`)
+    /// for `value`. Hoists across trailing `unconditional` `Block` scopes whose
+    /// `next_block` has zero predecessors so far.
+    pub(crate) fn record_header_type_id(&mut self, value: Value, type_id: Value) {
+        if !offscript_fast_gc_casts() || self.header_type_ids.contains_key(&value) {
+            return;
+        }
+        let old_len = self.header_type_log.len() as u32;
+        let previous = self.header_type_ids.insert(value, type_id);
+        self.header_type_log.push(HeaderEntry { value, previous });
+        for s in self.scopes.iter_mut().rev().take_while(|s| s.unconditional) {
+            if s.hdr_ty_mark == old_len {
+                s.hdr_ty_mark = old_len + 1;
+            }
+        }
+    }
+
+    /// Look up a dominating GC-invariant `VMGcHeader` shared type-index SSA
+    /// value (`I32`) for `value` (following loop-invariant preheader aliases).
+    pub(crate) fn header_type_id(&self, mut value: Value) -> Option<Value> {
+        if !offscript_fast_gc_casts() || self.header_type_ids.is_empty() {
+            return None;
+        }
+        let check_aliases = !self.aliases.is_empty();
+        loop {
+            if let Some(&ty_id) = self.header_type_ids.get(&value) {
+                return Some(ty_id);
+            }
+            if !check_aliases {
+                return None;
+            }
+            value = *self.aliases.get(&value)?;
+        }
+    }
+
+    /// Record a GC-invariant `VMGcHeader` kind SSA value (`I32`) for `value`.
+    pub(crate) fn record_header_kind(&mut self, value: Value, kind_val: Value) {
+        if !offscript_fast_gc_casts() || self.header_kinds.contains_key(&value) {
+            return;
+        }
+        let old_len = self.header_kind_log.len() as u32;
+        let previous = self.header_kinds.insert(value, kind_val);
+        self.header_kind_log.push(HeaderEntry { value, previous });
+        for s in self.scopes.iter_mut().rev().take_while(|s| s.unconditional) {
+            if s.hdr_kind_mark == old_len {
+                s.hdr_kind_mark = old_len + 1;
+            }
+        }
+    }
+
+    /// Look up a dominating GC-invariant `VMGcHeader` kind SSA value (`I32`).
+    pub(crate) fn header_kind(&self, mut value: Value) -> Option<Value> {
+        if !offscript_fast_gc_casts() || self.header_kinds.is_empty() {
+            return None;
+        }
+        let check_aliases = !self.aliases.is_empty();
+        loop {
+            if let Some(&k) = self.header_kinds.get(&value) {
+                return Some(k);
+            }
+            if !check_aliases {
+                return None;
+            }
+            value = *self.aliases.get(&value)?;
+        }
+    }
+
+    /// Record a dominating native heap object base pointer `ptr` (`gc_ref[0]`),
+    /// bounds-checked for `checked_size` bytes at `(def_block, def_inst)`.
+    pub(crate) fn record_obj_ptr(
+        &mut self,
+        value: Value,
+        ptr: Value,
+        def_block: Block,
+        def_inst: Inst,
+        checked_size: u32,
+    ) {
+        if !offscript_fast_gc_casts() || checked_size == 0 {
+            return;
+        }
+        self.push_entry(
+            value,
+            EntryKind::ObjPtr {
+                ptr,
+                def_block,
+                def_inst,
+                checked_size,
+                loop_id: self.active_loop_id,
+            },
+        );
+    }
+
+    /// Look up the latest dominating `ObjPtr` entry for `value` defined in the
+    /// current `active_loop_id` with `checked_size >= needed_size`. Caller must
+    /// still verify no safepoint instruction was emitted since `def_inst`.
+    pub(crate) fn lookup_obj_ptr(
+        &self,
+        value: Value,
+        needed_size: u32,
+    ) -> Option<(Value, Block, Inst)> {
+        if !offscript_fast_gc_casts() {
+            return None;
+        }
+        let cur_loop = self.active_loop_id;
+        let mut index = self.heads.get(&value).copied().unwrap_or(u32::MAX);
+        while index != u32::MAX {
+            let entry = &self.entries[index as usize];
+            if let EntryKind::ObjPtr {
+                ptr,
+                def_block,
+                def_inst,
+                checked_size,
+                loop_id,
+            } = entry.kind
+            {
+                if loop_id == cur_loop && checked_size >= needed_size {
+                    return Some((ptr, def_block, def_inst));
+                }
+            }
+            index = entry.previous;
+        }
+        None
+    }
+
     /// `result` is 1 when `reference` has type `ty`, 0 otherwise.
-    pub(crate) fn record_test(&mut self, result: Value, reference: Value, ty: RefType) {
+    pub(crate) fn record_test(
+        &mut self,
+        result: Value,
+        reference: Value,
+        ty: Option<RefType>,
+        neg_bits: u8,
+    ) {
+        if ty.is_none() && neg_bits == 0 {
+            return;
+        }
         self.tests.insert(
             result,
             Test {
                 reference,
                 ty,
+                pos_bits: 0,
+                neg_bits: if offscript_fast_gc_casts() { neg_bits } else { 0 },
                 negated: false,
+            },
+        );
+    }
+
+    /// `result` is `ref.is_null(reference)` (1 when null, 0 when non-null).
+    pub(crate) fn record_is_null(&mut self, result: Value, reference: Value) {
+        if !offscript_fast_gc_casts() {
+            return;
+        }
+        self.tests.insert(
+            result,
+            Test {
+                reference,
+                ty: None,
+                pos_bits: FACT_NON_NULL,
+                neg_bits: 0,
+                negated: true,
             },
         );
     }
@@ -533,18 +936,37 @@ impl CastFacts {
         }
     }
 
+    #[inline]
+    fn test_facts(test: Test) -> (Option<BranchFact>, Option<BranchFact>) {
+        let pos = (test.ty.is_some() || test.pos_bits != 0).then_some(BranchFact::Positive {
+            value: test.reference,
+            ty: test.ty,
+            bits: test.pos_bits,
+        });
+        let neg = (offscript_fast_gc_casts() && (test.neg_bits != 0 || test.ty.is_some()))
+            .then_some(BranchFact::Negative {
+                value: test.reference,
+                bits: test.neg_bits,
+                not_ty: test.ty,
+            });
+        if test.negated {
+            (neg, pos)
+        } else {
+            (pos, neg)
+        }
+    }
+
     /// An `if` on `condition` was just entered (its frame is the innermost).
     pub(crate) fn enter_if(&mut self, condition: Value) {
         let Some(test) = self.tests.get(&condition).copied() else {
             return;
         };
-        let fact = Some((test.reference, test.ty));
+        let (consequent, alternative) = Self::test_facts(test);
         let scope = self.scopes.last_mut().unwrap();
-        if test.negated {
-            scope.alternative = fact;
-        } else {
-            scope.consequent = fact;
-            self.add(test.reference, test.ty);
+        scope.consequent = consequent;
+        scope.alternative = alternative;
+        if let Some(fact) = consequent {
+            self.apply_branch_fact(fact);
         }
     }
 
@@ -553,19 +975,22 @@ impl CastFacts {
     pub(crate) fn enter_else(&mut self, reachable: bool) {
         let scope = *self.scopes.last().unwrap();
         self.truncate(scope.mark);
+        self.truncate_header_types(scope.hdr_ty_mark);
+        self.truncate_header_kinds(scope.hdr_kind_mark);
         self.truncate_inits(scope.init_mark);
         self.loop_invariants
             .truncate(scope.invariant_mark as usize);
-        if let (true, Some((value, ty))) = (reachable, scope.alternative) {
-            self.add(value, ty);
+        if let (true, Some(fact)) = (reachable, scope.alternative) {
+            self.apply_branch_fact(fact);
         }
     }
 
-    /// Execution continues past a `br_if` on `condition`.
+    /// Execution continues past a `br_if` on `condition` (`condition == 0`).
     pub(crate) fn fall_through_br_if(&mut self, condition: Value) {
         if let Some(test) = self.tests.get(&condition).copied() {
-            if test.negated {
-                self.add(test.reference, test.ty);
+            let (_when_nonzero, when_zero) = Self::test_facts(test);
+            if let Some(fact) = when_zero {
+                self.apply_branch_fact(fact);
             }
         }
     }
@@ -579,6 +1004,7 @@ impl CastFacts {
 
     /// Conservatively stop tracking the result join of `scope_idx`.
     pub(crate) fn invalidate_result_join(&mut self, scope_idx: usize) {
+        self.mark_branched(scope_idx);
         if let Some(scope) = self.scopes.get_mut(scope_idx) {
             if !matches!(scope.result_join, ResultJoin::None) {
                 scope.result_join = ResultJoin::Top;
@@ -651,13 +1077,13 @@ impl CastFacts {
     }
 
     #[inline]
-    fn for_each_fact(&self, mut value: Value, mut f: impl FnMut(RefType) -> bool) -> bool {
+    fn for_each_entry(&self, mut value: Value, mut f: impl FnMut(&EntryKind) -> bool) -> bool {
         let check_aliases = !self.aliases.is_empty();
         loop {
             let mut index = self.heads.get(&value).copied().unwrap_or(u32::MAX);
             while index != u32::MAX {
                 let entry = &self.entries[index as usize];
-                if f(entry.ty) {
+                if f(&entry.kind) {
                     return true;
                 }
                 index = entry.previous;
@@ -672,10 +1098,21 @@ impl CastFacts {
         }
     }
 
+    #[inline]
+    fn for_each_positive(&self, value: Value, mut f: impl FnMut(RefType) -> bool) -> bool {
+        self.for_each_entry(value, |kind| match *kind {
+            EntryKind::Positive(ty) => f(ty),
+            _ => false,
+        })
+    }
+
     /// Whether `value` (or any loop-preheader alias of it) has at least one
-    /// active fact.
+    /// active GC-invariant fact.
     pub(crate) fn has_facts(&self, value: Value) -> bool {
-        self.for_each_fact(value, |_| true)
+        self.for_each_entry(value, |kind| {
+            matches!(kind, EntryKind::Positive(_) | EntryKind::Negative { .. })
+        }) || self.header_type_id(value).is_some()
+            || self.header_kind(value).is_some()
     }
 
     /// Follow one step in the loop-invariant preheader alias chain, if any.
@@ -686,6 +1123,31 @@ impl CastFacts {
         } else {
             self.aliases.get(&value).copied()
         }
+    }
+
+    /// Combined representation bits (`FACT_NON_NULL | FACT_NON_I31 | FACT_NON_SMI`)
+    /// proven for `value`.
+    pub(crate) fn proven_bits(&self, value: Value) -> u8 {
+        let mut bits = 0;
+        self.for_each_entry(value, |kind| {
+            match *kind {
+                EntryKind::Positive(ty) => bits |= positive_type_bits(ty),
+                EntryKind::Negative { bits: b, .. } => bits |= b,
+                EntryKind::ObjPtr { .. } => {}
+            }
+            false
+        });
+        bits
+    }
+
+    #[inline]
+    pub(crate) fn non_i31(&self, value: Value) -> bool {
+        (self.proven_bits(value) & FACT_NON_I31) != 0
+    }
+
+    #[inline]
+    pub(crate) fn non_smi(&self, value: Value) -> bool {
+        (self.proven_bits(value) & FACT_NON_SMI) != 0
     }
 
     /// Most specific known `RefType` for `value`, bounded above by `res_ty`.
@@ -715,7 +1177,7 @@ impl CastFacts {
         if let Some(op_ty) = operand_ty {
             refine(op_ty);
         }
-        self.for_each_fact(value, |ty| {
+        self.for_each_positive(value, |ty| {
             refine(ty);
             false
         });
@@ -731,35 +1193,74 @@ impl CastFacts {
         operand: RefType,
         target: RefType,
     ) -> Known {
-        let is_subtype = |a: RefType| resources.is_subtype(ValType::Ref(a), ValType::Ref(target));
-        if is_subtype(operand) {
+        let is_sub = |a: RefType, b: RefType| resources.is_subtype(ValType::Ref(a), ValType::Ref(b));
+        if is_sub(operand, target) {
             return Known::Always;
         }
         let mut non_null = !operand.is_nullable();
-        if self.for_each_fact(value, |ty| {
-            if is_subtype(ty) {
-                return true;
+        let mut bits = positive_type_bits(operand);
+        if self.for_each_entry(value, |kind| match *kind {
+            EntryKind::Positive(ty) => {
+                if is_sub(ty, target) {
+                    return true;
+                }
+                non_null |= !ty.is_nullable();
+                bits |= positive_type_bits(ty);
+                false
             }
-            non_null |= !ty.is_nullable();
-            false
+            EntryKind::Negative { bits: b, .. } => {
+                bits |= b;
+                non_null |= (b & FACT_NON_NULL) != 0;
+                false
+            }
+            EntryKind::ObjPtr { .. } => false,
         }) {
             return Known::Always;
         }
         if non_null {
-            if is_subtype(operand.as_non_null()) {
+            if is_sub(operand.as_non_null(), target) {
                 return Known::Always;
             }
-            if self.for_each_fact(value, |ty| is_subtype(ty.as_non_null())) {
+            if self.for_each_positive(value, |ty| is_sub(ty.as_non_null(), target)) {
                 return Known::Always;
             }
-            return Known::Unknown;
+        } else {
+            if is_sub(operand.as_non_null(), target) {
+                return Known::UnlessNull;
+            }
+            if self.for_each_positive(value, |ty| is_sub(ty.as_non_null(), target)) {
+                return Known::UnlessNull;
+            }
         }
-        if is_subtype(operand.as_non_null()) {
-            return Known::UnlessNull;
+
+        if offscript_fast_gc_casts() {
+            let target_nn = target.as_non_null();
+            let impossible_when_non_null = is_uninhabited_bottom(target_nn)
+                || (target_nn == RefType::I31REF.as_non_null() && (bits & FACT_NON_I31) != 0)
+                || (!is_uninhabited_bottom(operand)
+                    && !is_sub(operand.as_non_null(), target_nn)
+                    && !is_sub(target_nn, operand.as_non_null()))
+                || self.for_each_entry(value, |kind| match *kind {
+                    EntryKind::Positive(pos_ty) => {
+                        !is_uninhabited_bottom(pos_ty)
+                            && !is_sub(pos_ty.as_non_null(), target_nn)
+                            && !is_sub(target_nn, pos_ty.as_non_null())
+                    }
+                    EntryKind::Negative {
+                        not_ty: Some(not_ty),
+                        ..
+                    } => is_sub(target_nn, not_ty.as_non_null()),
+                    _ => false,
+                });
+            if impossible_when_non_null {
+                return if !target.is_nullable() || non_null {
+                    Known::Never
+                } else {
+                    Known::OnlyNull
+                };
+            }
         }
-        if self.for_each_fact(value, |ty| is_subtype(ty.as_non_null())) {
-            return Known::UnlessNull;
-        }
+
         Known::Unknown
     }
 
@@ -769,7 +1270,11 @@ impl CastFacts {
         if operand.is_some_and(|ty| !ty.is_nullable()) {
             return true;
         }
-        self.for_each_fact(value, |ty| !ty.is_nullable())
+        self.for_each_entry(value, |kind| match *kind {
+            EntryKind::Positive(ty) => !ty.is_nullable(),
+            EntryKind::Negative { bits, .. } => (bits & FACT_NON_NULL) != 0,
+            EntryKind::ObjPtr { .. } => false,
+        })
     }
 }
 

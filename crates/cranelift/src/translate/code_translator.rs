@@ -153,7 +153,7 @@ pub fn translate_operator(
         panic!("should always have operand types available for valid, reachable ops; op = {op:?}")
     });
 
-    offscript_gc_access(validator, op, operand_types, environ);
+    offscript_gc_access(validator, op, operand_types, builder, environ);
 
     // This big match treats all Wasm code operators.
     match op {
@@ -189,7 +189,7 @@ pub fn translate_operator(
         }
         Operator::LocalSet { local_index } => {
             let mut val = environ.stacks.pop1();
-            offscript_record_local_write(validator, environ, *local_index, val);
+            offscript_record_local_write(validator, builder, environ, *local_index, val);
 
             // Ensure SIMD values are cast to their default Cranelift type, I8x16.
             let ty = builder.func.dfg.value_type(val);
@@ -204,7 +204,7 @@ pub fn translate_operator(
         }
         Operator::LocalTee { local_index } => {
             let mut val = environ.stacks.peek1();
-            offscript_record_local_write(validator, environ, *local_index, val);
+            offscript_record_local_write(validator, builder, environ, *local_index, val);
 
             // Ensure SIMD values are cast to their default Cranelift type, I8x16.
             let ty = builder.func.dfg.value_type(val);
@@ -289,12 +289,15 @@ pub fn translate_operator(
                     environ.stacks.cast_facts.operand2.take(),
                     offscript_cast_target(validator, res_rt.is_nullable(), res_rt.heap_type()),
                 ) {
+                    let res_resolved = builder.func.dfg.resolve_aliases(val);
+                    let arg1_resolved = builder.func.dfg.resolve_aliases(arg1);
+                    let arg2_resolved = builder.func.dfg.resolve_aliases(arg2);
                     environ.stacks.cast_facts.join_select(
                         validator.resources(),
-                        val,
-                        arg1,
+                        res_resolved,
+                        arg1_resolved,
                         ty1,
-                        arg2,
+                        arg2_resolved,
                         ty2,
                         res_ty,
                     );
@@ -464,7 +467,7 @@ pub fn translate_operator(
                     ..
                 } = environ.stacks.control_stack[i]
                 {
-                    let val = environ.stacks.peek1();
+                    let val = builder.func.dfg.resolve_aliases(environ.stacks.peek1());
                     let operand = environ.stacks.cast_facts.operand.take();
                     environ.stacks.cast_facts.join_frame_result(
                         validator.resources(),
@@ -562,7 +565,7 @@ pub fn translate_operator(
         Operator::End => {
             let i = environ.stacks.control_stack.len() - 1;
             if environ.stacks.control_stack[i].num_return_values() == 1 {
-                let val = environ.stacks.peek1();
+                let val = builder.func.dfg.resolve_aliases(environ.stacks.peek1());
                 let operand = environ.stacks.cast_facts.operand.take();
                 environ.stacks.cast_facts.join_frame_result(
                     validator.resources(),
@@ -608,7 +611,7 @@ pub fn translate_operator(
             push_block_params(environ, builder, next_block);
             if let Some(ty) = joined_result {
                 if !environ.stacks.control_stack.is_empty() && return_count == 1 {
-                    let val = environ.stacks.peek1();
+                    let val = builder.func.dfg.resolve_aliases(environ.stacks.peek1());
                     environ.stacks.cast_facts.add(val, ty);
                 }
             }
@@ -636,6 +639,7 @@ pub fn translate_operator(
          ***********************************************************************************/
         Operator::Br { relative_depth } => {
             let i = environ.stacks.control_stack.len() - 1 - (*relative_depth as usize);
+            environ.stacks.cast_facts.mark_branched(i);
             let (return_count, br_destination, is_loop) = {
                 let frame = &mut environ.stacks.control_stack[i];
                 // We signal that all the code that follows until the next End is unreachable
@@ -649,7 +653,7 @@ pub fn translate_operator(
                 (return_count, frame.br_destination(), is_loop)
             };
             if !is_loop && return_count == 1 {
-                let val = environ.stacks.peek1();
+                let val = builder.func.dfg.resolve_aliases(environ.stacks.peek1());
                 let operand = environ.stacks.cast_facts.operand.take();
                 environ.stacks.cast_facts.join_frame_result(
                     validator.resources(),
@@ -669,10 +673,14 @@ pub fn translate_operator(
         }
         Operator::BrIf { relative_depth } => {
             let target_idx = environ.stacks.control_stack.len() - 1 - (*relative_depth as usize);
+            environ.stacks.cast_facts.mark_branched(target_idx);
             if !environ.stacks.control_stack[target_idx].is_loop()
                 && environ.stacks.control_stack[target_idx].num_return_values() == 1
             {
-                let val = environ.stacks.stack[environ.stacks.stack.len() - 2];
+                let val = builder
+                    .func
+                    .dfg
+                    .resolve_aliases(environ.stacks.stack[environ.stacks.stack.len() - 2]);
                 let operand = environ.stacks.cast_facts.operand.take();
                 environ.stacks.cast_facts.join_frame_result(
                     validator.resources(),
@@ -711,6 +719,7 @@ pub fn translate_operator(
                     let depth = depth?;
                     let block = {
                         let i = environ.stacks.control_stack.len() - 1 - (depth as usize);
+                        environ.stacks.cast_facts.mark_branched(i);
                         let frame = &mut environ.stacks.control_stack[i];
                         frame.set_branched_to_exit();
                         frame.br_destination()
@@ -719,6 +728,7 @@ pub fn translate_operator(
                 }
                 let block = {
                     let i = environ.stacks.control_stack.len() - 1 - (default as usize);
+                    environ.stacks.cast_facts.mark_branched(i);
                     let frame = &mut environ.stacks.control_stack[i];
                     frame.set_branched_to_exit();
                     frame.br_destination()
@@ -834,6 +844,7 @@ pub fn translate_operator(
                 results.len(),
                 ckpt,
             );
+            environ.stacks.cast_facts.mark_top_non_unconditional();
 
             // Continue codegen into the main body block.
             builder.switch_to_block(body);
@@ -1018,9 +1029,10 @@ pub fn translate_operator(
             let sigref = environ.get_or_create_sig_ref(builder.func, type_index);
             let num_args = environ.num_params_for_function_type(type_index);
             let callee = environ.stacks.pop1();
+            let callee_resolved = builder.func.dfg.resolve_aliases(callee);
             let nullability = match operand_types.last() {
                 Some(WasmValType::Ref(r)) if !r.nullable => CalleeNullability::StaticallyNonNull,
-                _ if environ.stacks.cast_facts.non_null(callee, None) => {
+                _ if environ.stacks.cast_facts.non_null(callee_resolved, None) => {
                     CalleeNullability::NonNullAtSite
                 }
                 _ => CalleeNullability::Nullable,
@@ -1593,6 +1605,8 @@ pub fn translate_operator(
                 unreachable!("validation")
             };
             let result = environ.translate_ref_is_null(builder.cursor(), value, *ty)?;
+            let resolved = builder.func.dfg.resolve_aliases(value);
+            environ.stacks.cast_facts.record_is_null(result, resolved);
             environ.stacks.push1(result);
         }
         Operator::RefFunc { function_index } => {
@@ -2865,10 +2879,20 @@ pub fn translate_operator(
 
             builder.seal_block(else_block); // The only predecessor is the current block.
             builder.switch_to_block(else_block);
+            let r_resolved = builder.func.dfg.resolve_aliases(r);
             if let Some(operand) = operand {
-                if !environ.stacks.cast_facts.non_null(r, Some(operand)) {
-                    environ.stacks.cast_facts.add(r, operand.as_non_null());
+                if !environ.stacks.cast_facts.non_null(r_resolved, Some(operand)) {
+                    environ
+                        .stacks
+                        .cast_facts
+                        .add(r_resolved, operand.as_non_null());
                 }
+            } else {
+                environ.stacks.cast_facts.add_negative(
+                    r_resolved,
+                    crate::translate::cast_facts::FACT_NON_NULL,
+                    None,
+                );
             }
             environ.stacks.push1(r);
         }
@@ -2880,19 +2904,21 @@ pub fn translate_operator(
             // If val is ref.null ht, then: pop the value val from the stack.
             // Else: Execute the instruction (br relative_depth).
             let r = environ.stacks.peek1();
+            let r_resolved = builder.func.dfg.resolve_aliases(r);
             let [.., WasmValType::Ref(r_ty)] = operand_types else {
                 unreachable!("validation")
             };
             let r_ty = *r_ty;
             let operand = environ.stacks.cast_facts.operand.take();
             let target_idx = environ.stacks.control_stack.len() - 1 - (*relative_depth as usize);
+            environ.stacks.cast_facts.mark_branched(target_idx);
             if !environ.stacks.control_stack[target_idx].is_loop()
                 && environ.stacks.control_stack[target_idx].num_return_values() == 1
             {
                 environ.stacks.cast_facts.join_frame_result(
                     validator.resources(),
                     target_idx,
-                    r,
+                    r_resolved,
                     operand.map(|ty| ty.as_non_null()),
                 );
             }
@@ -2926,9 +2952,10 @@ pub fn translate_operator(
             let sigref = environ.get_or_create_sig_ref(builder.func, type_index);
             let num_args = environ.num_params_for_function_type(type_index);
             let callee = environ.stacks.pop1();
+            let callee_resolved = builder.func.dfg.resolve_aliases(callee);
             let nullability = match operand_types.last() {
                 Some(WasmValType::Ref(r)) if !r.nullable => CalleeNullability::StaticallyNonNull,
-                _ if environ.stacks.cast_facts.non_null(callee, None) => {
+                _ if environ.stacks.cast_facts.non_null(callee_resolved, None) => {
                     CalleeNullability::NonNullAtSite
                 }
                 _ => CalleeNullability::Nullable,
@@ -2957,15 +2984,25 @@ pub fn translate_operator(
         }
         Operator::RefAsNonNull => {
             let r = environ.stacks.pop1();
+            let r_resolved = builder.func.dfg.resolve_aliases(r);
             let [.., WasmValType::Ref(r_ty)] = operand_types else {
                 unreachable!("validation")
             };
             let operand = environ.stacks.cast_facts.operand.take();
-            if !environ.stacks.cast_facts.non_null(r, operand) {
+            if !environ.stacks.cast_facts.non_null(r_resolved, operand) {
                 let is_null = environ.translate_ref_is_null(builder.cursor(), r, *r_ty)?;
                 environ.trapnz(builder, is_null, crate::TRAP_NULL_REFERENCE);
                 if let Some(operand) = operand {
-                    environ.stacks.cast_facts.add(r, operand.as_non_null());
+                    environ
+                        .stacks
+                        .cast_facts
+                        .add(r_resolved, operand.as_non_null());
+                } else {
+                    environ.stacks.cast_facts.add_negative(
+                        r_resolved,
+                        crate::translate::cast_facts::FACT_NON_NULL,
+                        None,
+                    );
                 }
             }
             environ.stacks.push1(r);
@@ -3233,36 +3270,42 @@ pub fn translate_operator(
             };
             let target = offscript_cast_target(validator, nullable, *hty);
             let heap_type = environ.convert_heap_type(*hty)?;
-            let result = offscript_ref_test(
-                validator,
-                builder,
-                environ,
-                WasmRefType {
-                    heap_type,
-                    nullable,
-                },
-                target,
-                r,
-                *r_ty,
-            )?;
-            if let Some(target) = target {
-                environ.stacks.cast_facts.record_test(result, r, target);
-            }
+            let test_ty = WasmRefType {
+                heap_type,
+                nullable,
+            };
+            let result =
+                offscript_ref_test(validator, builder, environ, test_ty, target, r, *r_ty)?;
+            let neg_bits = environ.failed_test_bits(test_ty);
+            let r_resolved = builder.func.dfg.resolve_aliases(r);
+            environ
+                .stacks
+                .cast_facts
+                .record_test(result, r_resolved, target, neg_bits);
             environ.stacks.push1(result);
         }
         Operator::RefCastNonNull { hty } | Operator::RefCastNullable { hty } => {
             let nullable = matches!(op, Operator::RefCastNullable { .. });
             let r = environ.stacks.pop1();
+            let r_resolved = builder.func.dfg.resolve_aliases(r);
             let [.., WasmValType::Ref(r_ty)] = operand_types else {
                 unreachable!("validation")
             };
             let target = offscript_cast_target(validator, nullable, *hty);
-            let known = offscript_known(validator, environ, r, target);
+            let known = offscript_known(validator, environ, r_resolved, target);
             match known {
                 Known::Always => {}
                 Known::UnlessNull => {
                     let is_null = environ.translate_ref_is_null(builder.cursor(), r, *r_ty)?;
                     environ.trapnz(builder, is_null, crate::TRAP_CAST_FAILURE);
+                }
+                Known::Never => {
+                    let zero = builder.ins().iconst(I32, 0);
+                    environ.trapz(builder, zero, crate::TRAP_CAST_FAILURE);
+                }
+                Known::OnlyNull => {
+                    let is_null = environ.translate_ref_is_null(builder.cursor(), r, *r_ty)?;
+                    environ.trapz(builder, is_null, crate::TRAP_CAST_FAILURE);
                 }
                 Known::Unknown => {
                     let heap_type = environ.convert_heap_type(*hty)?;
@@ -3279,7 +3322,7 @@ pub fn translate_operator(
                 }
             }
             if let (Some(target), false) = (target, known == Known::Always) {
-                environ.stacks.cast_facts.add(r, target);
+                environ.stacks.cast_facts.add(r_resolved, target);
             }
             environ.stacks.push1(r);
         }
@@ -3301,13 +3344,15 @@ pub fn translate_operator(
             )?;
 
             let target_idx = environ.stacks.control_stack.len() - 1 - (*relative_depth as usize);
+            environ.stacks.cast_facts.mark_branched(target_idx);
+            let r_resolved = builder.func.dfg.resolve_aliases(r);
             if !environ.stacks.control_stack[target_idx].is_loop()
                 && environ.stacks.control_stack[target_idx].num_return_values() == 1
             {
                 environ.stacks.cast_facts.join_frame_result(
                     validator.resources(),
                     target_idx,
-                    r,
+                    r_resolved,
                     target,
                 );
             }
@@ -3333,6 +3378,11 @@ pub fn translate_operator(
             // The next Wasm instruction is executed when the cast failed and we
             // did not branch away.
             builder.switch_to_block(cast_fails_block);
+            let neg_bits = environ.failed_test_bits(to_ref_type);
+            environ
+                .stacks
+                .cast_facts
+                .add_negative(r_resolved, neg_bits, target);
         }
         Operator::BrOnCastFail {
             relative_depth,
@@ -3353,13 +3403,15 @@ pub fn translate_operator(
             )?;
 
             let target_idx = environ.stacks.control_stack.len() - 1 - (*relative_depth as usize);
+            environ.stacks.cast_facts.mark_branched(target_idx);
+            let r_resolved = builder.func.dfg.resolve_aliases(r);
             if !environ.stacks.control_stack[target_idx].is_loop()
                 && environ.stacks.control_stack[target_idx].num_return_values() == 1
             {
                 environ.stacks.cast_facts.join_frame_result(
                     validator.resources(),
                     target_idx,
-                    r,
+                    r_resolved,
                     operand,
                 );
             }
@@ -3386,7 +3438,7 @@ pub fn translate_operator(
             // we did not branch away.
             builder.switch_to_block(cast_succeeds_block);
             if let Some(target) = target {
-                environ.stacks.cast_facts.add(r, target);
+                environ.stacks.cast_facts.add(r_resolved, target);
             }
         }
 
@@ -3858,7 +3910,7 @@ fn translate_unreachable_operator(
                 environ.stacks.reachable = true;
                 if let Some(ty) = joined_result {
                     if !environ.stacks.control_stack.is_empty() && frame.num_return_values() == 1 {
-                        let val = environ.stacks.peek1();
+                        let val = builder.func.dfg.resolve_aliases(environ.stacks.peek1());
                         environ.stacks.cast_facts.add(val, ty);
                     }
                 }
@@ -4441,12 +4493,15 @@ fn offscript_ref_test(
     value: Value,
     value_ty: WasmRefType,
 ) -> WasmResult<Value> {
-    Ok(match offscript_known(validator, environ, value, target) {
+    let value_resolved = builder.func.dfg.resolve_aliases(value);
+    Ok(match offscript_known(validator, environ, value_resolved, target) {
         Known::Always => builder.ins().iconst(I32, 1),
         Known::UnlessNull => {
             let is_null = environ.translate_ref_is_null(builder.cursor(), value, value_ty)?;
             builder.ins().bxor_imm(is_null, 1)
         }
+        Known::Never => builder.ins().iconst(I32, 0),
+        Known::OnlyNull => environ.translate_ref_is_null(builder.cursor(), value, value_ty)?,
         Known::Unknown => environ.translate_ref_test(builder, test_ty, value, value_ty)?,
     })
 }
@@ -4497,10 +4552,12 @@ fn offscript_enter_else(environ: &mut FuncEnvironment<'_>, index: usize) -> Wasm
 /// `CastFacts` and track WasmGC non-nullable local initialization.
 fn offscript_record_local_write(
     validator: &FuncValidator<impl WasmModuleResources>,
+    builder: &FunctionBuilder,
     environ: &mut FuncEnvironment<'_>,
     local_index: u32,
     val: Value,
 ) {
+    let val = builder.func.dfg.resolve_aliases(val);
     if let Some(src_ty) = environ.stacks.cast_facts.operand.take() {
         if let Some(wasmparser::ValType::Ref(dst_ty)) = validator.get_local_type(local_index) {
             if src_ty != dst_ty
@@ -4556,13 +4613,14 @@ fn offscript_snapshot_loop_invariants(
             if !environ.stacks.cast_facts.is_local_initialized(local_index) {
                 return;
             }
-            let v_pre = builder.use_var(Variable::from_u32(local_index));
-            if let ir::ValueDef::Param(outer_header, _) = builder.func.dfg.value_def(v_pre) {
+            let v_pre_raw = builder.use_var(Variable::from_u32(local_index));
+            if let ir::ValueDef::Param(outer_header, _) = builder.func.dfg.value_def(v_pre_raw) {
                 environ
                     .stacks
                     .cast_facts
-                    .link_loop_param(outer_header, local_index, v_pre);
+                    .link_loop_param(outer_header, local_index, v_pre_raw);
             }
+            let v_pre = builder.func.dfg.resolve_aliases(v_pre_raw);
             let has_fresh_len = environ
                 .fresh_array_const_len(&builder.func, v_pre)
                 .is_some();
@@ -4607,8 +4665,8 @@ fn offscript_leave_frame(
         },
         _ => None,
     };
-    if let Some((value, ty)) = fact {
-        environ.stacks.cast_facts.add(value, ty);
+    if let Some(fact) = fact {
+        environ.stacks.cast_facts.apply_branch_fact(fact);
     }
     let joined_result = match *frame {
         ControlStackFrame::If {
@@ -4627,6 +4685,7 @@ fn offscript_gc_access(
     validator: &FuncValidator<impl WasmModuleResources>,
     op: &Operator,
     operand_types: &[WasmValType],
+    builder: &FunctionBuilder,
     environ: &mut FuncEnvironment<'_>,
 ) {
     environ.stacks.cast_facts.non_null_access = None;
@@ -4658,7 +4717,8 @@ fn offscript_gc_access(
         return;
     };
     let reference = environ.stacks.stack[environ.stacks.stack.len() - 1 - depth];
-    if !ty.nullable || environ.stacks.cast_facts.non_null(reference, None) {
+    let resolved = builder.func.dfg.resolve_aliases(reference);
+    if !ty.nullable || environ.stacks.cast_facts.non_null(resolved, None) {
         environ.stacks.cast_facts.non_null_access = Some(reference);
         return;
     }
@@ -4671,7 +4731,7 @@ fn offscript_gc_access(
         },
     };
     if let Some(ty) = offscript_cast_target(validator, false, heap_type) {
-        environ.stacks.cast_facts.add(reference, ty);
+        environ.stacks.cast_facts.add(resolved, ty);
     }
 }
 
