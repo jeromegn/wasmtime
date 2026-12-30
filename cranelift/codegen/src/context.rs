@@ -211,6 +211,8 @@ impl Context {
                     self.egraph_pass(isa, ctrl_plane)?;
                 }
             }
+            // Offscript: after the last pass that looks at single fields.
+            crate::zero_stores::run(&mut self.func);
         }
 
         Ok(())

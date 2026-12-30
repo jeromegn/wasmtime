@@ -2671,6 +2671,10 @@ impl FunctionCompiler<'_> {
             self.cx.template_job.take().filter(|job| job.verify || job.templates.is_open());
         let context = &mut self.cx.codegen_context;
         let isa = &*self.compiler.isa;
+        crate::func_environ::gc::object_addresses::recompute_object_addresses(
+            isa.pointer_bytes(),
+            &mut context.func,
+        );
         context.func.params.record_block_emission =
             template_job.as_ref().is_some_and(|job| !job.verify);
         // Cached code has no template, and verification needs a real compile.

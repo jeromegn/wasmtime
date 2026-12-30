@@ -16,6 +16,9 @@ pub enum Amode<R: AsReg> {
         trap: Option<TrapCode>,
         /// Offscript: whether the address is relative to the `gs` segment base.
         gs: bool,
+        /// Offscript: whether the registers and the displacement are added
+        /// modulo 2^32, which ignores the registers' upper halves.
+        addr32: bool,
     },
     ImmRegRegShift {
         base: R,
@@ -25,6 +28,9 @@ pub enum Amode<R: AsReg> {
         trap: Option<TrapCode>,
         /// Offscript: whether the address is relative to the `gs` segment base.
         gs: bool,
+        /// Offscript: whether the registers and the displacement are added
+        /// modulo 2^32, which ignores the registers' upper halves.
+        addr32: bool,
     },
     RipRelative {
         target: DeferredTarget,
@@ -41,12 +47,32 @@ impl<R: AsReg> Amode<R> {
     }
 
     /// Offscript: emit the segment override prefix of an address relative to
-    /// the `gs` base. It belongs before every other prefix but after the trap
-    /// is recorded: a fault reports the address of the first prefix.
+    /// the `gs` base and the prefix of a 32-bit address. They belong before
+    /// every other prefix but after the trap is recorded: a fault reports the
+    /// address of the first prefix.
     pub(crate) fn encode_segment_prefix(&self, sink: &mut impl CodeSink) {
-        if let Amode::ImmReg { gs: true, .. } | Amode::ImmRegRegShift { gs: true, .. } = self {
+        if self.gs() {
             sink.put1(0x65);
         }
+        if self.addr32() {
+            sink.put1(0x67);
+        }
+    }
+
+    /// Offscript: whether the address is relative to the `gs` segment base.
+    fn gs(&self) -> bool {
+        matches!(
+            self,
+            Amode::ImmReg { gs: true, .. } | Amode::ImmRegRegShift { gs: true, .. }
+        )
+    }
+
+    /// Offscript: whether the address, less its segment base, has 32 bits.
+    fn addr32(&self) -> bool {
+        matches!(
+            self,
+            Amode::ImmReg { addr32: true, .. } | Amode::ImmRegRegShift { addr32: true, .. }
+        )
     }
 
     /// Return the [`RexPrefix`] for each variant of this [`Amode`].
@@ -192,16 +218,20 @@ pub enum DeferredTarget {
 
 impl<R: AsReg> core::fmt::Display for Amode<R> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let pointer_width = Size::Quadword;
+        let pointer_width = if self.addr32() {
+            Size::Doubleword
+        } else {
+            Size::Quadword
+        };
         // XED prints no space after the commas and always states the scale.
         let xed = f.alternate();
-        if let Amode::ImmReg { gs: true, .. } | Amode::ImmRegRegShift { gs: true, .. } = self {
+        if self.gs() {
             write!(f, "%gs:")?;
         }
         match self {
             Amode::ImmReg { simm32, base, .. } => {
-                // Note: size is always 8; the address is 64 bits,
-                // even if the addressed operand is smaller.
+                // Note: this is the size of the address, not of the addressed
+                // operand.
                 let base = base.to_string(Some(pointer_width));
                 if xed {
                     write!(f, "{simm32:#x}({base})")

@@ -257,6 +257,11 @@ pub struct FunctionStencil {
 ///
 /// Only a `readonly` load matches: the pointer must be the same during the
 /// whole call.
+///
+/// Memory above the pointer is addressed with 32-bit indices: an access that
+/// adds zero-extended 32-bit terms and a constant that is not negative to the
+/// pointer stays within 4 GiB of it. The backend may then add them modulo
+/// 2^32, which needs no zero-extension.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "enable-serde", derive(Serialize, Deserialize))]
 pub struct SegmentBase {

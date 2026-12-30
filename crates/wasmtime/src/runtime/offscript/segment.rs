@@ -180,6 +180,7 @@ mod base {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::prelude::Box;
 
         #[test]
         fn both_ways_agree() {

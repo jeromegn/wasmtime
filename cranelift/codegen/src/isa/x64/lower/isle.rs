@@ -724,10 +724,23 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
     }
 
     fn segment_amode(&mut self, flags: MemFlagsData, terms: &SegmentTerms) -> SyntheticAmode {
-        let flags = flags.with_segment();
+        let mut flags = flags.with_segment();
         let simm32 = terms.offset;
-        let base = self.put_in_reg(terms.base);
-        let amode = match terms.index {
+        // A 32-bit address ignores the upper halves of the registers, so a
+        // value whose definition does not clear them needs no extension.
+        let mut term = |value: Value| {
+            if let Some(narrow) = terms.narrow(self.lower_ctx.dfg(), value)
+                && offscript_address32()
+                && !generated_code::constructor_value32_zeros_upper32(self, narrow)
+            {
+                flags = flags.with_address32();
+                return self.put_in_reg(narrow);
+            }
+            self.put_in_reg(value)
+        };
+        let base = term(terms.base);
+        let index = terms.index.map(|(index, shift)| (term(index), shift));
+        SyntheticAmode::Real(match index {
             None => Amode::ImmReg {
                 simm32,
                 base,
@@ -736,12 +749,11 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
             Some((index, shift)) => Amode::ImmRegRegShift {
                 simm32,
                 base: Gpr::unwrap_new(base),
-                index: Gpr::unwrap_new(self.put_in_reg(index)),
+                index: Gpr::unwrap_new(index),
                 shift,
                 flags,
             },
-        };
-        SyntheticAmode::Real(amode)
+        })
     }
 
     fn offscript_load_zeros_upper(&mut self) -> bool {
@@ -2161,6 +2173,9 @@ pub(crate) struct SegmentTerms {
     base: Value,
     index: Option<(Value, u8)>,
     offset: i32,
+    /// Whether the sum is the same modulo 2^32: every term is a zero-extended
+    /// 32-bit value and the offset is not negative (`SegmentBase`).
+    address32: bool,
 }
 
 impl SegmentTerms {
@@ -2247,12 +2262,44 @@ impl SegmentTerms {
             },
             _ => return None,
         };
+        let extended = |value: Value| match data(value) {
+            Some(&InstructionData::Unary {
+                opcode: Opcode::Uextend,
+                arg,
+            }) => dfg.value_type(arg) == types::I32,
+            _ => false,
+        };
         Some(SegmentTerms {
             base,
             index,
             offset,
+            address32: offset >= 0
+                && extended(base)
+                && index.is_none_or(|(index, _)| extended(index)),
         })
     }
+
+    /// The 32-bit value that `term` extends, if the terms may be added modulo
+    /// 2^32.
+    fn narrow(&self, dfg: &DataFlowGraph, term: Value) -> Option<Value> {
+        if !self.address32 {
+            return None;
+        }
+        match dfg.insts[dfg.value_def(term).inst()?] {
+            InstructionData::Unary {
+                opcode: Opcode::Uextend,
+                arg,
+            } => Some(arg),
+            _ => None,
+        }
+    }
+}
+
+/// Offscript: whether heap accesses may use a 32-bit address instead of a
+/// zero-extension (`OFFSCRIPT_ADDRESS32=0` turns it off, for measurement).
+fn offscript_address32() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OFFSCRIPT_ADDRESS32").as_deref() != Ok("0"))
 }
 
 /// Offscript: whether a load sunk into another instruction gets the full

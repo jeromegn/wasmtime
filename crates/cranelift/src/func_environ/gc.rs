@@ -204,6 +204,7 @@ pub trait GcCompiler {
 mod copying;
 mod drc;
 mod null;
+pub(crate) mod object_addresses;
 
 /// Get the default GC compiler.
 pub fn gc_compiler(func_env: &mut FuncEnvironment<'_>) -> WasmResult<Box<dyn GcCompiler>> {
@@ -5361,6 +5362,34 @@ pub fn translate_array_set(
     Ok(())
 }
 
+/// Offscript: whether an object's header `kind` is `expected` or a subtype of
+/// it, as an `i32`. Of the bits that `VMGcKind::matches` compares, one is set
+/// in no other kind, so a test of that one, which can read the header in place,
+/// decides.
+fn kind_matches(builder: &mut FunctionBuilder<'_>, kind: ir::Value, expected: VMGcKind) -> ir::Value {
+    const EQ: u32 = VMGcKind::EqRef as u32;
+    const ANY: u32 = VMGcKind::AnyRef as u32;
+    const ARRAY: u32 = VMGcKind::ArrayRef as u32;
+    const STRUCT: u32 = VMGcKind::StructRef as u32;
+    const OTHERS: u32 = VMGcKind::ExternRef as u32 | VMGcKind::ExnRef as u32 | ANY;
+    const _: () = {
+        assert!((EQ & !ANY).is_power_of_two() && (EQ & !ANY) & OTHERS == 0);
+        assert!((EQ & !ANY) & ARRAY & STRUCT != 0);
+        assert!((ARRAY & !EQ).is_power_of_two() && (ARRAY & !EQ) & (OTHERS | STRUCT) == 0);
+        assert!((STRUCT & !EQ).is_power_of_two() && (STRUCT & !EQ) & (OTHERS | ARRAY) == 0);
+    };
+    let bit = match expected {
+        VMGcKind::EqRef => EQ & !ANY,
+        VMGcKind::ArrayRef => ARRAY & !EQ,
+        VMGcKind::StructRef => STRUCT & !EQ,
+        _ => unreachable!("no type test asks for {expected:?}"),
+    };
+    let bit = builder.ins().iconst(ir::types::I32, i64::from(bit));
+    let masked = builder.ins().band(kind, bit);
+    let matches = builder.ins().icmp_imm_u(IntCC::NotEqual, masked, 0);
+    builder.ins().uextend(ir::types::I32, matches)
+}
+
 pub fn translate_ref_test(
     func_env: &mut FuncEnvironment<'_>,
     builder: &mut FunctionBuilder<'_>,
@@ -5533,12 +5562,7 @@ pub fn translate_ref_test(
                         WasmHeapType::Array => VMGcKind::ArrayRef,
                         _ => unreachable!(),
                     };
-                    let exp = builder
-                        .ins()
-                        .iconst(ir::types::I32, i64::from(expected_kind.as_u32()));
-                    let and = builder.ins().band(cached_kind, exp);
-                    let cmp = builder.ins().icmp(IntCC::Equal, and, exp);
-                    let mut result = builder.ins().uextend(ir::types::I32, cmp);
+                    let mut result = kind_matches(builder, cached_kind, expected_kind);
                     if test_ty.nullable && val_might_be_null {
                         let is_null =
                             func_env.translate_ref_is_null(builder.cursor(), val, val_ty)?;
@@ -5732,13 +5756,7 @@ pub fn translate_ref_test(
         } else {
             actual_kind
         };
-        // Match the complete kind mask. The other bits are used by the GC.
-        let expected_kind = builder
-            .ins()
-            .iconst(ir::types::I32, i64::from(expected_kind.as_u32()));
-        let and = builder.ins().band(masked_kind, expected_kind);
-        let kind_matches = builder.ins().icmp(IntCC::Equal, and, expected_kind);
-        (builder.ins().uextend(ir::types::I32, kind_matches), masked_kind)
+        (kind_matches(builder, masked_kind, expected_kind), masked_kind)
     };
     let (result, heap_meta) = match test_ty.heap_type {
         WasmHeapType::Any

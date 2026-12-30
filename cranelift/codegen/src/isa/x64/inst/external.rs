@@ -347,6 +347,7 @@ impl From<SyntheticAmode> for asm::Amode<Gpr> {
                 },
                 trap: None,
                 gs: false,
+                addr32: false,
             },
             SyntheticAmode::SlotOffset { simm32 } => asm::Amode::ImmReg {
                 base: Gpr::RSP,
@@ -356,6 +357,7 @@ impl From<SyntheticAmode> for asm::Amode<Gpr> {
                 },
                 trap: None,
                 gs: false,
+                addr32: false,
             },
             SyntheticAmode::ConstantOffset(vcode_constant) => asm::Amode::RipRelative {
                 target: asm::DeferredTarget::Constant(asm::Constant(vcode_constant.as_u32())),
@@ -379,6 +381,7 @@ impl From<Amode> for asm::Amode<Gpr> {
                 base: Gpr::unwrap_new(base),
                 trap: flags.trap_code().map(Into::into),
                 gs: flags.segment(),
+                addr32: flags.address32(),
             },
             Amode::ImmRegRegShift {
                 simm32,
@@ -393,6 +396,7 @@ impl From<Amode> for asm::Amode<Gpr> {
                 simm32: simm32.into(),
                 trap: flags.trap_code().map(Into::into),
                 gs: flags.segment(),
+                addr32: flags.address32(),
             },
             Amode::RipRelative { target } => asm::Amode::RipRelative {
                 target: asm::DeferredTarget::Label(asm::Label(target.as_u32())),

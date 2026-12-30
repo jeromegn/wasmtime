@@ -650,6 +650,7 @@ mod test {
             },
             trap: None,
             gs: false,
+            addr32: false,
         });
         let inst = addq_rvm::<FuzzRegs>::new(FuzzReg::new(7), FuzzReg::new(7), mem);
         let assembled = assemble(&inst.into());

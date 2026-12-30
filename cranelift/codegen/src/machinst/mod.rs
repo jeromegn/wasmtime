@@ -84,6 +84,10 @@ const BIT_BIG_ENDIAN: u16 = 1 << 3;
 /// modes carry it, never CLIF.
 const BIT_SEGMENT: u16 = 1 << 4;
 
+/// Offscript: the address, less its segment base, is a sum modulo 2^32. Only a
+/// backend's own address modes carry it, never CLIF.
+const BIT_ADDRESS32: u16 = 1 << 5;
+
 /// Trap code, if any, for this memory operation.
 const MASK_TRAP_CODE: u16 = ((1 << TRAP_CODE_BITS) - 1) << TRAP_CODE_OFFSET;
 const TRAP_CODE_BITS: u16 = 8;
@@ -107,7 +111,8 @@ pub struct MachMemFlags {
     // - Bit 2: little-endian
     // - Bit 3: big-endian
     // - Bit 4: relative to the segment base (Offscript)
-    // - Bits 5..6: unused
+    // - Bit 5: a 32-bit address within its segment (Offscript)
+    // - Bit 6: unused
     // - Bits 7..14: trap code
     // - Bit 15: can_move
     bits: u16,
@@ -213,6 +218,17 @@ impl MachMemFlags {
     /// Offscript: make the address relative to the segment base.
     pub const fn with_segment(self) -> Self {
         self.with_bit(BIT_SEGMENT)
+    }
+
+    /// Offscript: whether the address, less its segment base, is a sum modulo
+    /// 2^32.
+    pub const fn address32(self) -> bool {
+        self.read_bit(BIT_ADDRESS32)
+    }
+
+    /// Offscript: add the address's terms modulo 2^32.
+    pub const fn with_address32(self) -> Self {
+        self.with_bit(BIT_ADDRESS32)
     }
 
     /// Get the trap code to report if this memory access traps.

@@ -124,6 +124,7 @@ mod scoped_hash_map;
 mod take_and_replace;
 mod unreachable_code;
 mod value_label;
+mod zero_stores;
 
 #[cfg(feature = "souper-harvest")]
 mod souper_harvest;

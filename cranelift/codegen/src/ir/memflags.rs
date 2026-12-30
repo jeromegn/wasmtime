@@ -373,6 +373,18 @@ impl MemFlagsData {
         self
     }
 
+    /// Offscript: whether a backend made the address, less its segment base, a
+    /// sum modulo 2^32.
+    pub(crate) const fn address32(self) -> bool {
+        self.flags.address32()
+    }
+
+    /// Offscript: add the address's terms modulo 2^32.
+    pub(crate) const fn with_address32(mut self) -> Self {
+        self.flags = self.flags.with_address32();
+        self
+    }
+
     /// Get the trap code to report if this memory access traps.
     ///
     /// A `None` trap code indicates that this memory access does not trap.
