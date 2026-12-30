@@ -52,7 +52,7 @@ use core::{alloc::Layout, any::Any, mem, num::NonZeroU32, ptr::NonNull, sync::at
 use wasmtime_environ::copying::{
     ALIGN, ARRAY_LENGTH_OFFSET, CARD_SHIFT, CARD_SIZE, CARD_TABLE_BYTES, CopyingTypeLayouts,
     FORWARDING_REF_OFFSET, HEADER_COPIED_BIT, HEADER_SIZE, InlineTraceInfo, MIN_OBJECT_SIZE,
-    UNIKERNEL_FIXED_CARD_TABLE_BASE, UNIKERNEL_FIXED_GC_HEAP_BASE,
+    CARD_TABLE_BELOW_HEAP, UNIKERNEL_FIXED_CARD_TABLE_BASE, UNIKERNEL_FIXED_GC_HEAP_BASE,
 };
 use wasmtime_environ::{
     GcArrayLayout, GcStructLayout, GcTypeLayouts, POISON, VMGcKind, VMSharedTypeIndex, gc_assert,
@@ -366,8 +366,14 @@ unsafe impl GcRuntime for MarkCompactCollector {
     }
 
     fn new_gc_heap(&self, engine: &Engine) -> Result<Box<dyn GcHeap>> {
-        let fixed = engine.tunables().unikernel_fixed_gc_heap;
-        Ok(Box::new(MarkCompactHeap::new(self.generational, fixed)?) as _)
+        let cards = if engine.tunables().unikernel_fixed_gc_heap {
+            CardTablePlace::Fixed
+        } else if engine.tunables().gc_heap_segment {
+            CardTablePlace::BelowHeap
+        } else {
+            CardTablePlace::Anywhere
+        };
+        Ok(Box::new(MarkCompactHeap::new(self.generational, cards)?) as _)
     }
 }
 
@@ -377,21 +383,40 @@ unsafe impl GcRuntime for MarkCompactCollector {
 /// Compiled code writes 1 to a card when it stores a reference into a slot in
 /// it; minor collections scan and clear the cards of the old space.
 struct CardTable {
+    /// Dangling while a table below the heap has no heap.
     table: SendSyncPtr<u8>,
     #[cfg(has_virtual_memory)]
-    _mmap: crate::runtime::vm::Mmap<crate::runtime::vm::mmap::AlignedLength>,
+    _mmap: Option<crate::runtime::vm::Mmap<crate::runtime::vm::mmap::AlignedLength>>,
     #[cfg(not(has_virtual_memory))]
     _bytes: Box<[u8]>,
 }
 
+/// Where compiled code expects the card table.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CardTablePlace {
+    /// Where `VMCopyingHeapData::card_table_biased` says.
+    Anywhere,
+    /// At `UNIKERNEL_FIXED_CARD_TABLE_BASE` (`Tunables::unikernel_fixed_gc_heap`).
+    Fixed,
+    /// `CARD_TABLE_BELOW_HEAP` bytes below the heap, in its memory's mapping,
+    /// which has zero bytes there at first (`Tunables::gc_heap_segment`).
+    BelowHeap,
+}
+
 /// Bytes beyond the 32-bit index space's cards (a field store may end there).
-const CARD_TABLE_SLACK: usize = 4096;
+const CARD_TABLE_SLACK: usize = CARD_TABLE_BELOW_HEAP as usize - CARD_TABLE_BYTES;
 
 impl CardTable {
-    /// `fixed`: at `UNIKERNEL_FIXED_CARD_TABLE_BASE`, which compiled code
-    /// assumes (`Tunables::unikernel_fixed_gc_heap`).
-    fn new(fixed: bool) -> Result<Self> {
+    fn new(place: CardTablePlace) -> Result<Self> {
+        let fixed = place == CardTablePlace::Fixed;
         let len = CARD_TABLE_BYTES + CARD_TABLE_SLACK;
+        #[cfg(has_virtual_memory)]
+        if place == CardTablePlace::BelowHeap {
+            return Ok(CardTable {
+                table: SendSyncPtr::new(NonNull::dangling()),
+                _mmap: None,
+            });
+        }
         #[cfg(has_virtual_memory)]
         {
             let mmap = if fixed {
@@ -406,13 +431,13 @@ impl CardTable {
             };
             Ok(CardTable {
                 table: SendSyncPtr::new(mmap.as_non_null()),
-                _mmap: mmap,
+                _mmap: Some(mmap),
             })
         }
         #[cfg(not(has_virtual_memory))]
         {
-            if fixed {
-                bail!("`unikernel_fixed_gc_heap` requires virtual memory");
+            if place != CardTablePlace::Anywhere {
+                bail!("a card table at a fixed place requires virtual memory");
             }
             let mut bytes = alloc::vec![0u8; len].into_boxed_slice();
             Ok(CardTable {
@@ -665,14 +690,14 @@ impl Nursery {
         self.pretenure_streak = streak;
     }
 
-    fn new(fixed_card_table: bool) -> Result<Self> {
+    fn new(card_table: CardTablePlace) -> Result<Self> {
         Ok(Nursery {
             start: 0,
             old_end: ALIGN,
             major_live: 0,
             tail_collections: false,
             prefix: Prefix::default(),
-            cards: CardTable::new(fixed_card_table)?,
+            cards: CardTable::new(card_table)?,
             crossing: Vec::new(),
             crossing_valid: true,
             young_extern_refs: None,
@@ -876,9 +901,8 @@ struct MarkCompactHeap {
     /// For every type that we have allocated in this heap, how do we trace it?
     trace_infos: TraceInfos,
 
-    /// Offscript: the heap and card table are at fixed addresses
-    /// (`Tunables::unikernel_fixed_gc_heap`).
-    fixed: bool,
+    /// Offscript: where the card table is.
+    card_table: CardTablePlace,
 
     /// Count of how many no-gc scopes we are currently within.
     no_gc_count: u64,
@@ -1087,19 +1111,20 @@ impl MarkCompactHeap {
         }
     }
 
-    fn new(generational: bool, fixed: bool) -> Result<Self> {
+    fn new(generational: bool, card_table: CardTablePlace) -> Result<Self> {
         log::trace!(
-            "allocating new mark-compact heap (generational: {generational}, fixed: {fixed})"
+            "allocating new mark-compact heap (generational: {generational}, \
+             cards: {card_table:?})"
         );
         let vmctx_data = VMCopyingHeapDataCell::default();
         let nursery = if generational {
-            Some(Box::new(Nursery::new(fixed)?))
+            Some(Box::new(Nursery::new(card_table)?))
         } else {
             None
         };
         Ok(Self {
             trace_infos: TraceInfos::new(),
-            fixed,
+            card_table,
             no_gc_count: 0,
             memory: None,
             vmmemory: None,
@@ -1178,11 +1203,16 @@ impl MarkCompactHeap {
             // the memory is attached or replaced (it may move as it grows).
             let base = self.vmmemory.as_ref().unwrap().base.as_ptr() as usize;
             assert!(base.is_multiple_of(CARD_SIZE as usize));
+            if self.card_table == CardTablePlace::BelowHeap {
+                // `MmapMemory` made these bytes accessible.
+                let table = base - CARD_TABLE_BELOW_HEAP as usize;
+                n.cards.table = SendSyncPtr::new(NonNull::new(table as *mut u8).unwrap());
+            }
             let biased = (n.cards.table.as_ptr() as usize).wrapping_sub(base >> CARD_SHIFT);
             // Compiled code with `unikernel_fixed_gc_heap` assumes a zero
             // bias (both addresses are fixed), and never reads this field.
             debug_assert!(
-                !self.fixed || (base as u64 == UNIKERNEL_FIXED_GC_HEAP_BASE && biased == 0),
+                self.card_table != CardTablePlace::Fixed || (base as u64 == UNIKERNEL_FIXED_GC_HEAP_BASE && biased == 0),
                 "unikernel fixed GC heap requires a zero-bias card table \
                  (heap {base:#x}, biased {biased:#x})"
             );
@@ -2978,6 +3008,9 @@ unsafe impl GcHeap for MarkCompactHeap {
         let capacity = self.capacity();
         if let Some(n) = self.nursery.as_deref_mut() {
             n.cards.clear_range(0, capacity);
+            if self.card_table == CardTablePlace::BelowHeap {
+                n.cards.table = SendSyncPtr::new(NonNull::dangling());
+            }
             n.start = 0;
             n.old_end = ALIGN;
             n.major_live = 0;
@@ -3005,7 +3038,7 @@ unsafe impl GcHeap for MarkCompactHeap {
         self.compact_requested = false;
 
         let MarkCompactHeap {
-            fixed: _,
+            card_table: _,
             no_gc_count,
             memory,
             vmmemory,
@@ -4744,7 +4777,7 @@ mod tests {
     // Just under four cards are free in old space, followed by a four-card
     // nursery. The first object extends one granule into card 8.
     fn split_heap() -> MarkCompactHeap {
-        let mut heap = MarkCompactHeap::new(true, false).unwrap();
+        let mut heap = MarkCompactHeap::new(true, CardTablePlace::Anywhere).unwrap();
         heap.place_nursery(16 * CARD_SIZE);
         assert_eq!(heap.allocate_large(8 * CARD_SIZE).unwrap(), Some(ALIGN));
         let n = heap.nursery.as_deref_mut().unwrap();

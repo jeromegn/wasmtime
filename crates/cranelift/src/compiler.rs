@@ -277,6 +277,9 @@ impl Compiler {
         // abort for the whole program since the runtime limits configured by
         // the embedder should cause wasm to trap before it reaches that
         // (ensuring the host has enough space as well for its functionality).
+        if self.tunables.gc_heap_segment {
+            context.func.segment_base = Some(func_env.alias_regions.gc_heap_segment_base());
+        }
         if !isa.triple().is_pulley() {
             let store_ctx = func_env
                 .alias_regions

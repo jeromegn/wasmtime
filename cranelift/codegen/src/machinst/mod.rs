@@ -79,6 +79,11 @@ const BIT_LITTLE_ENDIAN: u16 = 1 << 2;
 /// Load multi-byte values from memory in a big-endian format.
 const BIT_BIG_ENDIAN: u16 = 1 << 3;
 
+/// Offscript: the address is relative to the segment base that
+/// `FunctionStencil::segment_base` describes. Only a backend's own address
+/// modes carry it, never CLIF.
+const BIT_SEGMENT: u16 = 1 << 4;
+
 /// Trap code, if any, for this memory operation.
 const MASK_TRAP_CODE: u16 = ((1 << TRAP_CODE_BITS) - 1) << TRAP_CODE_OFFSET;
 const TRAP_CODE_BITS: u16 = 8;
@@ -101,7 +106,8 @@ pub struct MachMemFlags {
     // - Bit 1: readonly
     // - Bit 2: little-endian
     // - Bit 3: big-endian
-    // - Bits 4..6: unused
+    // - Bit 4: relative to the segment base (Offscript)
+    // - Bits 5..6: unused
     // - Bits 7..14: trap code
     // - Bit 15: can_move
     bits: u16,
@@ -197,6 +203,16 @@ impl MachMemFlags {
     /// Set the `readonly` flag, returning new flags.
     pub const fn with_readonly(self) -> Self {
         self.with_bit(BIT_READONLY)
+    }
+
+    /// Offscript: whether the address is relative to the segment base.
+    pub const fn segment(self) -> bool {
+        self.read_bit(BIT_SEGMENT)
+    }
+
+    /// Offscript: make the address relative to the segment base.
+    pub const fn with_segment(self) -> Self {
+        self.with_bit(BIT_SEGMENT)
     }
 
     /// Get the trap code to report if this memory access traps.

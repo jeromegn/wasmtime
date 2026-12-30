@@ -1744,7 +1744,15 @@ impl StoreOpaque {
         }
 
         let gc_store = GcStore::new(index, heap, engine.tunables().gc_zeal_alloc_counter);
+        let segment = engine.tunables().gc_heap_segment;
         *self.vm_store_context.gc_heap.get_mut() = gc_store.vmmemory_definition();
+        if segment {
+            let base = self.vm_store_context.gc_heap.get_mut().base.as_ptr() as usize;
+            // The limit is set exactly while Wasm runs in this store.
+            let running = *self.vm_store_context.stack_limit.get_mut() != usize::MAX;
+            // SAFETY: `Config` leaves the tunable on only if it is supported.
+            unsafe { crate::offscript::segment::heap_created(base, running) }
+        }
         Ok(self.gc_store.insert(gc_store))
     }
 

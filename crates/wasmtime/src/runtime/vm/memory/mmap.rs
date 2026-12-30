@@ -123,6 +123,18 @@ impl MmapMemory {
             None => Mmap::accessible_reserved(HostAlignedByteCount::ZERO, request_bytes)?,
         };
 
+        // Offscript: the GC heap's card table is the end of its pre-guard
+        // region (`Tunables::gc_heap_segment`). It has no guard of its own:
+        // references are 32-bit indices, so no access is below the base.
+        let cards = HostAlignedByteCount::new_rounded_up_u64(memory_tunables.card_table_below_base())?;
+        let cards_start = pre_guard_bytes
+            .checked_sub(cards)
+            .context("no room for a card table below the memory")?;
+        // SAFETY: mmap is not in use right now so it's safe to make it accessible.
+        unsafe {
+            mmap.make_accessible(cards_start, cards)?;
+        }
+
         if minimum > 0 {
             let accessible = HostAlignedByteCount::new_rounded_up(minimum)?;
             // SAFETY: mmap is not in use right now so it's safe to make it accessible.

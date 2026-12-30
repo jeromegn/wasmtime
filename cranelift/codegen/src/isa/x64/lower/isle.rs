@@ -11,7 +11,10 @@ use super::{MergeableLoadSize, is_int_or_ref_ty, is_mergeable_load, lower_to_amo
 use crate::ir::condcodes::{FloatCC, IntCC};
 use crate::ir::immediates::*;
 use crate::ir::types::*;
-use crate::ir::{BlockCall, Inst, InstructionData, LibCall, Opcode, TrapCode, Value, ValueList};
+use crate::ir::{
+    self, BlockCall, DataFlowGraph, Inst, InstructionData, LibCall, Opcode, TrapCode, Value,
+    ValueDef, ValueList,
+};
 use crate::isa::x64::X64Backend;
 use crate::isa::x64::inst::{ReturnCallInfo, args::*, regs};
 use crate::isa::x64::lower::{InsnInput, emit_vm_call};
@@ -24,6 +27,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use cranelift_assembler_x64 as asm;
 use regalloc2::PReg;
+use smallvec::{SmallVec, smallvec};
 
 /// Type representing out-of-line data for calls. This type optional because the
 /// call instruction is also used by Winch to emit calls, but the
@@ -707,6 +711,32 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
     #[inline]
     fn sink_load_128_to_xmm_mem_128(&mut self, load: &SinkableLoad128) -> XmmMem128 {
         XmmMem128::unwrap_new(RegMem::mem(self.sink_load(&load.0)))
+    }
+
+    fn segment_terms(&mut self, addr: Value, offset: Offset32) -> Option<SegmentTerms> {
+        let base = self.lower_ctx.f.segment_base?;
+        SegmentTerms::new(self.lower_ctx.dfg(), base, addr, offset.into())
+    }
+
+    fn segment_amode(&mut self, flags: MemFlagsData, terms: &SegmentTerms) -> SyntheticAmode {
+        let flags = flags.with_segment();
+        let simm32 = terms.offset;
+        let base = self.put_in_reg(terms.base);
+        let amode = match terms.index {
+            None => Amode::ImmReg {
+                simm32,
+                base,
+                flags,
+            },
+            Some((index, shift)) => Amode::ImmRegRegShift {
+                simm32,
+                base: Gpr::unwrap_new(base),
+                index: Gpr::unwrap_new(self.put_in_reg(index)),
+                shift,
+                flags,
+            },
+        };
+        SyntheticAmode::Real(amode)
     }
 
     fn offscript_load_zeros_upper(&mut self) -> bool {
@@ -2118,6 +2148,107 @@ const I8X16_USHR_MASKS: [u8; 128] = [
     0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
     0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
 ];
+
+/// Offscript: an address less the pointer in the segment base register
+/// (`FunctionStencil::segment_base`): `base + (index << shift) + offset`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SegmentTerms {
+    base: Value,
+    index: Option<(Value, u8)>,
+    offset: i32,
+}
+
+impl SegmentTerms {
+    /// Flatten the sum `addr + offset`. `None` unless it adds the segment base
+    /// exactly once to one or two terms and a 32-bit constant.
+    fn new(
+        dfg: &DataFlowGraph,
+        segment: ir::SegmentBase,
+        addr: Value,
+        offset: i32,
+    ) -> Option<Self> {
+        /// More additions than any object access has; bounds the walk.
+        const MAX_ADDS: usize = 6;
+        let data = |value| match dfg.value_def(value) {
+            ValueDef::Result(inst, _) => Some(&dfg.insts[inst]),
+            _ => None,
+        };
+        let is_segment = |data: &InstructionData| match *data {
+            InstructionData::Load {
+                opcode: Opcode::Load,
+                flags,
+                offset,
+                ..
+            } if i32::from(offset) == segment.offset => {
+                let flags = dfg.mem_flags[flags];
+                flags.readonly()
+                    && flags.alias_region().is_some_and(|region| {
+                        dfg.alias_regions[region].user_id == segment.region
+                    })
+            }
+            _ => false,
+        };
+
+        let mut offset = i64::from(offset);
+        let mut found = false;
+        let mut terms: SmallVec<[Value; 4]> = smallvec![];
+        let mut stack: SmallVec<[Value; 8]> = smallvec![addr];
+        let mut adds = 0;
+        while let Some(value) = stack.pop() {
+            match data(value) {
+                Some(&InstructionData::Binary {
+                    opcode: Opcode::Iadd,
+                    args: [x, y],
+                }) if adds < MAX_ADDS => {
+                    adds += 1;
+                    stack.push(y);
+                    stack.push(x);
+                }
+                Some(&InstructionData::UnaryImm {
+                    opcode: Opcode::Iconst,
+                    imm,
+                }) => offset = offset.checked_add(imm.bits())?,
+                Some(data) if !found && is_segment(data) => found = true,
+                _ if terms.len() == 2 => return None,
+                _ => terms.push(value),
+            }
+        }
+        if !found {
+            return None;
+        }
+        let offset = i32::try_from(offset).ok()?;
+        let shifted = |value: Value| match data(value) {
+            Some(&InstructionData::Binary {
+                opcode: Opcode::Ishl,
+                args: [x, amount],
+            }) => match data(amount) {
+                Some(&InstructionData::UnaryImm {
+                    opcode: Opcode::Iconst,
+                    imm,
+                }) => u8::try_from(imm.bits())
+                    .ok()
+                    .filter(|&shift| shift <= 3)
+                    .map(|shift| (x, shift)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let (base, index) = match terms[..] {
+            [base] => (base, None),
+            [x, y] => match (shifted(y), shifted(x)) {
+                (Some(index), _) => (x, Some(index)),
+                (None, Some(index)) => (y, Some(index)),
+                (None, None) => (x, Some((y, 0))),
+            },
+            _ => return None,
+        };
+        Some(SegmentTerms {
+            base,
+            index,
+            offset,
+        })
+    }
+}
 
 /// Offscript: whether a load sunk into another instruction gets the full
 /// `to_amode` address folding (`OFFSCRIPT_SINK_LOAD_AMODE=0` keeps the

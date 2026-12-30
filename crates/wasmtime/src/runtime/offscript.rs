@@ -541,6 +541,8 @@ fn initialize_weak_table(
     tables.publish(&mut *gc.gc_heap, at.as_raw_u32(), array.as_raw_u32())
 }
 
+pub(crate) mod segment;
+
 #[cfg(feature = "gc-copying")]
 mod page_idle;
 #[cfg(feature = "gc-copying")]

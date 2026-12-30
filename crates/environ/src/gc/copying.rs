@@ -60,6 +60,13 @@ pub const CARD_SIZE: u32 = 1 << CARD_SHIFT;
 /// space, so that every slot a store can reach has a card.
 pub const CARD_TABLE_BYTES: usize = ((1u64 << 32) >> CARD_SHIFT) as usize;
 
+/// Offscript: with `Tunables::gc_heap_segment` the card table starts this many
+/// bytes below the GC heap's base, inside its leading guard region, so that
+/// compiled code marks the card of heap index `i` at
+/// `gs:[(i >> CARD_SHIFT) - CARD_TABLE_BELOW_HEAP]`. The last page is slack for
+/// a field store that ends beyond the index space.
+pub const CARD_TABLE_BELOW_HEAP: u32 = CARD_TABLE_BYTES as u32 + 4096;
+
 /// Offscript: the GC heap's base address under
 /// `Tunables::unikernel_fixed_gc_heap` (1 TiB, the start of `PML4[2]` in a
 /// 4-level x86-64 address space). The heap's 4 GiB index space then spans

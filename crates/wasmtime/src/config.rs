@@ -2219,6 +2219,25 @@ impl Config {
         self
     }
 
+    /// Offscript: address GC objects relative to the `gs` segment base, which
+    /// the runtime sets to the GC heap's base while it runs Wasm. Compiled code
+    /// then needs neither loads nor a register for the base.
+    ///
+    /// This is a request. It has an effect only for x86-64 Linux targets, with
+    /// Cranelift and a GC heap that cannot move, and not on a host that
+    /// refuses to set the segment base. Generated code differs, so the outcome
+    /// is part of the compatibility check of serialized modules.
+    ///
+    /// Code in the process that uses `gs` for something else must save it
+    /// around calls into Wasm. Neither the kernel, glibc, musl nor Rust does on
+    /// this platform.
+    ///
+    /// Default: `false`.
+    pub fn offscript_gc_heap_segment(&mut self, enable: bool) -> &mut Self {
+        self.tunables.gc_heap_segment = Some(enable);
+        self
+    }
+
     /// Offscript: place the primary 32-bit static linear memory (`memory 0`)
     /// at the fixed virtual address
     /// `wasmtime_environ::UNIKERNEL_FIXED_LINEAR_MEMORY_BASE`
@@ -3130,6 +3149,44 @@ impl Config {
             ) {
                 bail!("`unikernel_fixed_linear_memory` is incompatible with the pooling allocator");
             }
+        }
+
+        #[cfg(not(feature = "gc-copying"))]
+        {
+            tunables.gc_heap_segment = false;
+        }
+        #[cfg(feature = "gc-copying")]
+        if tunables.gc_heap_segment {
+            let host = target_lexicon::Triple::host();
+            let target = self.target.as_ref().unwrap_or(&host);
+            let mut supported = target.architecture == target_lexicon::Architecture::X86_64
+                && target.operating_system == target_lexicon::OperatingSystem::Linux;
+            #[cfg(feature = "runtime")]
+            if *target == host {
+                supported = supported && crate::offscript::segment::supported();
+            }
+            // The runtime's own mapping puts the card table below the heap.
+            #[cfg(feature = "runtime")]
+            {
+                supported = supported
+                    && self.mem_creator.is_none()
+                    && matches!(
+                        self.allocation_strategy,
+                        InstanceAllocationStrategy::OnDemand
+                    );
+            }
+            tunables.gc_heap_segment = supported
+                && !tunables.winch_callable
+                && tunables.guard_before_linear_memory
+                && tunables.gc_heap_guard_size
+                    >= u64::from(wasmtime_environ::copying::CARD_TABLE_BELOW_HEAP)
+                && !tunables.unikernel_fixed_gc_heap
+                && !tunables.gc_heap_memory_type().memory_may_move(
+                    &wasmtime_environ::MemoryTunables::new(
+                        &tunables,
+                        wasmtime_environ::MemoryKind::GcHeap,
+                    ),
+                );
         }
 
         Ok((tunables, features))

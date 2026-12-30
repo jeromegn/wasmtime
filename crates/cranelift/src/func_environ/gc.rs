@@ -593,6 +593,65 @@ fn load_biased_card_table(
     load.emit(&mut builder.cursor(), heap_data)
 }
 
+/// Offscript: the card table's address with `Tunables::gc_heap_segment`. The
+/// backend folds the sum into the store's address, which needs no register.
+fn load_card_table_below_heap(
+    func_env: &mut FuncEnvironment<'_>,
+    builder: &mut FunctionBuilder<'_>,
+) -> WasmResult<ir::Value> {
+    let base = func_env.get_gc_heap_base(builder)?;
+    let below = i64::from(wasmtime_environ::copying::CARD_TABLE_BELOW_HEAP);
+    Ok(builder.ins().iadd_imm_s(base, -below))
+}
+
+/// Offscript: the GC heap index of the native address `addr` in the heap, as a
+/// pointer-sized integer. Object accesses compute `addr` as a sum with the
+/// heap's base, so leave that term out instead of subtracting it again.
+fn heap_relative(
+    func_env: &mut FuncEnvironment<'_>,
+    builder: &mut FunctionBuilder<'_>,
+    addr: ir::Value,
+) -> WasmResult<ir::Value> {
+    /// `value` without the term that loads the base, `None` if it has none.
+    fn without_base(
+        builder: &mut FunctionBuilder<'_>,
+        segment: ir::SegmentBase,
+        value: ir::Value,
+        depth: u32,
+    ) -> Option<Option<ir::Value>> {
+        let dfg = &builder.func.dfg;
+        let inst = dfg.value_def(dfg.resolve_aliases(value)).inst()?;
+        match dfg.insts[inst] {
+            ir::InstructionData::Load { flags, offset, .. } => {
+                let region = dfg.mem_flags[flags].alias_region()?;
+                (i32::from(offset) == segment.offset
+                    && dfg.alias_regions[region].user_id == segment.region)
+                    .then_some(None)
+            }
+            ir::InstructionData::Binary {
+                opcode: ir::Opcode::Iadd,
+                args: [x, y],
+            } if depth > 0 => {
+                let (rest, other) = match without_base(builder, segment, x, depth - 1) {
+                    Some(rest) => (rest, y),
+                    None => (without_base(builder, segment, y, depth - 1)?, x),
+                };
+                Some(Some(match rest {
+                    Some(rest) => builder.ins().iadd(rest, other),
+                    None => other,
+                }))
+            }
+            _ => None,
+        }
+    }
+    let segment = func_env.alias_regions.gc_heap_segment_base();
+    if let Some(Some(index)) = without_base(builder, segment, addr, 4) {
+        return Ok(index);
+    }
+    let base = func_env.get_gc_heap_base(builder)?;
+    Ok(builder.ins().isub(addr, base))
+}
+
 /// Offscript: the generational collector's write barrier. Mark the card of
 /// the GC heap slot at the native address `field_addr`, into which a reference
 /// was just stored: `card_table_biased[field_addr >> CARD_SHIFT] = 1`, which
@@ -604,13 +663,22 @@ fn emit_card_mark(
     builder: &mut FunctionBuilder<'_>,
     field_addr: ir::Value,
 ) -> WasmResult<ir::Inst> {
+    let segment = func_env.tunables.gc_heap_segment;
+    let slot = if segment {
+        heap_relative(func_env, builder, field_addr)?
+    } else {
+        field_addr
+    };
     let card = builder
         .ins()
-        .ushr_imm_u(field_addr, i64::from(wasmtime_environ::copying::CARD_SHIFT));
+        .ushr_imm_u(slot, i64::from(wasmtime_environ::copying::CARD_SHIFT));
     // A fixed GC heap's card table is at `UNIKERNEL_FIXED_GC_HEAP_BASE >>
     // CARD_SHIFT`, so the biased table is zero and the card is its address.
     let address = if func_env.tunables.unikernel_fixed_gc_heap {
         card
+    } else if segment {
+        let table = load_card_table_below_heap(func_env, builder)?;
+        builder.ins().iadd(table, card)
     } else {
         let table = load_biased_card_table(func_env, builder);
         builder.ins().iadd(table, card)
@@ -637,13 +705,23 @@ pub(crate) fn emit_card_range_mark(
 ) -> WasmResult<()> {
     use wasmtime_environ::copying::{CARD_SHIFT, CARD_SIZE};
     let pointer_type = func_env.pointer_type();
+    let segment = func_env.tunables.gc_heap_segment;
+    let addr = if segment {
+        heap_relative(func_env, builder, addr)?
+    } else {
+        addr
+    };
     let end = builder.ins().iadd(addr, len);
     let first = builder.ins().ushr_imm_u(addr, i64::from(CARD_SHIFT));
     let end = builder.ins().iadd_imm(end, i64::from(CARD_SIZE - 1));
     let end_card = builder.ins().ushr_imm_u(end, i64::from(CARD_SHIFT));
     // As in `emit_card_mark`: a fixed GC heap's biased card table is zero.
-    let table = (!func_env.tunables.unikernel_fixed_gc_heap)
-        .then(|| load_biased_card_table(func_env, builder));
+    let table = if segment {
+        Some(load_card_table_below_heap(func_env, builder)?)
+    } else {
+        (!func_env.tunables.unikernel_fixed_gc_heap)
+            .then(|| load_biased_card_table(func_env, builder))
+    };
     let region = func_env.alias_regions.gc_card_table_region(builder.func);
 
     let head = builder.create_block();

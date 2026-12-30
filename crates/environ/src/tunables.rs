@@ -242,6 +242,17 @@ define_tunables! {
         /// continue loading their base from `vmctx` and can coexist safely in
         /// the same `Engine` and `Store`.
         pub unikernel_fixed_linear_memory: bool,
+
+        /// Offscript: the runtime keeps the GC heap's base in the `gs` segment
+        /// base while compiled code runs, and compiled code addresses GC
+        /// objects relative to it instead of loading the base.
+        ///
+        /// The generational collector's card table is then at a fixed distance
+        /// below the base (`copying::CARD_TABLE_BELOW_HEAP`).
+        ///
+        /// `Config` leaves this on only for x86-64 Linux targets and a GC heap
+        /// that cannot move and has a large enough leading guard region.
+        pub gc_heap_segment: bool,
     }
 
     pub struct ConfigTunables {
@@ -346,6 +357,7 @@ impl Tunables {
             branch_hinting: false,
             unikernel_fixed_gc_heap: false,
             unikernel_fixed_linear_memory: false,
+            gc_heap_segment: false,
             debug_symbols: true,
         }
     }
@@ -512,6 +524,19 @@ impl<'a> MemoryTunables<'a> {
             MemoryKind::LinearMemory => self.tunables.memory_reservation_for_growth,
             MemoryKind::GcHeap => self.tunables.gc_heap_reservation_for_growth,
         }
+    }
+
+    /// Offscript: how many bytes right below this kind of memory's base hold a
+    /// card table ([`Tunables::gc_heap_segment`]).
+    pub fn card_table_below_base(&self) -> u64 {
+        #[cfg(feature = "gc-copying")]
+        if let MemoryKind::GcHeap = self.kind
+            && self.tunables.gc_heap_segment
+            && self.tunables.collector == Some(Collector::Generational)
+        {
+            return crate::copying::CARD_TABLE_BELOW_HEAP.into();
+        }
+        0
     }
 
     /// Offscript: the fixed address of this kind of memory's base, if it has

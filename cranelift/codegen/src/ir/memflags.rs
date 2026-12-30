@@ -360,6 +360,19 @@ impl MemFlagsData {
         self.flags = self.flags.with_readonly();
         self
     }
+
+    /// Offscript: whether a backend made the address relative to the segment
+    /// base (`FunctionStencil::segment_base`).
+    pub(crate) const fn segment(self) -> bool {
+        self.flags.segment()
+    }
+
+    /// Offscript: make the address relative to the segment base.
+    pub(crate) const fn with_segment(mut self) -> Self {
+        self.flags = self.flags.with_segment();
+        self
+    }
+
     /// Get the trap code to report if this memory access traps.
     ///
     /// A `None` trap code indicates that this memory access does not trap.

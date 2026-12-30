@@ -649,6 +649,7 @@ mod test {
                 offset: None,
             },
             trap: None,
+            gs: false,
         });
         let inst = addq_rvm::<FuzzRegs>::new(FuzzReg::new(7), FuzzReg::new(7), mem);
         let assembled = assemble(&inst.into());

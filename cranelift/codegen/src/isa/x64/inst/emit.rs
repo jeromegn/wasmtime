@@ -1768,6 +1768,7 @@ pub(crate) fn emit(
                 base: Gpr::RDI,
                 simm32: asm::AmodeOffsetPlusKnownOffset::ZERO,
                 trap: None,
+                gs: false,
             })
             .emit(sink, info, state);
         }
@@ -2168,6 +2169,7 @@ fn emit_lea<S>(
                     offset: None,
                 },
             trap: None,
+            gs: false,
         } if dst.as_ref().to_reg() == base => add_mi(
             PairedGpr {
                 read: base,
@@ -2187,6 +2189,7 @@ fn emit_lea<S>(
             scale: asm::Scale::One,
             simm32: asm::AmodeOffset::ZERO,
             trap: None,
+            gs: false,
         } => {
             if dst.as_ref().to_reg() == base {
                 add_rm(

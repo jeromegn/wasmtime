@@ -1381,6 +1381,25 @@ where
         }
     }
 
+    /// Offscript: the load of [`Self::vmstore_context_gc_heap_base_load`], as
+    /// the backend recognizes it (`Tunables::gc_heap_segment`).
+    pub fn gc_heap_segment_base(&self) -> ir::SegmentBase {
+        let offset = self
+            .offsets
+            .get_ptr_size()
+            .vm_store_context()
+            .gc_heap_base()
+            .into();
+        ir::SegmentBase {
+            region: AliasRegionKey::Vm {
+                ty: VmType::VMStoreContext,
+                offset,
+            }
+            .into_raw(),
+            offset: offset.try_into().unwrap(),
+        }
+    }
+
     /// Load the GC heap base pointer (`VMStoreContext::gc_heap.base`).
     ///
     /// The caller supplies the base flags because whether the base pointer is

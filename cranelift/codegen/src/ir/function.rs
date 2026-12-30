@@ -243,6 +243,27 @@ pub struct FunctionStencil {
     /// (`machinst::abi::BOUNDED_STACK_FRAME`). Such a function does not check
     /// the limit. Inlining a function without this mark clears the caller's.
     pub bounded_stack: bool,
+
+    /// Offscript: the load that yields the address in the segment base
+    /// register, `None` if the function may not assume one.
+    pub segment_base: Option<SegmentBase>,
+}
+
+/// Offscript: a pointer that the embedder keeps in the segment base register
+/// (`gs` on x86-64) while the function runs, described by the CLIF load that
+/// reads it from memory. A backend that has such a register addresses memory
+/// relative to it instead of keeping the loaded pointer in a general register;
+/// every other use of the pointer still loads it.
+///
+/// Only a `readonly` load matches: the pointer must be the same during the
+/// whole call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "enable-serde", derive(Serialize, Deserialize))]
+pub struct SegmentBase {
+    /// `AliasRegionData::user_id` of the load's alias region.
+    pub region: u32,
+    /// The load's offset.
+    pub offset: i32,
 }
 
 impl FunctionStencil {
@@ -257,6 +278,7 @@ impl FunctionStencil {
         self.debug_tags.clear();
         self.stack_limit = None;
         self.bounded_stack = false;
+        self.segment_base = None;
     }
 
     /// Create a `ReplaceBuilder` that will replace `inst` with a new
@@ -459,6 +481,7 @@ impl Function {
                 srclocs: SecondaryMap::new(),
                 stack_limit: None,
                 bounded_stack: false,
+                segment_base: None,
                 debug_tags: DebugTags::default(),
             },
             params: FunctionParameters::new(),

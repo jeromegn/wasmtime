@@ -618,9 +618,21 @@ impl FiberResumeState {
             .unwrap_or(ptr::null_mut()..ptr::null_mut());
         let mut executor = self.executor;
         store.swap_executor(&mut executor);
+        let segment = store.engine().tunables().gc_heap_segment.then(|| {
+            // The fiber's Wasm may have last run on another thread, or another
+            // store's may have run on this one.
+            //
+            // SAFETY: `Config` leaves the tunable on only if it is supported,
+            // and this thread has exclusive access to the store.
+            unsafe {
+                let base = (*store.vm_store_context().gc_heap.get()).base;
+                crate::offscript::segment::enter(base.as_ptr() as usize)
+            }
+        });
         PriorFiberResumeState {
             tls,
             mpk,
+            segment,
             executor,
             stack_limit: store.replace_stack_limit(self.stack_limit),
             async_guard_range: store.replace_async_guard_range(async_guard_range),
@@ -672,6 +684,8 @@ impl StoreOpaque {
 struct PriorFiberResumeState {
     tls: crate::runtime::vm::PreviousAsyncWasmCallState,
     mpk: Option<ProtectionMask>,
+    /// Offscript: the segment base of whoever resumed the fiber.
+    segment: Option<crate::offscript::segment::Previous>,
     stack_limit: usize,
     async_guard_range: Range<*mut u8>,
     current_suspend: Option<NonNull<WasmtimeSuspend>>,
@@ -683,6 +697,10 @@ impl PriorFiberResumeState {
     unsafe fn replace(self, store: &mut StoreOpaque) -> FiberResumeState {
         let tls = unsafe { self.tls.restore() };
         let mpk = swap_mpk_states(self.mpk);
+        if let Some(previous) = self.segment {
+            // SAFETY: as in `FiberResumeState::replace`.
+            unsafe { crate::offscript::segment::leave(previous, true) }
+        }
         // No need to save `_my_guard` since we can re-infer it from the fiber
         // that this state is attached to.
         let _my_guard = store.replace_async_guard_range(self.async_guard_range);

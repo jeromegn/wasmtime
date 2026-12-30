@@ -1539,6 +1539,8 @@ pub(crate) struct EntryStoreContext {
     pub last_wasm_entry_sp: usize,
     pub last_wasm_entry_trap_handler: usize,
     pub stack_chain: VMStackChain,
+    /// Offscript: the segment base to restore (`offscript::segment`).
+    segment: Option<crate::offscript::segment::Previous>,
 
     /// We need a pointer to the runtime limits, so we can update them from
     /// `drop`/`exit_wasm`.
@@ -1627,6 +1629,15 @@ impl EntryStoreContext {
             stack_limit = Some(prev_stack);
         }
 
+        let segment = store.0.engine().tunables().gc_heap_segment.then(|| {
+            // SAFETY: `Config` leaves the tunable on only if it is supported,
+            // and only this thread accesses the store.
+            unsafe {
+                let base = (*store.0.vm_store_context().gc_heap.get()).base;
+                crate::offscript::segment::enter(base.as_ptr() as usize)
+            }
+        });
+
         unsafe {
             let vm_store_context = store.0.vm_store_context();
             let initial_stack_information = VmPtr::from(
@@ -1652,6 +1663,7 @@ impl EntryStoreContext {
                 last_wasm_entry_sp: take(&vm_store_context.last_wasm_entry_sp),
                 last_wasm_entry_trap_handler: take(&vm_store_context.last_wasm_entry_trap_handler),
                 stack_chain,
+                segment,
                 vm_store_context,
             }
         }
@@ -1664,6 +1676,12 @@ impl EntryStoreContext {
     #[inline]
     fn exit_wasm(&mut self) {
         unsafe {
+            if let Some(previous) = self.segment.take() {
+                // An outer activation, of this or another store, may go on.
+                let nested = crate::runtime::vm::tls::with(|state| state.is_some());
+                crate::offscript::segment::leave(previous, nested);
+            }
+
             if let Some(limit) = self.stack_limit {
                 *(&*self.vm_store_context).stack_limit.get() = limit;
             }

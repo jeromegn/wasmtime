@@ -14,6 +14,8 @@ pub enum Amode<R: AsReg> {
         base: R,
         simm32: AmodeOffsetPlusKnownOffset,
         trap: Option<TrapCode>,
+        /// Offscript: whether the address is relative to the `gs` segment base.
+        gs: bool,
     },
     ImmRegRegShift {
         base: R,
@@ -21,6 +23,8 @@ pub enum Amode<R: AsReg> {
         scale: Scale,
         simm32: AmodeOffset,
         trap: Option<TrapCode>,
+        /// Offscript: whether the address is relative to the `gs` segment base.
+        gs: bool,
     },
     RipRelative {
         target: DeferredTarget,
@@ -33,6 +37,15 @@ impl<R: AsReg> Amode<R> {
         match self {
             Amode::ImmReg { trap, .. } | Amode::ImmRegRegShift { trap, .. } => *trap,
             Amode::RipRelative { .. } => None,
+        }
+    }
+
+    /// Offscript: emit the segment override prefix of an address relative to
+    /// the `gs` base. It belongs before every other prefix but after the trap
+    /// is recorded: a fault reports the address of the first prefix.
+    pub(crate) fn encode_segment_prefix(&self, sink: &mut impl CodeSink) {
+        if let Amode::ImmReg { gs: true, .. } | Amode::ImmRegRegShift { gs: true, .. } = self {
+            sink.put1(0x65);
         }
     }
 
@@ -182,6 +195,9 @@ impl<R: AsReg> core::fmt::Display for Amode<R> {
         let pointer_width = Size::Quadword;
         // XED prints no space after the commas and always states the scale.
         let xed = f.alternate();
+        if let Amode::ImmReg { gs: true, .. } | Amode::ImmRegRegShift { gs: true, .. } = self {
+            write!(f, "%gs:")?;
+        }
         match self {
             Amode::ImmReg { simm32, base, .. } => {
                 // Note: size is always 8; the address is 64 bits,

@@ -541,6 +541,19 @@
       (to_amode flags (stack_addr _ slot offset1) offset2)
       (stackslot_amode slot offset1 offset2))
 
+;; Offscript: an address that adds the pointer in the segment base register
+;; (`FunctionStencil::segment_base`) to one or two other terms is relative to
+;; `gs`. The pointer then needs no register and, if nothing else uses it, no
+;; load. Only memory accesses may use this: `lea` ignores the segment.
+(rule 3 (to_amode flags addr offset)
+      (if-let terms (segment_terms addr offset))
+      (segment_amode flags terms))
+(type SegmentTerms extern (enum))
+(decl pure partial segment_terms (Value Offset32) SegmentTerms)
+(extern constructor segment_terms segment_terms)
+(decl segment_amode (MemFlagsData SegmentTerms) SyntheticAmode)
+(extern constructor segment_amode segment_amode)
+
 ;; Same as `to_amode`, except that the base address is computed via the addition
 ;; of the two `Value` arguments provided.
 ;;

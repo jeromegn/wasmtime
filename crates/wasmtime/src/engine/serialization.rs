@@ -368,6 +368,7 @@ impl Metadata<'_> {
             gc_heap_initial_size,
             unikernel_fixed_gc_heap,
             unikernel_fixed_linear_memory,
+            gc_heap_segment,
 
             // This doesn't affect compilation, it's just a runtime setting.
             gc_heap_reservation_for_growth: _,
@@ -483,6 +484,11 @@ impl Metadata<'_> {
             "GC heap initial size",
         )?;
         Self::check_bool(gc_heap_may_move, other.gc_heap_may_move, "GC heap may move")?;
+        Self::check_bool(
+            gc_heap_segment,
+            other.gc_heap_segment,
+            "GC heap segment base",
+        )?;
         Self::check_bool(
             unikernel_fixed_gc_heap,
             other.unikernel_fixed_gc_heap,
