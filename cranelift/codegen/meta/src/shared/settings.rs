@@ -262,6 +262,19 @@ pub(crate) fn define() -> SettingGroup {
         false,
     );
 
+    settings.add_num(
+        "stack_limit_slack_log2",
+        "Offscript: the log2 of the stack a function may use below its limit.",
+        r#"
+            A function whose frame is smaller than this compares the stack
+            pointer itself against `stack_limit`, without adding its frame
+            size first, and one that only makes tail calls and has no frame
+            leaves the check to its callees. The embedder must keep at least
+            this much stack below the limit. The default, 0, checks exactly.
+        "#,
+        0,
+    );
+
     // Stack probing options.
 
     settings.add_bool(

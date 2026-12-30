@@ -18,7 +18,7 @@ use core::fmt::{self, Write};
 use core::slice;
 use cranelift_assembler_x64 as asm;
 use smallvec::{SmallVec, smallvec};
-use regalloc2::PRegSet;
+use regalloc2::{PReg, PRegSet};
 
 pub mod args;
 mod emit;
@@ -863,6 +863,27 @@ impl fmt::Debug for Inst {
     }
 }
 
+/// The register an indirect call in a cold block takes its target in: never
+/// an argument or a result, and written by every call.
+fn cold_call_target() -> PReg {
+    regs::r11().to_real_reg().unwrap().into()
+}
+
+/// The arguments and results of a call in a cold block, which may be anywhere
+/// (`CallInfo::cold_saves`).
+fn cold_call_operands(
+    uses: &mut CallArgList,
+    defs: &mut CallRetList,
+    collector: &mut impl OperandVisitor,
+) {
+    for arg in uses {
+        collector.any_use(&mut arg.vreg);
+    }
+    for def in defs {
+        collector.reg_def(&mut def.vreg);
+    }
+}
+
 fn x64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
     // Note: because we need to statically know the indices of each
     // reg in the operands list in order to fetch its allocation
@@ -979,9 +1000,13 @@ fn x64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
                 clobbers,
                 dest,
                 try_call_info,
+                cold_saves,
                 ..
             } = &mut **info;
             debug_assert_ne!(*dest, ExternalName::LibCall(LibCall::Probestack));
+            if *cold_saves != PRegSet::empty() {
+                return cold_call_operands(uses, defs, collector);
+            }
             for CallArgPair { vreg, preg } in uses {
                 collector.reg_fixed_use(vreg, *preg);
             }
@@ -1005,8 +1030,16 @@ fn x64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
                 callee_conv,
                 dest,
                 try_call_info,
+                cold_saves,
                 ..
             } = &mut **info;
+            if *cold_saves != PRegSet::empty() {
+                match dest {
+                    RegMem::Reg { reg } => collector.any_use(reg),
+                    RegMem::Mem { .. } => unreachable!("cold calls take their target in a register"),
+                }
+                return cold_call_operands(uses, defs, collector);
+            }
             match dest {
                 RegMem::Reg { reg } if *callee_conv == CallConv::Winch => {
                     // TODO(https://github.com/bytecodealliance/regalloc2/issues/145):
@@ -1478,9 +1511,28 @@ impl MachInst for Inst {
     fn cold_call_saves(&self) -> PRegSet {
         match self {
             Inst::CallKnown { info } => info.cold_saves,
-            Inst::CallUnknown { info } => info.cold_saves,
+            Inst::CallUnknown { info } if info.cold_saves != PRegSet::empty() => {
+                let mut saves = info.cold_saves;
+                saves.add(cold_call_target());
+                saves
+            }
             _ => PRegSet::empty(),
         }
+    }
+
+    fn cold_call_regs(&self) -> SmallVec<[PReg; 8]> {
+        let (target, uses, defs) = match self {
+            Inst::CallKnown { info } => (None, &info.uses, &info.defs),
+            Inst::CallUnknown { info } => (Some(cold_call_target()), &info.uses, &info.defs),
+            _ => return SmallVec::new(),
+        };
+        let uses = uses.iter().map(|arg| arg.preg);
+        let defs = defs.iter().map(|def| match def.location {
+            RetLocation::Reg(preg, _) => preg,
+            RetLocation::Stack(..) => unreachable!("cold calls return in registers"),
+        });
+        let regs = uses.chain(defs).map(|reg| PReg::from(reg.to_real_reg().unwrap()));
+        target.into_iter().chain(regs).collect()
     }
 
     fn function_alignment() -> FunctionAlignment {

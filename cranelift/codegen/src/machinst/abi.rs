@@ -471,6 +471,15 @@ pub trait ABIMachineSpec {
     /// stack grows downward).
     fn gen_stack_lower_bound_trap(limit_reg: Reg) -> SmallInstVec<Self::I>;
 
+    /// Offscript: the same check against a limit in memory, on targets that
+    /// compare with memory directly.
+    fn gen_stack_lower_bound_trap_in_memory(
+        _base: Reg,
+        _offset: i32,
+    ) -> Option<SmallInstVec<Self::I>> {
+        None
+    }
+
     /// Generate an instruction to compute an address of a stack slot (FP- or
     /// SP-based offset).
     fn gen_get_stack_addr(mem: StackAMode, into_reg: Writable<Reg>) -> Self::I;
@@ -599,6 +608,12 @@ pub trait ABIMachineSpec {
     /// Get the ABI-dependent MachineEnv for managing register allocation.
     fn get_machine_env(flags: &settings::Flags, call_conv: isa::CallConv) -> &MachineEnv;
 
+    /// Offscript: the integer registers that a function saves on entry if it
+    /// writes them, for `machinst::leaf_regs`. Empty turns that off.
+    fn callee_saved_int_regs(_flags: &settings::Flags, _call_conv: isa::CallConv) -> PRegSet {
+        PRegSet::empty()
+    }
+
     /// Get all caller-save registers, that is, registers that we expect
     /// not to be saved across a call to a callee with the given ABI.
     fn get_regs_clobbered_by_call(
@@ -676,13 +691,13 @@ pub struct CallInfo<T> {
     pub try_call_info: Option<TryCallInfo>,
     /// Whether this call is patchable.
     pub patchable: bool,
-    /// Offscript: the registers the callee may clobber that the register
-    /// allocator was not told about, because the call is in a cold block
-    /// (`Callee::make_cold_call`, `VCode::offscript_cold_call_saves`).
-    /// Emission saves those of them that hold live values just before the
-    /// call and restores them just after, so from the caller's point of view
-    /// the call clobbers only its results and argument registers. Empty for
-    /// every other call.
+    /// Offscript: for a call in a cold block, every register the call writes:
+    /// what the callee may clobber, its arguments and its results
+    /// (`Callee::make_cold_call`, `VCode::offscript_cold_calls`). The
+    /// register allocator is told about none of them, nor about the
+    /// registers `uses` and `defs` name: it leaves the arguments and results
+    /// wherever suits the code around the call, and emission moves them and
+    /// keeps the live registers around the call. Empty for every other call.
     pub cold_saves: PRegSet,
 }
 
@@ -1227,6 +1242,11 @@ pub struct Callee<M: ABIMachineSpec> {
     /// manually register-allocated and carefully only use caller-saved
     /// registers and keep nothing live after this sequence of instructions.
     stack_limit: Option<(Reg, SmallInstVec<M::I>)>,
+    /// Offscript: the base register and offset that the last instruction of
+    /// `stack_limit` loads from.
+    stack_limit_slot: Option<(Reg, i32)>,
+    /// Offscript: `FunctionStencil::bounded_stack`.
+    bounded_stack: bool,
 
     _mach: PhantomData<M>,
 }
@@ -1350,6 +1370,9 @@ impl<M: ABIMachineSpec> Callee<M> {
         let stack_limit = f
             .stack_limit
             .map(|gv| gen_stack_limit::<M>(f, sigs, sig, gv));
+        let stack_limit_slot = f
+            .stack_limit
+            .and_then(|gv| stack_limit_slot::<M>(f, sigs, sig, gv));
 
         let tail_args_size = sigs[sig].sized_stack_arg_space;
 
@@ -1370,6 +1393,8 @@ impl<M: ABIMachineSpec> Callee<M> {
             flags,
             isa_flags: isa_flags.clone(),
             stack_limit,
+            stack_limit_slot,
+            bounded_stack: f.bounded_stack,
             _mach: PhantomData,
         })
     }
@@ -1465,6 +1490,25 @@ fn gen_stack_limit<M: ABIMachineSpec>(
     let mut insts = smallvec![];
     let reg = generate_gv::<M>(f, sigs, sig, gv, &mut insts);
     return (reg, insts);
+}
+
+/// Offscript: the largest frame, its setup area included, of a function that
+/// does not check the stack limit (`FunctionStencil::bounded_stack`).
+pub const BOUNDED_STACK_FRAME: u32 = 256;
+
+/// Offscript: the memory operand the last instruction of `gen_stack_limit`
+/// loads, if the limit is loaded.
+fn stack_limit_slot<M: ABIMachineSpec>(
+    f: &ir::Function,
+    sigs: &SigSet,
+    sig: Sig,
+    gv: ir::GlobalValue,
+) -> Option<(Reg, i32)> {
+    let ir::GlobalValueData::Load { base, offset, .. } = f.global_values[gv] else {
+        return None;
+    };
+    let base = generate_gv::<M>(f, sigs, sig, base, &mut smallvec![]);
+    Some((base, offset.into()))
 }
 
 fn generate_gv<M: ABIMachineSpec>(
@@ -1584,6 +1628,20 @@ impl<M: ABIMachineSpec> Callee<M> {
     /// Get the calling convention implemented by this ABI object.
     pub fn call_conv(&self) -> isa::CallConv {
         self.call_conv
+    }
+
+    /// Offscript: see `ABIMachineSpec::callee_saved_int_regs`. Only with
+    /// short entry sequences (`stack_limit_slack_log2`).
+    pub fn callee_saved_int_regs(&self) -> PRegSet {
+        if self.flags.stack_limit_slack_log2() == 0 {
+            return PRegSet::empty();
+        }
+        M::callee_saved_int_regs(&self.flags, self.call_conv)
+    }
+
+    /// Whether the function has stack slots of its own.
+    pub fn has_stackslots(&self) -> bool {
+        self.stackslots_size != 0
     }
 
     /// Get the ABI-dependent MachineEnv for managing register allocation.
@@ -2242,27 +2300,22 @@ impl<M: ABIMachineSpec> Callee<M> {
         }
     }
 
-    /// Offscript: make `info`, a call in a cold block, hide its clobbers
-    /// from the register allocator if the backend supports it
-    /// (`ABIMachineSpec::cold_call_saves_supported`), except the registers
-    /// that carry its arguments. Try-calls (whose exceptional edge restores
-    /// no registers), patchable calls and calls with stack-carried results
-    /// (whose loads use a scratch register after the call) keep their
-    /// clobbers.
+    /// Offscript: make `info`, a call in a cold block, constrain the register
+    /// allocator in nothing, if the backend supports it
+    /// (`ABIMachineSpec::cold_call_saves_supported`): see
+    /// `CallInfo::cold_saves`. Try-calls (whose exceptional edge restores no
+    /// registers), patchable calls and calls with stack-carried results
+    /// (whose loads use a scratch register after the call) stay ordinary
+    /// calls.
     ///
-    /// The argument registers stay clobbered: they are written for the call
-    /// anyway, and hiding them invites the allocator to keep a value that
+    /// Hiding the clobbers alone is worse than hiding nothing: the argument
+    /// registers, still fixed, then invite the allocator to keep a value that
     /// every call takes in the same register (the vmctx, in `rdi`) there
     /// across the cold call, splitting it from its callee-saved home and
-    /// copying it back and forth on hot paths. On the Zoo workloads (x64)
-    /// hiding every clobber cost richards +1.7% and deltablue +0.5%
-    /// instructions; keeping the argument registers clobbered improves all
-    /// six, for less code.
+    /// copying it back and forth on hot paths.
     pub fn make_cold_call<T>(&self, info: &mut CallInfo<T>) {
         if info.try_call_info.is_some()
             || info.patchable
-            || info.clobbers.len() == 0
-            || info.callee_conv == isa::CallConv::PreserveAll
             || !M::cold_call_saves_supported(info.caller_conv, info.callee_conv)
             || info
                 .defs
@@ -2271,16 +2324,16 @@ impl<M: ABIMachineSpec> Callee<M> {
         {
             return;
         }
-        let mut hidden = info.clobbers;
-        for arg in &info.uses {
-            if let Some(preg) = arg.preg.to_real_reg() {
-                hidden.remove(PReg::from(preg));
-            }
+        let mut written = core::mem::replace(&mut info.clobbers, PRegSet::empty());
+        let args = info.uses.iter().map(|arg| arg.preg);
+        let results = info.defs.iter().map(|def| match def.location {
+            RetLocation::Reg(preg, _) => preg,
+            RetLocation::Stack(..) => unreachable!("excluded above"),
+        });
+        for reg in args.chain(results) {
+            written.add(PReg::from(reg.to_real_reg().unwrap()));
         }
-        for preg in hidden {
-            info.clobbers.remove(preg);
-        }
-        info.cold_saves = hidden;
+        info.cold_saves = written;
     }
 
     /// Get the raw offset of a sized stackslot in the slot region.
@@ -2433,12 +2486,38 @@ impl<M: ABIMachineSpec> Callee<M> {
                 frame_layout.setup_area_size
             };
 
+        // Offscript: how much of the stack below the limit a frame may use.
+        let slack = match self.flags.stack_limit_slack_log2() {
+            0 => 0,
+            log2 => 1u32 << log2.min(12),
+        };
+        // The last check on the stack covers a small frame of a function that
+        // was proven to call only a bounded number of others up to theirs.
+        let covered =
+            slack != 0 && self.bounded_stack && total_stacksize <= BOUNDED_STACK_FRAME;
+
         // Leaf functions with zero stack don't need a stack check if one's
         // specified, otherwise always insert the stack check.
-        if total_stacksize > 0 || frame_layout.function_calls != FunctionCalls::None {
+        if (total_stacksize > 0 || frame_layout.function_calls != FunctionCalls::None)
+            && !covered
+        {
             if let Some((reg, stack_limit_load)) = &self.stack_limit {
-                insts.extend(stack_limit_load.clone());
-                self.insert_stack_check(*reg, total_stacksize, &mut insts);
+                if total_stacksize < slack {
+                    let in_memory = self
+                        .stack_limit_slot
+                        .and_then(|(base, offset)| M::gen_stack_lower_bound_trap_in_memory(base, offset));
+                    if let Some(check) = in_memory {
+                        let base = &stack_limit_load[..stack_limit_load.len() - 1];
+                        insts.extend(base.iter().cloned());
+                        insts.extend(check);
+                    } else {
+                        insts.extend(stack_limit_load.clone());
+                        insts.extend(M::gen_stack_lower_bound_trap(*reg));
+                    }
+                } else {
+                    insts.extend(stack_limit_load.clone());
+                    self.insert_stack_check(*reg, total_stacksize, &mut insts);
+                }
             }
 
             if self.flags.enable_probestack() {

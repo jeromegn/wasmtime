@@ -13,8 +13,11 @@
 //! re-reserves the freed page range as `PROT_NONE` (again without `MAP_FIXED`)
 //! and returns it to the free list, coalescing adjacent ranges so long-running
 //! servers with unit replacement/churn do not exhaust the 256 MiB window.
+//!
+//! Part of the window is for code alone (`near_text.rs`).
 
 use super::HostAlignedByteCount;
+use super::near_text::NearText;
 use super::sys::mmap::Mmap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -22,61 +25,90 @@ use core::ops::Range;
 use std::sync::{Mutex, OnceLock};
 
 /// Address space only: inaccessible, and without memory or swap behind it.
-const WINDOW: usize = 256 << 20;
+const WINDOW: usize = 320 << 20;
 
 /// Linux first looks for this much extra room when it maps a file at least
 /// this large, and drops the hint if that does not fit.
 const HUGE_PAGE: usize = 2 << 20;
 
-struct NearArena {
-    window: Range<usize>,
-    /// Disjoint, sorted, coalesced page-aligned `PROT_NONE` ranges currently
-    /// owned by this arena.
-    free: Vec<Range<usize>>,
-}
+/// Disjoint, sorted, coalesced page-aligned ranges.
+#[derive(Default)]
+pub(super) struct FreeList(Vec<Range<usize>>);
 
-impl NearArena {
-    fn insert_coalesced(&mut self, range: Range<usize>) {
+impl FreeList {
+    pub(super) fn new(range: Range<usize>) -> Self {
+        FreeList(vec![range])
+    }
+
+    pub(super) fn insert(&mut self, range: Range<usize>) {
         if range.is_empty() {
             return;
         }
-        debug_assert!(range.start >= self.window.start && range.end <= self.window.end);
-        let pos = self.free.partition_point(|r| r.start < range.start);
-        let merge_prev = pos > 0 && self.free[pos - 1].end == range.start;
-        let merge_next = pos < self.free.len() && range.end == self.free[pos].start;
+        let free = &mut self.0;
+        let pos = free.partition_point(|r| r.start < range.start);
+        let merge_prev = pos > 0 && free[pos - 1].end == range.start;
+        let merge_next = pos < free.len() && range.end == free[pos].start;
         match (merge_prev, merge_next) {
             (true, true) => {
-                let next_end = self.free.remove(pos).end;
-                self.free[pos - 1].end = next_end;
+                let next_end = free.remove(pos).end;
+                free[pos - 1].end = next_end;
             }
             (true, false) => {
-                self.free[pos - 1].end = range.end;
+                free[pos - 1].end = range.end;
             }
             (false, true) => {
-                self.free[pos].start = range.start;
+                free[pos].start = range.start;
             }
             (false, false) => {
-                self.free.insert(pos, range);
+                free.insert(pos, range);
             }
         }
     }
 
-    fn take_range(&mut self, bytes: usize) -> Option<Range<usize>> {
-        let index = self.free.iter().position(|r| r.end - r.start >= bytes)?;
-        let start = self.free[index].start;
+    pub(super) fn take(&mut self, bytes: usize) -> Option<Range<usize>> {
+        let free = &mut self.0;
+        let index = free.iter().position(|r| r.end - r.start >= bytes)?;
+        let start = free[index].start;
         let end = start + bytes;
-        if end == self.free[index].end {
-            self.free.remove(index);
+        if end == free[index].end {
+            free.remove(index);
         } else {
-            self.free[index].start = end;
+            free[index].start = end;
         }
         Some(start..end)
     }
+
+    /// The parts of `range` that are not free.
+    pub(super) fn used(&self, range: Range<usize>) -> impl Iterator<Item = Range<usize>> + '_ {
+        let mut start = range.start;
+        let first = self.0.partition_point(|r| r.end <= range.start);
+        let mut free = self.0[first..].iter();
+        core::iter::from_fn(move || {
+            while start < range.end {
+                let (end, next) = match free.next() {
+                    Some(hole) => (hole.start.min(range.end), hole.end),
+                    None => (range.end, range.end),
+                };
+                let used = start..end;
+                start = next;
+                if !used.is_empty() {
+                    return Some(used);
+                }
+            }
+            None
+        })
+    }
+}
+
+struct NearArena {
+    window: Range<usize>,
+    /// `PROT_NONE` ranges currently owned by this arena.
+    free: FreeList,
 }
 
 impl Drop for NearArena {
     fn drop(&mut self) {
-        for range in self.free.drain(..) {
+        for range in self.free.0.drain(..) {
             if !range.is_empty() {
                 // SAFETY: every range in `self.free` is an owned `PROT_NONE`
                 // mapping reserved by this arena.
@@ -178,7 +210,7 @@ impl Drop for NearHint {
 /// The part of the reservation that no module owns yet, plus a coalescing free
 /// list of ranges returned when modules are dropped.
 #[derive(Default)]
-pub(crate) struct NearCode(OnceLock<Option<Mutex<NearArena>>>);
+pub(crate) struct NearCode(OnceLock<Option<(Mutex<NearArena>, NearText)>>);
 
 impl core::fmt::Debug for NearCode {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -197,12 +229,17 @@ impl NearCode {
                 let start = window.as_send_sync_ptr().as_ptr().addr();
                 let end = start + window.len();
                 if in_reach(&text, start..end) {
-                    // Transfer ownership of the `PROT_NONE` mapping to `NearArena`.
+                    // Transfer ownership of the `PROT_NONE` mapping to
+                    // `NearArena`, and the end of it to `NearText`.
                     core::mem::forget(window);
-                    Some(Mutex::new(NearArena {
+                    // SAFETY: nothing else knows this part of the mapping.
+                    let text = unsafe { NearText::new(start..end) };
+                    let end = text.start();
+                    let arena = NearArena {
                         window: start..end,
-                        free: vec![start..end],
-                    }))
+                        free: FreeList::new(start..end),
+                    };
+                    Some((Mutex::new(arena), text))
                 } else {
                     None
                 }
@@ -210,8 +247,13 @@ impl NearCode {
             .is_some()
     }
 
+    /// The part of the window for code alone.
+    pub(crate) fn text(&self) -> Option<&NearText> {
+        Some(&self.0.get()?.as_ref()?.1)
+    }
+
     fn contains(&self, range: Range<usize>) -> bool {
-        let Some(Some(arena)) = self.0.get() else {
+        let Some(Some((arena, _))) = self.0.get() else {
             return false;
         };
         let Ok(arena) = arena.lock() else {
@@ -241,13 +283,13 @@ impl NearCode {
         if len == 0 {
             return None;
         }
-        let arena = self.0.get()?.as_ref()?;
+        let (arena, _) = self.0.get()?.as_ref()?;
         let mut room = HostAlignedByteCount::new_rounded_up(len).ok()?;
         if room.byte_count() >= HUGE_PAGE {
             let padded = room.byte_count().checked_add(HUGE_PAGE)?;
             room = HostAlignedByteCount::new_rounded_up(padded).ok()?;
         }
-        let range = arena.lock().ok()?.take_range(room.byte_count())?;
+        let range = arena.lock().ok()?.free.take(room.byte_count())?;
         // SAFETY: `range` was exclusively owned `PROT_NONE` memory inside our
         // window; unmapping it opens it for the caller's hinted `mmap`.
         let unmapped = unsafe {
@@ -259,7 +301,7 @@ impl NearCode {
         };
         if !unmapped {
             if let Ok(mut guard) = arena.lock() {
-                guard.insert_coalesced(range);
+                guard.free.insert(range);
             }
             return None;
         }
@@ -272,7 +314,7 @@ impl NearCode {
         if range.is_empty() {
             return;
         }
-        let Some(Some(arena)) = self.0.get() else {
+        let Some(Some((arena, _))) = self.0.get() else {
             return;
         };
         let Ok(size) = HostAlignedByteCount::new(range.end - range.start) else {
@@ -288,7 +330,7 @@ impl NearCode {
         };
         if range.start >= guard.window.start && range.end <= guard.window.end {
             core::mem::forget(reserved);
-            guard.insert_coalesced(range);
+            guard.free.insert(range);
         }
     }
 }
@@ -349,6 +391,8 @@ mod tests {
         if !near.reserve(text..text + page) {
             return; // The kernel's choice.
         }
+        // Not the text's part of the window, which starts somewhere else.
+        assert!(near.text().unwrap().start() % HUGE_PAGE == 0);
         // Take three adjacent pieces and return them out of order to verify
         // coalescing into a single range larger than each piece.
         let a = near.take_hint(page * 4).unwrap();

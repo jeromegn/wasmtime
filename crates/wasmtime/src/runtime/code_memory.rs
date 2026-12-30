@@ -42,6 +42,11 @@ pub struct CodeMemory {
     has_native_debug_info: bool,
     custom_code_memory: Option<Arc<dyn CustomCodeMemory>>,
 
+    /// Offscript: the copy of `text` and `unwind` that runs instead of the one
+    /// in `mmap`.
+    #[cfg(has_near_code)]
+    near_text: Option<crate::runtime::vm::near_text::TextLease>,
+
     // Ranges within `self.mmap` of where the particular sections lie.
     text: Range<usize>,
     unwind: Range<usize>,
@@ -54,6 +59,7 @@ pub struct CodeMemory {
     func_name_data: Range<usize>,
     info_data: Range<usize>,
     func_locs: Range<usize>,
+    text_order: Range<usize>,
     module_names: Range<usize>,
     wasm_dwarf: Range<usize>,
     wasm_bytecode: Range<usize>,
@@ -174,6 +180,7 @@ impl CodeMemory {
         let mut func_name_data = 0..0;
         let mut info_data = 0..0;
         let mut func_locs = 0..0;
+        let mut text_order = 0..0;
         let mut module_names = 0..0;
         let mut wasm_dwarf = 0..0;
         let mut wasm_bytecode = 0..0;
@@ -242,6 +249,7 @@ impl CodeMemory {
                 obj::ELF_NAME_DATA => func_name_data = range,
                 obj::ELF_WASMTIME_INFO => info_data = range,
                 obj::ELF_WASMTIME_FUNC_LOCS => func_locs = range,
+                obj::ELF_WASMTIME_TEXT_ORDER => text_order = range,
                 obj::ELF_WASMTIME_MODULE_NAMES => module_names = range,
                 obj::ELF_WASMTIME_DWARF => wasm_dwarf = range,
                 obj::ELF_WASMTIME_WASM_BYTECODE => wasm_bytecode = range,
@@ -298,6 +306,8 @@ impl CodeMemory {
             mmap,
             import_link_rows,
             import_links: None,
+            #[cfg(has_near_code)]
+            near_text: None,
             #[cfg(has_host_compiler_backend)]
             unwind_registration: None,
             #[cfg(feature = "debug-builtins")]
@@ -323,6 +333,7 @@ impl CodeMemory {
             wasm_dwarf,
             info_data,
             func_locs,
+            text_order,
             module_names,
             wasm_data,
             wasm_bytecode,
@@ -380,6 +391,33 @@ impl CodeMemory {
     /// not turn it into a slice.
     pub(crate) fn image_range(&self) -> Range<*const u8> {
         self.mmap.image_range()
+    }
+
+    /// Offscript: moves up to `limit` bytes from the front of the published
+    /// code to huge pages. Returns how many bytes that was.
+    pub(crate) fn offscript_use_huge_pages(&self, limit: usize) -> usize {
+        #[cfg(has_near_code)]
+        if self.published
+            && self.needs_executable
+            && self.custom_code_memory.is_none()
+            && self.mmap.supports_virtual_memory()
+            && self.block_counters.is_empty()
+        {
+            let image = self.image_range();
+            let text = self.text().as_ptr_range();
+            // SAFETY: `publish` made the image read-only and the text also
+            // executable. Without block counters that only changes through
+            // `&mut self`. `mmap` unmaps all of it, whatever is mapped there.
+            return unsafe {
+                crate::runtime::vm::huge_code::back_with_huge_pages(
+                    image.start.expose_provenance()..image.end.addr(),
+                    text.start.addr()..text.end.addr(),
+                    limit,
+                )
+            };
+        }
+        let _ = limit;
+        0
     }
 
     /// Returns the whole image, block counters included.
@@ -522,7 +560,55 @@ impl CodeMemory {
     /// represents.
     #[inline]
     pub fn text(&self) -> &[u8] {
+        #[cfg(has_near_code)]
+        if let Some(near) = &self.near_text {
+            // SAFETY: the lease has the whole text, and it only changes
+            // through `&mut self`.
+            return unsafe { core::slice::from_raw_parts(near.as_ptr(), self.text.len()) };
+        }
         self.section(&self.text)
+    }
+
+    /// Offscript: runs the code from the engine's range for code, where it can
+    /// move to huge pages later. The code in the image is not used then. Does
+    /// nothing if that is not possible.
+    pub(crate) fn offscript_use_near_text(&mut self, engine: &Engine) {
+        #[cfg(has_near_code)]
+        if !self.published
+            && self.import_links.is_none()
+            && self.block_counter_index.is_empty()
+            && self.needs_executable
+            && self.custom_code_memory.is_none()
+            && !engine.tunables().debug_guest
+            && !self.text.is_empty()
+            && self.mmap.supports_virtual_memory()
+            && let Some(file) = self.mmap.original_file()
+        {
+            // Unwind information has the distance to the code it describes, so
+            // it comes along.
+            let page = crate::runtime::vm::host_page_size();
+            let mut end = self.text.end;
+            if !self.unwind.is_empty() {
+                if self.unwind.start != end.next_multiple_of(page) {
+                    return;
+                }
+                end = self.unwind.end;
+            }
+            if self.text.start % page == 0 {
+                self.near_text = engine.near_text(file, self.text.start, end - self.text.start);
+            }
+        }
+        let _ = engine;
+    }
+
+    /// The `.eh_frame` at a fixed distance from `text()`.
+    #[cfg(has_host_compiler_backend)]
+    fn unwind_info(&self) -> *const u8 {
+        #[cfg(has_near_code)]
+        if let Some(near) = &self.near_text {
+            return near.as_ptr().wrapping_add(self.unwind.start - self.text.start);
+        }
+        self.section(&self.unwind).as_ptr()
     }
 
     /// Returns the contents of the `ELF_WASMTIME_DWARF` section.
@@ -609,6 +695,23 @@ impl CodeMemory {
         return Ok(Some(unsafe {
             core::slice::from_raw_parts(bytes.as_ptr().cast(), bytes.len() / 8)
         }));
+        #[cfg(target_endian = "big")]
+        bail!("mapped function locations require a little-endian host");
+    }
+
+    /// The functions sorted by location, if `function_locations` is not.
+    pub fn text_order(&self) -> Result<&[wasmtime_environ::TextRange]> {
+        let bytes = self.section(&self.text_order);
+        if bytes.is_empty() {
+            return Ok(&[]);
+        }
+        ensure!(bytes.len() % 12 == 0, "invalid text order section size");
+        ensure!(bytes.as_ptr().align_offset(4) == 0, "unaligned text order section");
+        // As `function_locations`: TextRange is repr(C), exactly three u32s.
+        #[cfg(target_endian = "little")]
+        return Ok(unsafe {
+            core::slice::from_raw_parts(bytes.as_ptr().cast(), bytes.len() / 12)
+        });
         #[cfg(target_endian = "big")]
         bail!("mapped function locations require a little-endian host");
     }
@@ -705,10 +808,23 @@ impl CodeMemory {
                     if !self.mmap.supports_virtual_memory() {
                         bail!("this target requires virtual memory to be enabled");
                     }
+                    #[cfg(has_near_code)]
+                    if let Some(near) = &mut self.near_text {
+                        near.publish(self.text.len())
+                            .context("unable to make memory executable")?;
+                    }
                     #[cfg(has_virtual_memory)]
-                    self.mmap
-                        .make_executable(self.text.clone(), self.enable_branch_protection)
-                        .context("unable to make memory executable")?;
+                    {
+                        #[cfg(has_near_code)]
+                        let in_image = self.near_text.is_none();
+                        #[cfg(not(has_near_code))]
+                        let in_image = true;
+                        if in_image {
+                            self.mmap
+                                .make_executable(self.text.clone(), self.enable_branch_protection)
+                                .context("unable to make memory executable")?;
+                        }
+                    }
                 }
             }
 
@@ -772,6 +888,8 @@ impl CodeMemory {
     /// If this fails, then the memory remains executable.
     pub fn unpublish(&mut self) -> Result<()> {
         assert!(self.published);
+        #[cfg(has_near_code)]
+        ensure!(self.near_text.is_none(), "code shared with others cannot be edited");
         self.published = false;
 
         if self.text().is_empty() {
@@ -826,6 +944,11 @@ impl CodeMemory {
         // SAFETY: we assert !published, which means we either have
         // not yet applied readonly + execute permissions, or we have
         // undone that and flipped back to read-write via unpublish.
+        // The same goes for `near_text`, which is never unpublished.
+        #[cfg(has_near_code)]
+        if let Some(near) = &mut self.near_text {
+            return unsafe { core::slice::from_raw_parts_mut(near.as_ptr(), self.text.len()) };
+        }
         unsafe { &mut self.mmap.as_mut_slice()[self.text.clone()] }
     }
 
@@ -836,12 +959,11 @@ impl CodeMemory {
         #[cfg(has_host_compiler_backend)]
         {
             let text = self.text();
-            let unwind_info = self.section(&self.unwind);
             let registration = unsafe {
                 crate::runtime::vm::UnwindRegistration::new(
                     text.as_ptr(),
-                    unwind_info.as_ptr(),
-                    unwind_info.len(),
+                    self.unwind_info(),
+                    self.unwind.len(),
                 )
                 .context("failed to create unwind info registration")?
             };

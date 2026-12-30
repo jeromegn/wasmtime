@@ -25,6 +25,15 @@ use core::ptr::NonNull;
 use wasmtime_environ::DefinedTagIndex;
 use wasmtime_environ::packed_option::ReservedValue;
 
+/// An instance's array of staged weak tables, and the count of its used cells.
+/// The count is negative until the instance may stage.
+#[cfg(feature = "gc-copying")]
+#[derive(Clone, Copy)]
+struct WeakStaging {
+    pending: wasmtime_environ::DefinedGlobalIndex,
+    count: wasmtime_environ::DefinedGlobalIndex,
+}
+
 #[derive(Default)]
 pub(crate) struct StoreGcData {
     diagnostics: Option<GcDiagnostics>,
@@ -32,6 +41,10 @@ pub(crate) struct StoreGcData {
     // Instance removal unregisters its group before its slot can be reused.
     cache_globals: HashMap<InstanceId, Vec<(wasmtime_environ::DefinedGlobalIndex, Option<i32>)>>,
     cache_arrays: HashMap<InstanceId, Vec<(wasmtime_environ::DefinedGlobalIndex, wasmtime_environ::GcArrayLayout, Option<wasmtime_environ::DefinedGlobalIndex>)>>,
+    /// Instances that published a weak table, and the globals of those that
+    /// may stage the next ones (`offscript_stage_weak_tables`).
+    #[cfg(feature = "gc-copying")]
+    weak_staging: Vec<(InstanceId, Option<WeakStaging>)>,
     target_utilization_percent: Option<u8>,
     target_utilization_min_capacity: usize,
     growth_target_percent: Option<u8>,
@@ -1202,6 +1215,10 @@ impl StoreOpaque {
             );
         }
 
+        // Staged weak tables are strong references until they are registered.
+        #[cfg(feature = "gc-copying")]
+        self.offscript_drain_weak_tables()?;
+
         // Caches are disposable, not owners. Clear their nullable references
         // and validity words before roots are traced. During a guaranteed minor
         // collection, old-space references (< young_start) cannot move or be
@@ -1215,20 +1232,35 @@ impl StoreOpaque {
         let result = (|| -> Result<()> {
             for (&id, globals) in &caches {
                 if let Some(young_start) = minor_young_start {
-                    let any_young = globals.iter().any(|&(index, reset)| {
+                    let instance = self.instance(id);
+                    // SAFETY: registration validated that a global without a
+                    // reset value holds a nullable GC reference, and instance
+                    // release unregisters the group before slot reuse.
+                    let any_young = globals.iter().any(|&(index, reset)| unsafe {
                         reset.is_none()
-                            && crate::Global::new_instance(self, id, index)
-                                .offscript_is_young_gc_ref(self, young_start)
+                            && instance
+                                .global_ptr(index)
+                                .as_ref()
+                                .as_gc_ref()
+                                .is_some_and(|r| !r.is_i31() && r.as_raw_u32() >= young_start)
                     });
                     if !any_young {
                         continue;
                     }
                 }
+                // A group is cleared as a whole: a validity word must not
+                // outlive a reference it describes.
                 for &(index, reset) in globals {
-                    let value=reset.map_or(crate::Val::AnyRef(None),crate::Val::I32);
-                    // SAFETY: registration validated the mutable global's reset type;
-                    // instance release unregisters the group before slot reuse.
-                    unsafe {crate::Global::new_instance(self,id,index).set_unchecked(self,&value)?;}
+                    // SAFETY: as above; the store is borrowed exclusively and
+                    // no other reference to the definition exists.
+                    unsafe {
+                        let definition = self.instance(id).global_ptr(index).as_mut();
+                        match reset {
+                            Some(value) => *definition.as_i32_mut() = value,
+                            None if definition.as_gc_ref().is_none() => {}
+                            None => definition.write_gc_ref(self, None)?,
+                        }
+                    }
                 }
             }
             Ok(())
@@ -1255,7 +1287,7 @@ impl StoreOpaque {
         // call mutable methods on `self`.
         let mut roots = core::mem::take(&mut self.gc_data.gc_roots_list);
 
-        self.trace_roots(&mut roots, asyncness).await;
+        self.trace_roots(&mut roots, asyncness, minor_young_start).await;
         self.gc_store
             .as_mut()
             .unwrap()
@@ -1309,7 +1341,15 @@ impl StoreOpaque {
         Ok(())
     }
 
-    async fn trace_roots(&mut self, gc_roots_list: &mut GcRootsList, asyncness: Asyncness) {
+    /// `minor_young_start` is the start of the nursery when the collection to
+    /// come is certain to be a minor one, which neither moves nor reclaims
+    /// anything below it.
+    async fn trace_roots(
+        &mut self,
+        gc_roots_list: &mut GcRootsList,
+        asyncness: Asyncness,
+        minor_young_start: Option<u32>,
+    ) {
         log::trace!("Begin trace GC roots");
 
         // We shouldn't have any leftover, stale GC roots.
@@ -1328,7 +1368,7 @@ impl StoreOpaque {
             }
         }
 
-        self.trace_vmctx_roots(gc_roots_list);
+        self.trace_vmctx_roots(gc_roots_list, minor_young_start.unwrap_or(0));
         if asyncness != Asyncness::No {
             self.yield_now().await;
         }
@@ -1537,11 +1577,19 @@ impl StoreOpaque {
         log::trace!("End trace GC roots :: continuations");
     }
 
-    fn trace_vmctx_roots(&mut self, gc_roots_list: &mut GcRootsList) {
+    /// References below `start` are left out.
+    fn trace_vmctx_roots(&mut self, gc_roots_list: &mut GcRootsList, start: u32) {
         log::trace!("Begin trace GC roots :: vmctx");
         // SAFETY: the collection has exclusive access to the Store. The
         // iterator only borrows the index, and yields each definition once.
-        self.for_each_reference_global(|global| unsafe { global.trace_root(self, gc_roots_list) });
+        self.for_each_traced_global(|definition| unsafe {
+            let Some(gc_ref) = (*definition.as_ptr()).as_gc_ref_mut() else {
+                return;
+            };
+            if !gc_ref.is_i31() && gc_ref.as_raw_u32() >= start {
+                gc_roots_list.add_vmgcref_root(gc_ref.into(), "Wasm global");
+            }
+        });
         self.for_each_table(|store, table| table.trace_roots(store, gc_roots_list));
         log::trace!("End trace GC roots :: vmctx");
     }
@@ -2044,9 +2092,101 @@ impl StoreOpaque {
         Ok(())
     }
 
-    pub(crate) fn offscript_unregister_gc_cache_globals(&mut self, id: InstanceId) {
+    pub(crate) fn offscript_unregister_gc_cache_globals(&mut self, id: InstanceId) -> Result<()> {
+        // The staged tables can outlive the instance.
+        #[cfg(feature = "gc-copying")]
+        {
+            self.offscript_drain_weak_tables()?;
+            self.gc_data.weak_staging.retain(|(instance, _)| *instance != id);
+        }
         self.gc_data.cache_globals.remove(&id);
         self.gc_data.cache_arrays.remove(&id);
+        Ok(())
+    }
+
+    /// Called when `instance` published a weak table through the host, which
+    /// is how it learns that it may stage the next ones: the count it exports
+    /// turns from negative to zero. An instance without both exports, or with
+    /// others than expected, keeps publishing each table.
+    #[cfg(feature = "gc-copying")]
+    pub(crate) fn offscript_stage_weak_tables(&mut self, instance: crate::Instance) -> Result<()> {
+        instance.id.assert_belongs_to(self.id());
+        let id = instance.id.instance();
+        if let Some((_, staging)) = self.gc_data.weak_staging.iter().find(|(known, _)| *known == id) {
+            return if staging.is_some() { self.offscript_drain_weak_tables() } else { Ok(()) };
+        }
+        let staging = self.offscript_weak_staging_globals(id);
+        self.gc_data.weak_staging.try_reserve(1)?;
+        self.gc_data.weak_staging.push((id, staging));
+        if let (Some(staging), Some(tables)) = (
+            staging,
+            self.gc_store.as_mut().and_then(|gc| gc.ephemerons.as_deref_mut()),
+        ) {
+            tables.staged = true;
+            // SAFETY: the lookup validated a mutable i32 global of this live
+            // instance, and the store is borrowed exclusively.
+            unsafe {
+                let count = self.instance(id).global_ptr(staging.count).as_mut().as_i32_mut();
+                *count = (*count).max(0);
+            }
+        }
+        self.offscript_drain_weak_tables()
+    }
+
+    #[cfg(feature = "gc-copying")]
+    fn offscript_weak_staging_globals(&self, id: InstanceId) -> Option<WeakStaging> {
+        use wasmtime_environ::EntityIndex;
+        let array_ty = self.gc_store.as_ref()?.ephemerons.as_ref()?.array_ty;
+        let find = |name: &str| {
+            let env = self.instance(id).env_module();
+            let EntityIndex::Global(index) = *env.exports.get(&env.strings.get_atom(name)?)? else {
+                return None;
+            };
+            let index = env.defined_global_index(index)?;
+            Some((index, crate::Global::new_instance(self, id, index)._ty(self)))
+        };
+        let (pending, ty) = find("global/fs_weak_pending")?;
+        let (count, count_ty) = find("global/fs_weak_pending_count")?;
+        let array = match ty.content() {
+            crate::ValType::Ref(r) => match r.heap_type() {
+                crate::HeapType::ConcreteArray(array) => array.type_index(),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        (array == array_ty
+            && ty.mutability().is_var()
+            && count_ty.mutability().is_var()
+            && matches!(count_ty.content(), crate::ValType::I32))
+        .then_some(WeakStaging { pending, count })
+    }
+
+    /// Register the weak tables the guest staged since the last collection.
+    #[cfg(feature = "gc-copying")]
+    fn offscript_drain_weak_tables(&mut self) -> Result<()> {
+        for at in 0..self.gc_data.weak_staging.len() {
+            let (id, Some(staging)) = self.gc_data.weak_staging[at] else {
+                continue;
+            };
+            // SAFETY: the globals were validated for this instance, which is
+            // removed from the list when it is released. The store is
+            // borrowed exclusively.
+            let (pending, cells) = unsafe {
+                let instance = self.instance(id);
+                let count = instance.global_ptr(staging.count).as_mut().as_i32_mut();
+                if *count <= 0 {
+                    continue;
+                }
+                let pending = instance.global_ptr(staging.pending).as_ref().as_gc_ref().map(|r| r.as_raw_u32());
+                (pending, core::mem::take(count).unsigned_abs())
+            };
+            let gc = self.require_gc_store_mut()?;
+            let (Some(pending), Some(tables)) = (pending, gc.ephemerons.as_mut()) else {
+                bail!("staged weak tables without a registry");
+            };
+            tables.drain(&mut *gc.gc_heap, pending, cells)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn offscript_retaining_paths(&mut self, target: u32,

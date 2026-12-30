@@ -337,17 +337,6 @@ impl Global {
     }
 
     #[cfg(feature="gc")]
-    pub(crate) fn offscript_is_young_gc_ref(&self, store: &StoreOpaque, young_start: u32) -> bool {
-        // SAFETY: registration validated that this definition holds a nullable GC ref.
-        unsafe {
-            self.definition(store)
-                .as_ref()
-                .as_gc_ref()
-                .is_some_and(|r| !r.is_i31() && r.as_raw_u32() >= young_start)
-        }
-    }
-
-    #[cfg(feature="gc")]
     pub(crate) fn offscript_clear_cache_array(&self, store:&mut StoreOpaque,
         layout:&wasmtime_environ::GcArrayLayout, minor_young_start: Option<u32>)->Result<bool> {
         // Registration proves nullable GC elements; reading the handle does not
@@ -570,7 +559,7 @@ impl Global {
         self.definition(store).as_ptr().addr()
     }
 
-    fn definition(&self, store: &StoreOpaque) -> NonNull<VMGlobalDefinition> {
+    pub(crate) fn definition(&self, store: &StoreOpaque) -> NonNull<VMGlobalDefinition> {
         self.store.assert_belongs_to(store.id());
         match self.kind {
             VMGlobalKind::Instance(index) => {

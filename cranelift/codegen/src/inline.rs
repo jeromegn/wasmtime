@@ -461,6 +461,9 @@ fn inline_one(
     let parent_frame = allocs.block_frame_of(call_block);
     let new_frame = allocs.begin_frame(parent_frame);
 
+    // Offscript: the callee's own check is gone, so the caller has to check.
+    func.stencil.bounded_stack &= callee.stencil.bounded_stack;
+
     // First, append various callee entity arenas to the end of the caller's
     // entity arenas.
     let entity_map = create_entities(allocs, func, callee, new_frame)?;

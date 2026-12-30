@@ -304,6 +304,11 @@ impl EngineCode {
         self.original_code.clone()
     }
 
+    /// See [`CodeMemory::offscript_use_huge_pages`].
+    pub(crate) fn offscript_use_huge_pages(&self, limit: usize) -> usize {
+        self.original_code.offscript_use_huge_pages(limit)
+    }
+
     /// Returns the concatenated list of all data associated with this wasm
     /// module.
     ///

@@ -61,39 +61,62 @@ Effect: instruction counts are unchanged, and only cycles move.
   to `movl`/`movzbq`/`movzwq`, which write the whole register; integer
   spills and moves are 64-bit. `OFFSCRIPT_LOAD_ZEROS_UPPER=0` turns it
   off. In `offscript.patch`.
-- `src/machinst/abi.rs` (`CallInfo::cold_saves`, `Callee::make_cold_call`,
-  `ABIMachineSpec::cold_call_saves_supported`), `src/machinst/lower.rs`
-  (`Lower::gen_call_info`), `src/machinst/vcode.rs`
-  (`VCode::offscript_cold_call_saves` and emission), `src/machinst/mod.rs`
-  and `src/isa/x64/{abi.rs,inst/mod.rs}` (`MachInst::cold_call_saves`): an
-  ordinary call in a cold block (Wasmtime's allocation slow paths, epoch and
-  lazy-table paths, blocks ending in a trap, hinted branches) tells the
-  register allocator it clobbers only its results and the registers carrying
-  its arguments. After allocation, a liveness pass over physical registers
-  (operand allocations, clobbers and the allocator's moves, to a fixed point
-  over the CFG) finds the callee-clobbered registers live after each such
-  call; emission stores them to spill slots added after the allocator's just
-  before the call and reloads them just after. Values that cross only cold
-  calls then stay in caller-saved registers instead of taking a callee-saved
-  register (saved in the prologue) or being spilled on the hot path. x64 only,
-  SystemV/Tail/Fast callers and callees; try-calls, patchable calls and calls
-  with stack-carried results keep their clobbers. Each function stays
+- Cold calls: `src/machinst/abi.rs` (`CallInfo::cold_saves`,
+  `Callee::make_cold_call`, `ABIMachineSpec::cold_call_saves_supported`),
+  `src/machinst/lower.rs` (`Lower::gen_call_info`), `src/machinst/vcode.rs`
+  (`VCode::offscript_cold_calls` and emission), `src/machinst/{mod,reg}.rs`
+  and `src/isa/x64/{abi.rs,inst/mod.rs}` (`MachInst::cold_call_saves`,
+  `cold_call_regs`). An ordinary call in a cold block (Wasmtime's
+  allocation slow paths, epoch and lazy-table paths, blocks ending in a trap,
+  hinted branches, and the rare calls Wasmtime marks,
+  `crates/cranelift/src/translate/rare_calls.rs`) constrains the register
+  allocator in nothing: it names neither its clobbers nor the fixed registers
+  of its arguments and results, whose operands may be any register or spill
+  slot. Emission then makes that true. A liveness pass over physical
+  registers (operand allocations and the allocator's moves, to a fixed point
+  over the CFG) finds the registers that are live after each such call and
+  that the call may write; these are stored to spill slots added after the
+  allocator's, the arguments are moved to their registers in one parallel
+  move, and after the call the results are moved to where the allocator wants
+  them and the stored registers are reloaded. x64 only,
+  SystemV/Tail/Fast/PreserveAll callees; try-calls, patchable calls and calls
+  with stack-carried results stay ordinary calls. Each function stays
   self-contained (callees are unchanged), so code compiled with and without
   it mixes freely in caches. GC references are unaffected: a reference live
   across a collecting call is in a stack-map slot (`cranelift-frontend`), and
   the stack pointer does not move. `OFFSCRIPT_COLD_PRESERVE_ALL=0` turns it
   off; the caches do not key on it.
-  - Zoo instructions (run minus setup, perf-gate driver, 2026-11-26, against
+  Test: `filetests/runtests/offscript-cold-calls.clif`.
+  - The first version (2026-11-26) hid the clobbers only and kept the
+    argument registers fixed. The allocator then liked to keep the vmctx, an
+    argument of every call, in `rdi` and copied it back and forth on hot
+    paths. Hiding the operands as well: -1.4% to -2.0% instructions on the
+    HTML and JSON routes of a Next.js and a Nuxt app, no measurable change in
+    cycles, and 2.2% more native code in the runtime package.
+  - Zoo instructions of the first version (run minus setup, against
     7372aec58): raytrace -0.6%, richards -0.3%, navier-stokes -1.7%,
-    deltablue -0.3%, splay -1.4%, crypto -1.9%. Whole-module native code
-    +0.26% (richards), the runtime's +0.37%; the runtime's cold compile +0.4%
-    instructions. Its 17,402 cold calls save 9,378 general and 1,009 vector
-    registers in all.
-  - Hiding the argument registers too (every clobber) was worse: richards
-    +1.7% and deltablue +0.5% instructions, runtime code +2.3%, compile +1.9%.
-    The vmctx, an argument of every call, then lived in `rdi` across cold
-    calls and was copied in and out of its callee-saved home on hot paths.
-    Hiding only vector registers gained 0.1-1.5%.
+    deltablue -0.3%, splay -1.4%, crypto -1.9%.
   - Propagating coldness to blocks reached only from cold blocks (or leading
     only into them) changed no workload by more than 0.07% and cost 0.5%
     more code; not kept.
+
+- Leaf registers: `src/machinst/leaf_regs.rs` (new), `src/machinst/compile.rs`,
+  `ABIMachineSpec::callee_saved_int_regs`. The allocator treats a
+  callee-saved register as free, but it costs a push and a pop in every run.
+  A function of at most 2048 instructions whose calls are all cold calls or
+  tail calls and that was given one is allocated a second time without them.
+  The cheaper result by estimated block frequency is kept. Off with
+  `OFFSCRIPT_LEAF_REGS=0`, and in functions without `stack_limit_slack_log2`.
+
+- Light entry sequences: the `stack_limit_slack_log2` setting,
+  `FunctionStencil::bounded_stack`, `src/machinst/abi.rs`,
+  `src/isa/x64/abi.rs`, `src/inline.rs`. With a slack of 2^n bytes below the
+  stack limit, a function whose frame is smaller compares `rsp` with the limit
+  in memory directly (`cmp [limit], rsp; ja`), without computing
+  `limit + frame` in a register first. A function that has no frame and only
+  makes tail calls leaves the check to its callees. `bounded_stack` marks a
+  function whose embedder proved that only a bounded number of unchecked
+  frames can be live above the last check
+  (`wasmtime_environ::bounded_stack_functions`); it omits the check if its own
+  frame stays below `BOUNDED_STACK_FRAME`. Inlining an unmarked callee clears
+  the mark. The default of 0 keeps the exact check.

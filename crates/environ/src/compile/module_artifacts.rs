@@ -260,6 +260,20 @@ impl<'a> ObjectBuilder<'a> {
             data.extend_from_slice(&loc.length.to_le_bytes());
         }
         self.obj.set_section_data(section, data, 4);
+        if !index.text_order().is_empty() {
+            let section = self.obj.add_section(
+                self.obj.segment_name(StandardSegment::Data).to_vec(),
+                obj::ELF_WASMTIME_TEXT_ORDER.as_bytes().to_vec(),
+                SectionKind::ReadOnlyData,
+            );
+            let mut data = Vec::with_capacity(index.text_order().len() * 12);
+            for range in index.text_order() {
+                for word in [range.start, range.length, range.index] {
+                    data.extend_from_slice(&word.to_le_bytes());
+                }
+            }
+            self.obj.set_section_data(section, data, 4);
+        }
         if let Some(names) = info.module.strings.artifact_bytes() {
             let section = self.obj.add_section(
                 self.obj.segment_name(StandardSegment::Data).to_vec(),

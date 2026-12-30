@@ -131,7 +131,9 @@ impl Metadata {
         // search (`offscript_array_search_functions`), so that is part of
         // the callee's fingerprint.
         let searches = crate::func_environ::offscript_array_search_functions(t, types);
+        let equals = crate::func_environ::offscript_array_equal_functions(t, types);
         let codecs = crate::func_environ::offscript_codec_functions(t, types);
+        let scans = crate::func_environ::offscript_byte_scans(t, types);
         let functions: Vec<_> = m
             .functions
             .iter()
@@ -146,16 +148,20 @@ impl Metadata {
                         _ => None,
                     });
                 let search = searches.iter().position(|entry| entry.is_some_and(|(index, _)| index == i));
+                let equal = equals.iter().position(|entry| entry.is_some_and(|(index, _)| index == i));
                 digest(&(
                     f.signature,
                     f.non_collecting,
                     f.bounded_entry,
+                    f.bounded_stack,
                     f.preserve_all,
                     signatures[f.signature.unwrap_module_type_index().as_u32() as usize].unwrap(),
                     import_offset,
                     import_stub,
                     search,
+                    equal,
                     codecs.iter().position(|entry| entry.is_some_and(|entry| entry.index == i)),
+                    scans.iter().position(|entry| entry.is_some_and(|(index, _)| index == i)),
                 ))
             })
             .collect();
@@ -400,6 +406,7 @@ pub(crate) fn engine_key(compiler: &Compiler, emit_debug_checks: bool) -> Key {
     // The diagnostic fallback changes direct-call lowering even with module-
     // wide inlining, whose exact-module key does not use callee metadata.
     crate::func_environ::offscript_codec_bulk_enabled().hash(&mut hash);
+    crate::func_environ::offscript_byte_scans_enabled().hash(&mut hash);
     // A separate namespace and exact vendored compiler/runtime ABI revision.
     hash.write(b"offscript.pretranslation.v2\0");
     hash.write(include_bytes!(concat!(

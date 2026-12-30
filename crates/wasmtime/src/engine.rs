@@ -586,6 +586,7 @@ information about this check\
             | "opt_level" // opt level doesn't change semantics
             | "enable_alias_analysis" // alias analysis-based opts don't change semantics
             | "probestack_size_log2" // probestack above asserted disabled
+            | "stack_limit_slack_log2" // at most a page below the limit
             | "regalloc" // shouldn't change semantics
             | "enable_incremental_compilation_cache_checks" // shouldn't change semantics
             | "enable_atomics" => return Ok(()),
@@ -1196,6 +1197,38 @@ impl Engine {
             let _ = module;
             return false;
         }
+    }
+
+    /// Offscript: moves the code of modules that this engine loaded near its
+    /// runtime (see [`Engine::offscript_reserve_near`]) to huge pages, which
+    /// cost far fewer instruction TLB misses. Returns how many bytes of huge
+    /// pages hold such code now, at most `limit`.
+    ///
+    /// The code may be running and keeps its address, but this makes it private
+    /// memory of this process, and it may take some milliseconds. So call this
+    /// on a background thread once loading has settled, and again after more
+    /// modules were loaded or dropped. Without changes it returns at once.
+    ///
+    /// This is only a preference. Hosts other than x86-64 Linux ignore it, as
+    /// does one without free huge pages.
+    pub fn offscript_use_huge_pages(&self, limit: usize) -> usize {
+        #[cfg(has_near_code)]
+        if let Some(text) = self.inner.near_code.text() {
+            return text.use_huge_pages(limit);
+        }
+        let _ = limit;
+        0
+    }
+
+    /// Maps code from `file` into the range for code.
+    #[cfg(has_near_code)]
+    pub(crate) fn near_text(
+        &self,
+        file: &File,
+        offset: usize,
+        len: usize,
+    ) -> Option<crate::runtime::vm::near_text::TextLease> {
+        crate::runtime::vm::near_text::NearText::map(&self.inner.near_code, file, offset, len)
     }
 
     /// Carve a recyclable near-code address hint for a file mapping of `len` bytes.

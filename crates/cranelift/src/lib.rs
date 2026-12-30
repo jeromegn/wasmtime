@@ -476,7 +476,11 @@ impl BuiltinFunctionSignatures {
 
     fn wasm_signature(&self, builtin: BuiltinFunctionIndex) -> Signature {
         let call_conv = if self.preserve_all_gc_alloc
-            && builtin == BuiltinFunctionIndex::gc_alloc_raw()
+            && (builtin == BuiltinFunctionIndex::gc_alloc_raw()
+                // An entry check's call is almost never made, but any other
+                // convention would keep every argument of every checked
+                // function in a callee-saved register or a spill slot.
+                || builtin == BuiltinFunctionIndex::new_epoch())
         {
             CallConv::PreserveAll
         } else {

@@ -434,6 +434,14 @@ impl Instance {
         }
     }
 
+    #[cfg(feature = "gc")]
+    pub(crate) fn traced_globals(&self) -> Option<&[DefinedGlobalIndex]> {
+        match &self.runtime_info {
+            ModuleRuntimeInfo::Module(module) => module.traced_globals(),
+            ModuleRuntimeInfo::Bare(_) => None,
+        }
+    }
+
     pub(crate) fn env_module(&self) -> &Arc<wasmtime_environ::Module> {
         self.runtime_info.env_module()
     }

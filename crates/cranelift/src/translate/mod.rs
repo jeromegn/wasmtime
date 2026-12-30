@@ -15,6 +15,7 @@ mod code_translator;
 mod environ;
 mod func_translator;
 mod heap;
+mod rare_calls;
 mod stack;
 mod table;
 mod translation_utils;

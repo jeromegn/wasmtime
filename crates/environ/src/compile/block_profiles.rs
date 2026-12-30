@@ -65,6 +65,13 @@ impl BlockProfiles {
         }
     }
 
+    /// How many blocks of a function ran, or 0 if it hardly ran.
+    pub fn heat(&self, function: DefinedFuncIndex) -> u64 {
+        self.get(function).map_or(0, |(_, counts, range)| {
+            counts[range].iter().map(|&count| u64::from(count)).sum()
+        })
+    }
+
     /// A function's fingerprint and where its counters are in the shared
     /// array, or `None` if it hardly ran.
     pub fn get(&self, function: DefinedFuncIndex) -> Option<(u64, &Arc<[u32]>, Range<usize>)> {

@@ -191,7 +191,7 @@ impl GcStore {
         #[cfg(feature = "gc-copying")]
         if let Some(tables) = self.ephemerons.as_mut() {
             tables.after_collection(&mut *self.gc_heap)?;
-            if tables.is_empty() { self.ephemerons = None; }
+            if tables.is_unused() { self.ephemerons = None; }
         }
         self.last_post_gc_allocated_bytes = Some({
             let size = self.gc_heap.post_gc_live_bytes();

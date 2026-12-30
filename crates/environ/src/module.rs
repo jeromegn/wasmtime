@@ -592,6 +592,7 @@ impl Module {
                 func_ref: FuncRefIndex::reserved_value(),
                 non_collecting: false,
                 bounded_entry: false,
+                bounded_stack: false,
                 preserve_all: false,
             })
             .panic_on_oom()
@@ -784,6 +785,10 @@ pub struct FunctionType {
     /// between epoch checks without its entry check
     /// (`bounded_entry_functions`).
     pub bounded_entry: bool,
+    /// Offscript: a defined function whose stack use up to the next check is
+    /// bounded, so it does not check the stack limit
+    /// (`bounded_stack_functions`).
+    pub bounded_stack: bool,
     /// Offscript: an unescaped internal cold Wasm helper compiled with
     /// `CallConv::PreserveAll` so direct calls to it preserve caller registers.
     pub preserve_all: bool,

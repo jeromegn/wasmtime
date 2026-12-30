@@ -122,6 +122,12 @@ impl FuncTranslator {
         // hoisted loads' uses of GC references.
         crate::func_environ::gc::hoist_loop_array_lengths(environ, &mut builder);
 
+        // Offscript: likewise, the safepoint pass spills references where they
+        // are live across a cold call instead of where they are defined.
+        if environ.isa().flags().stack_limit_slack_log2() != 0 {
+            super::rare_calls::mark_rare_calls(builder.func);
+        }
+
         builder.finalize(environ.target_config());
         crate::alias_region::debug_assert_all_mem_insts_have_alias_regions(func);
         log::trace!("translated Wasm to CLIF:\n{}", func.display());

@@ -3363,3 +3363,297 @@ mod wave10d_chained_casts_and_cse {
         Ok(())
     }
 }
+
+mod wave11_inline_memcpy_and_array_search {
+    use super::*;
+
+    fn gc_cfg() -> Config {
+        let mut cfg = Config::new();
+        cfg.wasm_gc(true)
+            .wasm_function_references(true)
+            .wasm_tail_call(true)
+            .wasm_bulk_memory(true)
+            .compiler_inlining(Inlining::Yes)
+            .collector(Collector::Generational)
+            .gc_heap_reservation(4 << 30)
+            .gc_heap_guard_size(2 << 30)
+            .cranelift_debug_verifier(true);
+        cfg
+    }
+
+    const WAT: &str = r#"(module
+        (type $u8arr (array (mut i8)))
+        (type $u16arr (array (mut i16)))
+        (memory (export "mem") 1 1)
+
+        (func $fs_units_index_of_u8
+            (param $arr (ref null $u8arr)) (param $code i32) (param $start i32) (param $end i32)
+            (result i32)
+            (local $len i32) (local $i i32) (local $stop i32)
+            (local.set $len (array.len (local.get $arr)))
+            (if (i32.gt_u (local.get $code) (i32.const 255)) (then (return (i32.const -1))))
+            (local.set $i (select (local.get $start) (i32.const 0) (i32.gt_s (local.get $start) (i32.const 0))))
+            (local.set $stop (select (local.get $end) (local.get $len) (i32.lt_s (local.get $end) (local.get $len))))
+            (block $done
+                (loop $l
+                    (br_if $done (i32.ge_s (local.get $i) (local.get $stop)))
+                    (if (i32.eq (array.get_u $u8arr (local.get $arr) (local.get $i)) (local.get $code))
+                        (then (return (local.get $i))))
+                    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                    (br $l)))
+            (i32.const -1))
+
+        (func $fs_units_index_of_u16
+            (param $arr (ref null $u16arr)) (param $code i32) (param $start i32) (param $end i32)
+            (result i32)
+            (local $len i32) (local $i i32) (local $stop i32)
+            (local.set $len (array.len (local.get $arr)))
+            (if (i32.gt_u (local.get $code) (i32.const 65535)) (then (return (i32.const -1))))
+            (local.set $i (select (local.get $start) (i32.const 0) (i32.gt_s (local.get $start) (i32.const 0))))
+            (local.set $stop (select (local.get $end) (local.get $len) (i32.lt_s (local.get $end) (local.get $len))))
+            (block $done
+                (loop $l
+                    (br_if $done (i32.ge_s (local.get $i) (local.get $stop)))
+                    (if (i32.eq (array.get_u $u16arr (local.get $arr) (local.get $i)) (local.get $code))
+                        (then (return (local.get $i))))
+                    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                    (br $l)))
+            (i32.const -1))
+
+        (func $fs_units_equal_u8
+            (param $a (ref null $u8arr)) (param $a_at i32)
+            (param $b (ref null $u8arr)) (param $b_at i32)
+            (param $len i32)
+            (result i32)
+            (local $i i32)
+            (block $done
+                (loop $l
+                    (br_if $done (i32.ge_s (local.get $i) (local.get $len)))
+                    (if (i32.ne
+                            (array.get_u $u8arr (local.get $a) (i32.add (local.get $a_at) (local.get $i)))
+                            (array.get_u $u8arr (local.get $b) (i32.add (local.get $b_at) (local.get $i))))
+                        (then (return (i32.const 0))))
+                    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                    (br $l)))
+            (i32.const 1))
+
+        (func $fs_units_equal_u16
+            (param $a (ref null $u16arr)) (param $a_at i32)
+            (param $b (ref null $u16arr)) (param $b_at i32)
+            (param $len i32)
+            (result i32)
+            (local $i i32)
+            (block $done
+                (loop $l
+                    (br_if $done (i32.ge_s (local.get $i) (local.get $len)))
+                    (if (i32.ne
+                            (array.get_u $u16arr (local.get $a) (i32.add (local.get $a_at) (local.get $i)))
+                            (array.get_u $u16arr (local.get $b) (i32.add (local.get $b_at) (local.get $i))))
+                        (then (return (i32.const 0))))
+                    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                    (br $l)))
+            (i32.const 1))
+
+        (func (export "dyn_memcpy") (param $dst i32) (param $src i32) (param $len i32)
+            (memory.copy (local.get $dst) (local.get $src) (local.get $len)))
+
+        (func (export "equal_u8")
+            (param $n i32) (param $a_at i32) (param $b_at i32) (param $len i32) (param $diff_at i32)
+            (result i32)
+            (local $a (ref $u8arr)) (local $b (ref $u8arr)) (local $i i32)
+            (local.set $a (array.new $u8arr (i32.const 0) (local.get $n)))
+            (local.set $b (array.new $u8arr (i32.const 0) (local.get $n)))
+            (block $init_done
+                (loop $init
+                    (br_if $init_done (i32.ge_s (local.get $i) (local.get $len)))
+                    (array.set $u8arr (local.get $a) (i32.add (local.get $a_at) (local.get $i))
+                        (i32.and (i32.add (i32.mul (local.get $i) (i32.const 37)) (i32.const 11)) (i32.const 255)))
+                    (array.set $u8arr (local.get $b) (i32.add (local.get $b_at) (local.get $i))
+                        (i32.and (i32.add (i32.mul (local.get $i) (i32.const 37)) (i32.const 11)) (i32.const 255)))
+                    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                    (br $init)))
+            (if (i32.ge_s (local.get $diff_at) (i32.const 0))
+                (then
+                    (array.set $u8arr (local.get $b) (i32.add (local.get $b_at) (local.get $diff_at)) (i32.const 254))))
+            (call $fs_units_equal_u8 (local.get $a) (local.get $a_at) (local.get $b) (local.get $b_at) (local.get $len)))
+
+        (func (export "equal_u16")
+            (param $n i32) (param $a_at i32) (param $b_at i32) (param $len i32) (param $diff_at i32)
+            (result i32)
+            (local $a (ref $u16arr)) (local $b (ref $u16arr)) (local $i i32)
+            (local.set $a (array.new $u16arr (i32.const 0) (local.get $n)))
+            (local.set $b (array.new $u16arr (i32.const 0) (local.get $n)))
+            (block $init_done
+                (loop $init
+                    (br_if $init_done (i32.ge_s (local.get $i) (local.get $len)))
+                    (array.set $u16arr (local.get $a) (i32.add (local.get $a_at) (local.get $i))
+                        (i32.and (i32.add (i32.mul (local.get $i) (i32.const 257)) (i32.const 19)) (i32.const 65535)))
+                    (array.set $u16arr (local.get $b) (i32.add (local.get $b_at) (local.get $i))
+                        (i32.and (i32.add (i32.mul (local.get $i) (i32.const 257)) (i32.const 19)) (i32.const 65535)))
+                    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                    (br $init)))
+            (if (i32.ge_s (local.get $diff_at) (i32.const 0))
+                (then
+                    (array.set $u16arr (local.get $b) (i32.add (local.get $b_at) (local.get $diff_at)) (i32.const 65534))))
+            (call $fs_units_equal_u16 (local.get $a) (local.get $a_at) (local.get $b) (local.get $b_at) (local.get $len)))
+
+        (func (export "equal_oob") (param $a_at i32) (param $b_at i32) (param $len i32) (result i32)
+            (local $a (ref $u8arr)) (local $b (ref $u8arr))
+            (local.set $a (array.new $u8arr (i32.const 1) (i32.const 16)))
+            (local.set $b (array.new $u8arr (i32.const 1) (i32.const 16)))
+            (call $fs_units_equal_u8 (local.get $a) (local.get $a_at) (local.get $b) (local.get $b_at) (local.get $len)))
+
+        (func (export "search_u8") (param $n i32) (param $pos i32) (param $code i32) (param $start i32) (param $end i32) (result i32)
+            (local $a (ref $u8arr))
+            (local.set $a (array.new $u8arr (i32.const 42) (local.get $n)))
+            (if (i32.ge_s (local.get $pos) (i32.const 0))
+                (then (array.set $u8arr (local.get $a) (local.get $pos) (i32.const 99))))
+            (call $fs_units_index_of_u8 (local.get $a) (local.get $code) (local.get $start) (local.get $end)))
+
+        (func (export "search_u16") (param $n i32) (param $pos i32) (param $code i32) (param $start i32) (param $end i32) (result i32)
+            (local $a (ref $u16arr))
+            (local.set $a (array.new $u16arr (i32.const 300) (local.get $n)))
+            (if (i32.ge_s (local.get $pos) (i32.const 0))
+                (then (array.set $u16arr (local.get $a) (local.get $pos) (i32.const 51966))))
+            (call $fs_units_index_of_u16 (local.get $a) (local.get $code) (local.get $start) (local.get $end)))
+
+        (func (export "search_null_traps") (result i32)
+            (call $fs_units_index_of_u8 (ref.null $u8arr) (i32.const 99) (i32.const 0) (i32.const 10)))
+    )"#;
+
+    #[test]
+    fn inline_dynamic_memcpy_overlap_and_simd_array_search_and_replay() -> Result<()> {
+        let engine = Engine::new(&gc_cfg())?;
+        let trainer = OffscriptTrainer::for_precompilation(&engine)?;
+        let wasm = wat::parse_str(WAT)?;
+        let (measured, recording) = trainer.compile(&wasm, 8 << 20)?;
+        {
+            let mut store = Store::new(measured.engine(), ());
+            let inst = Instance::new(&mut store, &measured, &[])?;
+            let mem = inst.get_memory(&mut store, "mem").unwrap();
+            let dyn_memcpy = inst.get_typed_func::<(i32, i32, i32), ()>(&mut store, "dyn_memcpy")?;
+            let search_u8 =
+                inst.get_typed_func::<(i32, i32, i32, i32, i32), i32>(&mut store, "search_u8")?;
+            let search_u16 =
+                inst.get_typed_func::<(i32, i32, i32, i32, i32), i32>(&mut store, "search_u16")?;
+            let equal_u8 =
+                inst.get_typed_func::<(i32, i32, i32, i32, i32), i32>(&mut store, "equal_u8")?;
+            let equal_u16 =
+                inst.get_typed_func::<(i32, i32, i32, i32, i32), i32>(&mut store, "equal_u16")?;
+            let equal_oob =
+                inst.get_typed_func::<(i32, i32, i32), i32>(&mut store, "equal_oob")?;
+            let null_traps = inst.get_typed_func::<(), i32>(&mut store, "search_null_traps")?;
+
+            assert!(null_traps.call(&mut store, ()).is_err());
+            assert_eq!(equal_oob.call(&mut store, (16, 16, 0))?, 1);
+            assert!(equal_oob.call(&mut store, (17, 0, 0)).is_err());
+            assert!(equal_oob.call(&mut store, (0, 17, 0)).is_err());
+            assert!(equal_oob.call(&mut store, (-1, 0, 0)).is_err());
+            assert!(equal_oob.call(&mut store, (0, 0, -1)).is_err());
+            assert!(equal_oob.call(&mut store, (10, 0, 7)).is_err());
+            assert!(equal_oob.call(&mut store, (0, 10, 7)).is_err());
+
+            for len in [0i32, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 125] {
+                let n = len + 16;
+                assert_eq!(equal_u8.call(&mut store, (n, 3, 7, len, -1))?, 1, "u8 eq len={len}");
+                assert_eq!(equal_u16.call(&mut store, (n, 2, 5, len, -1))?, 1, "u16 eq len={len}");
+                for diff in [0, 1, len / 2, (len - 16).max(0), (len - 2).max(0), len - 1] {
+                    if diff >= 0 && diff < len {
+                        assert_eq!(
+                            equal_u8.call(&mut store, (n, 3, 7, len, diff))?,
+                            0,
+                            "u8 diff len={len} diff={diff}"
+                        );
+                        assert_eq!(
+                            equal_u16.call(&mut store, (n, 2, 5, len, diff))?,
+                            0,
+                            "u16 diff len={len} diff={diff}"
+                        );
+                    }
+                }
+            }
+
+            // Exhaustive overlap-safe dynamic `memory.copy` verification across all bucket edges (0..=180)
+            // for disjoint, forward-overlapping, backward-overlapping, and identical ranges.
+            let init: Vec<u8> = (0..512).map(|i| ((i * 73 + 19) & 0xff) as u8).collect();
+            for len in [
+                0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 47, 48, 63, 64, 65, 95,
+                96, 127, 128, 129, 160, 180,
+            ] {
+                for &(dst, src) in &[(256usize, 16usize), (40, 40), (41, 40), (40, 41), (53, 40), (40, 53)] {
+                    let mut expected = init.clone();
+                    expected.copy_within(src..src + len, dst);
+                    mem.data_mut(&mut store)[..512].copy_from_slice(&init);
+                    dyn_memcpy.call(&mut store, (dst as i32, src as i32, len as i32))?;
+                    assert_eq!(
+                        &mem.data(&store)[..512],
+                        &expected[..],
+                        "dyn_memcpy mismatch for len={len} dst={dst} src={src}"
+                    );
+                }
+            }
+
+            // Exhaustive `fs_units_index_of_u8` across scalar (<16), SIMD (16..4095), and host (>=4096),
+            // including unaligned `start` offsets (1, 2, 3, 5, 7) to verify unaligned SIMD loads.
+            for n in [0i32, 1, 2, 7, 15, 16, 17, 31, 32, 33, 47, 64, 79, 4100] {
+                assert_eq!(search_u8.call(&mut store, (n, -1, 99, 0, n))?, -1);
+                assert_eq!(search_u8.call(&mut store, (n, -1, 99, 1, n))?, -1);
+                assert_eq!(search_u8.call(&mut store, (n, -1, 99, 3, n))?, -1);
+                assert_eq!(search_u8.call(&mut store, (n, -1, 256, 0, n))?, -1);
+                assert_eq!(search_u8.call(&mut store, (n, -1, 99, 10, 5))?, -1);
+                for pos in [0, 1, n / 2, (n - 16).max(0), (n - 2).max(0), n - 1] {
+                    if pos >= 0 && pos < n {
+                        assert_eq!(
+                            search_u8.call(&mut store, (n, pos, 99, -5, n + 10))?,
+                            pos,
+                            "u8 hit mismatch n={n} pos={pos}"
+                        );
+                        for unaligned_start in [1, 2, 3, 5, 7] {
+                            if unaligned_start <= pos {
+                                assert_eq!(
+                                    search_u8.call(&mut store, (n, pos, 99, unaligned_start, n))?,
+                                    pos,
+                                    "u8 unaligned hit mismatch n={n} start={unaligned_start} pos={pos}"
+                                );
+                            }
+                        }
+                        if pos > 0 {
+                            assert_eq!(search_u8.call(&mut store, (n, pos, 99, 0, pos))?, -1);
+                        }
+                        assert_eq!(search_u8.call(&mut store, (n, pos, 99, pos, pos + 1))?, pos);
+                    }
+                }
+            }
+
+            // Exhaustive `fs_units_index_of_u16` across scalar (<8), SIMD (8..4095), and host (>=4096).
+            for n in [0i32, 1, 3, 7, 8, 9, 15, 16, 17, 23, 24, 39, 4100] {
+                assert_eq!(search_u16.call(&mut store, (n, -1, 51966, 0, n))?, -1);
+                assert_eq!(search_u16.call(&mut store, (n, -1, 70000, 0, n))?, -1);
+                for pos in [0, 1, n / 2, (n - 8).max(0), (n - 2).max(0), n - 1] {
+                    if pos >= 0 && pos < n {
+                        assert_eq!(
+                            search_u16.call(&mut store, (n, pos, 51966, -3, n + 5))?,
+                            pos,
+                            "u16 hit mismatch n={n} pos={pos}"
+                        );
+                        if pos > 0 {
+                            assert_eq!(search_u16.call(&mut store, (n, pos, 51966, 0, pos))?, -1);
+                        }
+                    }
+                }
+            }
+        }
+
+        let expected = CodeBuilder::new(&engine)
+            .wasm_binary(&wasm, None)?
+            .offscript_block_layout(&measured)?
+            .compile_module_serialized()?;
+        let recording = recording.expect("module should fit in template budget");
+        let bytes = recording.precompile_layout(measured)?;
+        assert_eq!(
+            bytes, expected,
+            "template replay must match fresh layout compilation byte-for-byte"
+        );
+        Ok(())
+    }
+}

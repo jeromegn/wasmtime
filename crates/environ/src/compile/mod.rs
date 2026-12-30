@@ -402,10 +402,16 @@ pub trait Compiler: Send + Sync {
     ///
     /// The second result is the size of the linked native text, including
     /// veneers and alignment, before any counter pages are appended.
+    ///
+    /// Offscript: `heat` is how many blocks of a function ran in a profile, or
+    /// 0. Functions that ran are placed first in the text, the most executed
+    /// blocks per byte first, so that they share few pages. Without heat the
+    /// text has the order of `funcs`. The locations keep that order anyway.
     fn append_code(
         &self,
         obj: &mut Object<'static>,
         funcs: &[(String, FuncKey, Box<dyn Any + Send + Sync>)],
+        heat: &dyn Fn(FuncKey) -> u64,
         import_links: OffscriptImportLinks,
         resolve_reloc: &dyn Fn(usize, FuncKey) -> usize,
     ) -> Result<(Vec<(Option<SymbolId>, FunctionLoc)>, usize)>;

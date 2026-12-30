@@ -492,6 +492,7 @@ opt_level = "none"
 tls_model = "none"
 stack_switch_model = "none"
 libcall_call_conv = "isa_default"
+stack_limit_slack_log2 = 0
 probestack_size_log2 = 12
 probestack_strategy = "outline"
 bb_padding_log2_minus_one = 0

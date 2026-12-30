@@ -165,7 +165,11 @@ mod cow_disabled;
 #[cfg(has_virtual_memory)]
 mod mmap;
 #[cfg(has_near_code)]
+pub(crate) mod huge_code;
+#[cfg(has_near_code)]
 pub(crate) mod near_code;
+#[cfg(has_near_code)]
+pub(crate) mod near_text;
 
 #[allow(unused, reason = "hard to cfg on/off, weird feature interactions")]
 mod send_sync_unsafe_cell;

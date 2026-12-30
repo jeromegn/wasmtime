@@ -169,4 +169,4 @@ pub fn offscript_is_number_type(ty: &WasmSubType) -> bool {
 #[cfg(feature = "compile")]
 mod non_collecting;
 #[cfg(feature = "compile")]
-pub use non_collecting::{bounded_entry_functions, non_collecting_functions, non_collecting_work, NON_COLLECTING_IMPORTS};
+pub use non_collecting::{bounded_entry_functions, bounded_stack_functions, EntryRole, non_collecting_functions, non_collecting_work, NON_COLLECTING_IMPORTS};

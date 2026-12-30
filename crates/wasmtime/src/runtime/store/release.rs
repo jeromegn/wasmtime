@@ -390,7 +390,7 @@ impl StoreOpaque {
             let placeholder = unsafe {
                 crate::vm::assert_ready(self.allocate_placeholder(ondemand, candidate.id, empty))?
             };
-            self.offscript_unregister_gc_cache_globals(candidate.id);
+            self.offscript_unregister_gc_cache_globals(candidate.id)?;
             let mut released = core::mem::replace(&mut self.instances[candidate.id], placeholder);
             unsafe { allocator.deallocate_module(&mut released.handle) };
             drop(released);
@@ -461,6 +461,7 @@ impl StoreOpaque {
                     && a.func_ref == b.func_ref
                     && a.non_collecting == b.non_collecting
                     && a.bounded_entry == b.bounded_entry
+                    && a.bounded_stack == b.bounded_stack
             })
             // The host can call the same functions.
             && a.defined_func_indices().all(|index| {

@@ -36,6 +36,10 @@ impl Form {
 }
 
 fn engine() -> Result<Engine> {
+    engine_with(false)
+}
+
+fn engine_with(light_entries: bool) -> Result<Engine> {
     let mut config = Config::new();
     config
         .wasm_gc(true)
@@ -49,7 +53,8 @@ fn engine() -> Result<Engine> {
         .offscript_accept_block_counters(true)
         // As Offscript does. Otherwise a function in a table is a host entry
         // and never "bounded", and the cycles below lose their point.
-        .offscript_host_entries_for_exports_only(true);
+        .offscript_host_entries_for_exports_only(true)
+        .offscript_light_entries(light_entries);
     Engine::new(&config)
 }
 
@@ -254,7 +259,9 @@ fn indirect_call_cycles_are_interrupted() -> Result<()> {
         100_000,
         r#"
         (type $f (func (param i32)))
-        (table funcref (elem $wrapper $nest_wrapper $ring))
+        ;; The hops are referenced too: an indirect call can enter them, so
+        ;; they check, which only internal functions may omit there.
+        (table funcref (elem $wrapper $nest_wrapper $ring $hop $nest_hop $ring_hop))
 
         ;; `$wrapper` is bounded, so it has no check: the one of its copy of
         ;; `$hop` is the only one in the cycle.
@@ -314,13 +321,15 @@ fn indirect_call_cycles_are_interrupted() -> Result<()> {
 /// Nested copies leave out every check but the outermost caller's.
 #[test]
 fn small_call_tree_checks_once() -> Result<()> {
-    // Exports are never bounded, and `table.size` keeps `$leaf` from being a
-    // non-collecting function, which would have no check in any form.
+    // Exports are not bounded without light entries, and the allocation keeps
+    // `$leaf` from being a non-collecting function, which would have no check
+    // in any form.
     let wat = module(
         100_000,
         r#"
-        (table $t 1 funcref)
-        (func $leaf (export "leaf") (call $step) (drop (table.size $t)))
+        (type $cell (struct))
+        (global $last (mut (ref null $cell)) (ref.null $cell))
+        (func $leaf (export "leaf") (call $step) (global.set $last (struct.new $cell)))
         (func $mid (export "mid") (call $leaf) (call $leaf))
         (func $top (export "top") (call $mid) (call $mid))"#,
     );
@@ -452,4 +461,96 @@ fn inlined_bulk_operations_check_afterwards() -> Result<()> {
         assert_eq!((ticked.steps, ticked.checks), (0, 1), "{form:?}");
         Ok(())
     })
+}
+
+/// With light entries, exports and referenced functions that run boundedly
+/// and call nothing unknown have no check. Every cycle keeps one.
+#[test]
+fn light_entries_check_once_per_cycle() -> Result<()> {
+    let wat = module(
+        100_000,
+        r#"
+        (type $f (func (param i32)))
+        (type $cell (struct))
+        (global $last (mut (ref null $cell)) (ref.null $cell))
+        (table funcref (elem $a $b))
+        (func $leaf (export "leaf") (call $step) (global.set $last (struct.new $cell)))
+        (func $two (export "two") (call $leaf) (call $leaf))
+        ;; Two referenced functions and an internal one call each other.
+        (func $a (export "a") (type $f)
+            (call $step)
+            (call $between (i32.sub (local.get 0) (i32.const 1))))
+        (func $between (param i32)
+            (if (local.get 0) (then
+                (call_indirect (type $f) (local.get 0) (i32.const 1)))))
+        (func $b (type $f)
+            (call_indirect (type $f) (local.get 0) (i32.const 0)))
+        ;; The host brings the cycle back into an export.
+        (func $tick_loop (export "tick_loop") (param i32)
+            (call $step)
+            (call $tick)
+            (if (local.get 0) (then
+                (return_call $tick_loop (i32.sub (local.get 0) (i32.const 1))))))"#,
+    );
+    let module = Module::new(&engine_with(true)?, wat::parse_str(&wat)?)?;
+    assert_eq!(checks(&module, "leaf", &[])?, 0);
+    assert_eq!(checks(&module, "two", &[])?, 0);
+    // `$a` and `$b` check; `$between` is internal and does not.
+    assert_eq!(checks(&module, "a", &[10])?, 19);
+    let stopped = call(&module, "a", &[-1], Epoch::StopAt(10))?;
+    stopped.interrupted();
+    assert_eq!(stopped.steps, 5);
+    let ticked = call(&module, "tick_loop", &[-1], Epoch::Tick)?;
+    ticked.interrupted();
+    assert_eq!(ticked.steps, 1);
+    Ok(())
+}
+
+/// Small frames compare the stack pointer itself with the limit, and
+/// functions that only make tail calls leave the check to their callees.
+/// Unbounded recursion still ends in a stack overflow trap.
+#[test]
+fn light_entries_catch_stack_overflow() -> Result<()> {
+    let wide: String = (0..200).map(|i| format!("(local $l{i} i64)")).collect();
+    let set: String = (0..200)
+        .map(|i| format!("(local.set $l{i} (i64.extend_i32_u (call $next (i32.const {i}))))"))
+        .collect();
+    let sum: String = (0..200)
+        .map(|i| format!("(global.set $sum (i64.add (global.get $sum) (local.get $l{i})))"))
+        .collect();
+    let wat = format!(
+        r#"(module
+            (type $f (func (param i32) (result i32)))
+            (global $sum (mut i64) (i64.const 0))
+            (table funcref (elem $small $hop $large))
+            (func $next (param i32) (result i32) (local.get 0))
+            (func $small (export "small") (type $f)
+                (i32.add (local.get 0)
+                    (call_indirect (type $f) (i32.add (local.get 0) (i32.const 1)) (i32.const 0))))
+            ;; Alternates between a tail-only function and a frame.
+            (func $hop (type $f)
+                (return_call_indirect (type $f) (local.get 0) (i32.const 0)))
+            (func (export "hops") (type $f)
+                (i32.add (local.get 0) (call $hop (i32.add (local.get 0) (i32.const 1)))))
+            (func $large (export "large") (type $f) {wide}
+                {set}
+                (drop (call_indirect (type $f) (local.get 0) (i32.const 2)))
+                {sum}
+                (local.get 0)))"#
+    );
+    for light in [false, true] {
+        let engine = engine_with(light)?;
+        let module = Module::new(&engine, wat::parse_str(&wat)?)?;
+        for name in ["small", "hops", "large"] {
+            let mut store = Store::new(&engine, ());
+            store.set_epoch_deadline(1 << 40);
+            let instance = Instance::new(&mut store, &module, &[])?;
+            let func = instance.get_typed_func::<i32, i32>(&mut store, name)?;
+            for _ in 0..3 {
+                let error = func.call(&mut store, 1).unwrap_err();
+                assert_eq!(error.downcast_ref::<Trap>(), Some(&Trap::StackOverflow), "{name}");
+            }
+        }
+    }
+    Ok(())
 }

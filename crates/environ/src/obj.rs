@@ -183,6 +183,11 @@ impl core::error::Error for ObjectCrateErrorWrapper {}
 /// Fixed-width, little-endian core-module function locations (start, length).
 pub const ELF_WASMTIME_FUNC_LOCS: &str = ".wasmtime.func_locs";
 
+/// Offscript: a core module's functions sorted by location, three aligned
+/// little-endian `u32`s each (`TextRange`), if `ELF_WASMTIME_FUNC_LOCS` is not
+/// sorted.
+pub const ELF_WASMTIME_TEXT_ORDER: &str = ".wasmtime.text_order";
+
 /// Index of the machine-block counters that end the text section
 /// (`BlockCounterIndex`).
 pub const ELF_WASMTIME_BLOCK_COUNTERS: &str = ".wasmtime.block_counters";

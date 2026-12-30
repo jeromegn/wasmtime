@@ -298,6 +298,8 @@ impl Compiler {
             {
                 let stack_limit = stack_limit.emit_global(&mut context.func);
                 context.func.stack_limit = Some(stack_limit);
+                context.func.bounded_stack =
+                    translation.module.functions[func_index].bounded_stack;
             } else {
                 func_env.stack_limit_at_function_entry = Some(stack_limit);
             }
@@ -1120,6 +1122,7 @@ impl wasmtime_environ::Compiler for Compiler {
         &self,
         obj: &mut Object<'static>,
         funcs: &[(String, FuncKey, Box<dyn Any + Send + Sync>)],
+        heat: &dyn Fn(FuncKey) -> u64,
         import_links: wasmtime_environ::OffscriptImportLinks,
         resolve_reloc: &dyn Fn(usize, FuncKey) -> usize,
     ) -> Result<(Vec<(Option<SymbolId>, FunctionLoc)>, usize)> {
@@ -1188,12 +1191,21 @@ impl wasmtime_environ::Compiler for Compiler {
         let mut breakpoint_table: Vec<(ModulePC, Range<u32>)> = Vec::new();
         let mut nop_units = None;
 
-        let mut ret = Vec::with_capacity(funcs.len());
-        for (i, (sym, key, func)) in funcs.iter().enumerate() {
+        // The text's labels number the functions in the order of the text, and
+        // every table below is sorted by text offset.
+        let order = text_order(&funcs, heat);
+        let mut labels = vec![0; funcs.len()];
+        for (label, &i) in order.iter().enumerate() {
+            labels[i] = label;
+        }
+
+        let mut ret = vec![(None, FunctionLoc { start: 0, length: 0 }); funcs.len()];
+        for &i in &order {
+            let (sym, key, func) = &funcs[i];
             let (sym_id, range) =
                 builder.append_func(&sym, func, |key| match key.offscript_import_slot() {
                     Some(slot) => stubs[&slot],
-                    None => resolve_reloc(i, key),
+                    None => labels[resolve_reloc(i, key)],
                 });
             if !stubs.is_empty() {
                 match import_links {
@@ -1265,7 +1277,7 @@ impl wasmtime_environ::Compiler for Compiler {
                 start: u32::try_from(range.start).unwrap(),
                 length: u32::try_from(range.end - range.start).unwrap(),
             };
-            ret.push((sym_id, info));
+            ret[i] = (sym_id, info);
         }
 
         // Sort breakpoints by Wasm PC now. Note that the same Wasm PC
@@ -1491,6 +1503,26 @@ const INLINING_CALLEE_CEILING: u32 = 250;
 fn template_slots(translation: &ModuleTranslation<'_>) -> usize {
     translation.module.functions.len() - translation.module.num_imported_funcs
         + usize::from(!translation.module.startup.is_none())
+}
+
+/// Offscript: the order of functions in the text (`Compiler::append_code`).
+fn text_order(
+    funcs: &[(&String, FuncKey, &CompiledFunction)],
+    heat: &dyn Fn(FuncKey) -> u64,
+) -> Vec<usize> {
+    let mut hot = Vec::new();
+    let mut cold = Vec::new();
+    for (i, (_, key, func)) in funcs.iter().enumerate() {
+        match heat(*key) {
+            0 => cold.push(i),
+            heat => {
+                let bytes = func.buffer.data().len().max(1) as u128;
+                hot.push((core::cmp::Reverse((u128::from(heat) << 32) / bytes), i));
+            }
+        }
+    }
+    hot.sort_unstable();
+    hot.into_iter().map(|(_, i)| i).chain(cold).collect()
 }
 
 /// Offscript: a function's counts, unless it hardly ran.

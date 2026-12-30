@@ -80,6 +80,18 @@ pub fn compile<B: LowerBackend + TargetIsa>(
                 err
             })
             .expect("register allocation");
+
+        let saved = vcode.abi.callee_saved_int_regs();
+        if saved != regalloc2::PRegSet::empty() {
+            super::leaf_regs::improve(
+                &vcode,
+                vcode.abi.machine_env(),
+                saved,
+                vcode.abi.has_stackslots(),
+                regalloc_ctx,
+                &options,
+            );
+        }
     }
 
     // Run the regalloc checker, if requested.

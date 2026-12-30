@@ -379,9 +379,15 @@ pub fn clear_kept_objects_at_host_boundary(mut store: impl AsContextMut) -> bool
 /// Link the runtime's private weak-table publisher. Publication cannot run
 /// Wasm or collect, so after validating the layout on first use the import
 /// can borrow its arguments for this call without creating four host roots.
+///
+/// With `stage`, a guest that exports `global/fs_weak_pending` and
+/// `global/fs_weak_pending_count` only publishes its first table this way.
+/// It stages the next ones in that array, and collections register them, so
+/// `charge` does not see each table.
 #[cfg(feature = "gc-copying")]
 pub fn link_weak_table_publisher<T: 'static>(
     linker: &mut crate::Linker<T>,
+    stage: bool,
     charge: impl Fn(&mut T) -> Result<()> + Send + Sync + 'static,
 ) -> Result<()> {
     let ty = crate::FuncType::new(linker.engine(), core::iter::repeat_n(crate::ValType::ANYREF, 4), []);
@@ -391,6 +397,7 @@ pub fn link_weak_table_publisher<T: 'static>(
         linker.func_new_unchecked("offscript:weak", "publish", ty, move |mut caller, args| {
             charge(caller.data_mut())?;
             let raw: [u32; 4] = core::array::from_fn(|i| args[i].assume_init_ref().get_anyref());
+            let instance = caller.offscript_instance();
             let context = caller.as_context_mut();
             let gc = context.0.require_gc_store_mut()?;
             if let Some(tables) = gc.ephemerons.as_ref() {
@@ -404,14 +411,16 @@ pub fn link_weak_table_publisher<T: 'static>(
                 }
                 // Neither the header reads nor publication can move a GC
                 // object. Only the registry's host Vec may allocate here.
-                return gc.ephemerons.as_mut().unwrap().publish(&mut *gc.gc_heap, raw[0], raw[1]);
+                gc.ephemerons.as_mut().unwrap().publish(&mut *gc.gc_heap, raw[0], raw[1])?;
+                return if stage { context.0.offscript_stage_weak_tables(instance) } else { Ok(()) };
             }
             let mut scope = crate::RootScope::new(&mut caller);
             let [Some(table), Some(slots), Some(owner), Some(empty)] =
                 raw.map(|r| crate::AnyRef::from_raw(&mut scope, r)) else {
                     crate::bail!("missing weak table operand");
                 };
-            initialize_weak_table(&mut scope, table, slots, owner, empty)
+            initialize_weak_table(&mut scope, table, slots, owner, empty)?;
+            if stage { scope.as_context_mut().0.offscript_stage_weak_tables(instance) } else { Ok(()) }
         })?;
     }
     Ok(())

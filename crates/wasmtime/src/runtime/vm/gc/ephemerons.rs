@@ -1,6 +1,11 @@
 //! Registered array elements are ephemerons: only the collector may trace
 //! their owner/value edges. Offsets in the registry are weak and are never
 //! supplied by Wasm. Obsolete arrays stay registered if separately rooted.
+//!
+//! Most weak tables die within a request, so the guest does not have to
+//! announce each to the host. It may stage them in an ordinary strong array of
+//! `(table, backing)` pairs, which `drain` registers and clears before a
+//! collection traces anything.
 
 use crate::{
     prelude::*,
@@ -49,9 +54,18 @@ pub(crate) struct Tables {
     // The only strong reference here is an empty array with no operands.
     empty: VMGcRef,
     entries: Vec<Entry>,
+    /// How many of `entries` the last collection left in the old space, with
+    /// pairs of old references only.
+    settled: usize,
+    /// The entries a minor collection has to look at; `None` means all.
+    minor: Option<Vec<u32>>,
+    /// `resolve` ran, so that every surviving object is old.
+    resolved: bool,
     needs_cleanup: bool,
     all_activated: bool,
     passes: u8,
+    /// The guest stages pairs, which is only valid while this registry exists.
+    pub(crate) staged: bool,
 }
 impl Tables {
     pub(crate) fn new(
@@ -72,9 +86,13 @@ impl Tables {
             slot_offset,
             empty,
             entries: Vec::new(),
+            settled: 0,
+            minor: None,
+            resolved: false,
             needs_cleanup: false,
             all_activated: false,
             passes: 0,
+            staged: false,
         }
     }
     pub(crate) fn trace_empty(&mut self, roots: &mut crate::vm::GcRootsList) {
@@ -87,8 +105,45 @@ impl Tables {
             )
         };
     }
-    pub(crate) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+    /// Whether nothing would be lost with this registry.
+    pub(crate) fn is_unused(&self) -> bool {
+        self.entries.is_empty() && !self.staged
+    }
+
+    /// Register the first `cells / 2` staged pairs of `pending` and clear them.
+    /// A pair whose table has replaced that backing since needs no entry.
+    pub(crate) fn drain(
+        &mut self,
+        heap: &mut dyn GcHeap,
+        pending: u32,
+        cells: u32,
+    ) -> Result<()> {
+        let bytes = heap.heap_slice_mut();
+        ensure!(
+            word(bytes, pending + 4)? == self.array_ty.bits()
+                && cells.is_multiple_of(2)
+                && cells <= word(bytes, pending + ARRAY_LENGTH_OFFSET)?,
+            "invalid staged weak tables"
+        );
+        self.entries.try_reserve(cells as usize / 2)?;
+        let base = pending + self.array.base_size;
+        for cell in (0..cells).step_by(2) {
+            let table = word(bytes, base + cell * 4)?;
+            let backing = word(bytes, base + cell * 4 + 4)?;
+            ensure!(
+                object(table)
+                    && object(backing)
+                    && word(bytes, table + 4)? == self.ty.bits()
+                    && word(bytes, backing + 4)? == self.array_ty.bits(),
+                "invalid staged weak table"
+            );
+            if word(bytes, table + self.fields[0])? == backing {
+                self.register(bytes, table, backing)?;
+            }
+        }
+        let base = base as usize;
+        bytes[base..base + cells as usize * 4].fill(0);
+        Ok(())
     }
 
     pub(crate) fn publish(
@@ -97,7 +152,10 @@ impl Tables {
         table: u32,
         backing: u32,
     ) -> Result<()> {
-        let bytes = heap.heap_slice_mut();
+        self.register(heap.heap_slice_mut(), table, backing)
+    }
+
+    fn register(&mut self, bytes: &mut [u8], table: u32, backing: u32) -> Result<()> {
         let len = word(bytes, backing + ARRAY_LENGTH_OFFSET)?;
         ensure!(
             len >= 4 && len.is_power_of_two(),
@@ -121,6 +179,38 @@ impl Tables {
         )
     }
 
+    /// Leave out of the minor collection to come each settled entry nothing was
+    /// stored into since the last collection: neither its table, its backing
+    /// nor any owner or value of its pairs can move or die. `dirty` tells
+    /// whether a card of the given range of old addresses is marked.
+    pub(crate) fn begin_minor(
+        &mut self,
+        young_start: u32,
+        read: impl Fn(u32) -> Result<u32>,
+        mut dirty: impl FnMut(u32, u32) -> bool,
+    ) -> Result<()> {
+        let mut selected = Vec::new();
+        let settled = self.settled.min(self.entries.len());
+        for (index, entry) in self.entries.iter().enumerate() {
+            let at = entry.backing;
+            if index < settled && at < young_start {
+                let base = at + self.array.base_size;
+                if !dirty(base, base + read(at + ARRAY_LENGTH_OFFSET)? * 4) {
+                    continue;
+                }
+            }
+            selected.push(u32::try_from(index)?);
+        }
+        self.minor = Some(selected);
+        Ok(())
+    }
+
+    /// The entries this collection has to look at.
+    fn selected(&self) -> impl Iterator<Item = usize> + '_ {
+        let count = self.minor.as_ref().map_or(self.entries.len(), |minor| minor.len());
+        (0..count).map(|i| self.minor.as_ref().map_or(i, |minor| minor[i] as usize))
+    }
+
     /// Called when the ordinary work queue drains. `location` resolves an
     /// old reference to its readable address, or zero if not yet traced.
     pub(crate) fn activate(
@@ -134,7 +224,7 @@ impl Tables {
             return Ok(());
         }
         let mut unresolved = false;
-        for e in &self.entries {
+        for e in self.selected().map(|i| &self.entries[i]) {
             let array = location(e.backing)?;
             if array == 0 {
                 unresolved = true;
@@ -178,7 +268,7 @@ impl Tables {
         use crate::{hash_map::HashMap, hash_set::HashSet};
         let mut waiting = HashMap::<u32, Vec<usize>>::default();
         let mut pending = Vec::new();
-        for entry in &self.entries {
+        for entry in self.selected().map(|i| &self.entries[i]) {
             let moved = location(entry.backing)?;
             let array = if moved != 0 { moved } else { entry.backing };
             let n = read(array + ARRAY_LENGTH_OFFSET)? / 2;
@@ -236,7 +326,10 @@ impl Tables {
         moved: bool,
     ) -> Result<()> {
         self.needs_cleanup = false;
-        for e in &mut self.entries {
+        let minor = self.minor.take();
+        let count = minor.as_ref().map_or(self.entries.len(), |minor| minor.len());
+        for i in 0..count {
+            let e = &mut self.entries[minor.as_ref().map_or(i, |minor| minor[i] as usize)];
             let old = e.backing;
             e.backing = forward(old)?;
             if e.backing == 0 {
@@ -283,6 +376,7 @@ impl Tables {
             }
         }
         self.restart_marking();
+        self.resolved = true;
         Ok(())
     }
 
@@ -293,9 +387,18 @@ impl Tables {
 
     pub(crate) fn after_collection(&mut self, heap: &mut dyn GcHeap) -> Result<()> {
         // A start-mark pause only seeds incremental marking.
-        if !core::mem::take(&mut self.needs_cleanup) {
+        if !core::mem::take(&mut self.resolved) {
             return Ok(());
         }
+        if core::mem::take(&mut self.needs_cleanup) {
+            self.clean_up(heap)?;
+        }
+        // `begin_minor` checks for the young backings `clean_up` allocates.
+        self.settled = self.entries.len();
+        Ok(())
+    }
+
+    fn clean_up(&mut self, heap: &mut dyn GcHeap) -> Result<()> {
         self.entries.retain(|e| e.backing != 0);
         let mut kept = Vec::<(u32, u32)>::new();
         for e in &mut self.entries {

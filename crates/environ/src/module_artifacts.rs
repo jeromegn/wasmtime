@@ -88,6 +88,7 @@ impl CompiledFunctionsTableBuilder {
                 src_loc_starts: TryPrimaryMap::new(),
                 sparse_indices: TryPrimaryMap::new(),
                 func_locs: TryPrimaryMap::new(),
+                text_order: Vec::new(),
                 mapped_func_locs: None,
                 src_locs: TryPrimaryMap::new(),
             },
@@ -126,7 +127,8 @@ impl CompiledFunctionsTableBuilder {
 
     /// Push a new entry into this builder.
     ///
-    /// Panics if the key or function location is out of order.
+    /// Panics if the key is out of order. Function locations must not overlap,
+    /// but can have any order.
     pub fn push_func(
         &mut self,
         key: FuncKey,
@@ -145,12 +147,6 @@ impl CompiledFunctionsTableBuilder {
             ),
             "`FuncKey`s pushed out of order"
         );
-        assert!(
-            self.last_func_loc()
-                .is_none_or(|l| l.start + l.length <= func_loc.start),
-            "`FunctionLoc`s pushed out of order"
-        );
-
         // Make sure that there is a `kind` entry for this key's kind.
         let kind_start_index = self
             .inner
@@ -191,11 +187,11 @@ impl CompiledFunctionsTableBuilder {
 
             // Fill in null entries for any key indices that have been omitted.
             //
-            // Note that we need a null `FunctionLoc`, but we also need
-            // `func_locs` to be sorted so that we support reverse
-            // lookups. Therefore, we take care to create an empty function
-            // location that starts at the text offset that the previous one (if
-            // any) ends at, and use that as our null entry.
+            // Note that we need a null `FunctionLoc`, but reverse lookups in
+            // text that has the order of the keys search `func_locs` itself.
+            // Therefore, we take care to create an empty function location
+            // that starts at the text offset that the previous one (if any)
+            // ends at, and use that as our null entry.
             let null_func_loc = FunctionLoc {
                 start: self
                     .last_func_loc()
@@ -236,10 +232,48 @@ impl CompiledFunctionsTableBuilder {
     }
 
     /// Finish construction of the `CompiledFunctionsTable`.
-    pub fn finish(self) -> CompiledFunctionsTable {
+    ///
+    /// Panics if function locations overlap.
+    pub fn finish(mut self) -> CompiledFunctionsTable {
+        let locs = self.inner.func_locs.as_values_slice();
+        let end = |loc: &FunctionLoc| loc.start + loc.length;
+        if !locs.is_sorted_by(|a, b| end(a) <= b.start) {
+            let mut order: Vec<TextRange> = locs
+                .iter()
+                .enumerate()
+                .filter(|(_, loc)| !loc.is_empty())
+                .map(|(index, loc)| TextRange {
+                    start: loc.start,
+                    length: loc.length,
+                    index: u32::try_from(index).unwrap(),
+                })
+                .collect();
+            order.sort_unstable_by_key(|range| range.start);
+            assert!(
+                order.is_sorted_by(|a, b| a.start + a.length <= b.start),
+                "`FunctionLoc`s overlap"
+            );
+            self.inner.text_order = order;
+        }
         self.inner
     }
 }
+
+/// Offscript: a function's code in a text section whose functions do not have
+/// the order of their keys.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextRange {
+    /// The byte offset from the start of the text section.
+    pub start: u32,
+    /// The byte length.
+    pub length: u32,
+    /// The function's index in `CompiledFunctionsTable::function_locations`.
+    pub index: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<TextRange>() == 12);
+const _: () = assert!(core::mem::align_of::<TextRange>() == 4);
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 struct NamespaceIndex(u32);
@@ -338,12 +372,16 @@ pub struct CompiledFunctionsTable {
     /// `FuncKey::from_parts(self.namespaces[ns], i - start)`'s function, where
     /// `ns` and `start` are determined by `self.func_loc_starts`.
     ///
-    /// Values are sorted by function location to support reverse queries from
-    /// function location back to `FuncKey`.
+    /// Unless there is a `text_order`, values are sorted by function location
+    /// to support reverse queries from function location back to `FuncKey`.
     ///
     /// The absence of a function location (for gaps in dense namespaces) is
     /// represented with `FunctionLoc::none()`.
     func_locs: TryPrimaryMap<FuncLocIndex, FunctionLoc>,
+
+    /// Offscript: the functions sorted by location, if that is not the order
+    /// of `func_locs`. Empty otherwise.
+    text_order: Vec<TextRange>,
 
     #[serde(skip)]
     mapped_func_locs: Option<MappedFunctionLocations>,
@@ -359,13 +397,14 @@ pub struct CompiledFunctionsTable {
 impl serde::Serialize for CompiledFunctionsTable {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut fields = serializer.serialize_struct("CompiledFunctionsTable", 7)?;
+        let mut fields = serializer.serialize_struct("CompiledFunctionsTable", 8)?;
         fields.serialize_field("namespaces", &self.namespaces)?;
         fields.serialize_field("func_loc_starts", &self.func_loc_starts)?;
         fields.serialize_field("sparse_starts", &self.sparse_starts)?;
         fields.serialize_field("src_loc_starts", &self.src_loc_starts)?;
         fields.serialize_field("sparse_indices", &self.sparse_indices)?;
         fields.serialize_field("func_locs", self.function_locations())?;
+        fields.serialize_field("text_order", self.text_order())?;
         fields.serialize_field("src_locs", &self.src_locs)?;
         fields.end()
     }
@@ -375,6 +414,8 @@ impl serde::Serialize for CompiledFunctionsTable {
 struct MappedFunctionLocations {
     ptr: core::ptr::NonNull<FunctionLoc>,
     len: usize,
+    order: core::ptr::NonNull<TextRange>,
+    order_len: usize,
     _owner: alloc::sync::Arc<dyn core::any::Any + Send + Sync>,
 }
 
@@ -389,7 +430,18 @@ impl fmt::Debug for MappedFunctionLocations {
 }
 
 impl CompiledFunctionsTable {
-    /// The immutable function locations in text order.
+    /// The functions sorted by location, or nothing if `function_locations`
+    /// is sorted.
+    #[inline]
+    pub fn text_order(&self) -> &[TextRange] {
+        match &self.mapped_func_locs {
+            // SAFETY: as for `function_locations`.
+            Some(mapped) => unsafe { core::slice::from_raw_parts(mapped.order.as_ptr(), mapped.order_len) },
+            None => &self.text_order,
+        }
+    }
+
+    /// The immutable function locations in the order of their keys.
     #[inline]
     pub fn function_locations(&self) -> &[FunctionLoc] {
         match &self.mapped_func_locs {
@@ -403,27 +455,33 @@ impl CompiledFunctionsTable {
     pub fn without_function_locations<R>(&mut self, f: impl FnOnce(&Self) -> R) -> R {
         debug_assert!(self.mapped_func_locs.is_none());
         let locs = core::mem::replace(&mut self.func_locs, TryPrimaryMap::new());
+        let order = core::mem::take(&mut self.text_order);
         let result = f(self);
         self.func_locs = locs;
+        self.text_order = order;
         result
     }
 
-    /// Use a native artifact's aligned location array instead of an owned allocation.
+    /// Use a native artifact's aligned location arrays instead of owned allocations.
     ///
     /// # Safety
-    /// `locations` must remain valid and immutable until `owner` is dropped.
-    /// The locations must describe this table, in the same order as its owned array.
+    /// `locations` and `order` must remain valid and immutable until `owner` is dropped.
+    /// They must describe this table, in the same order as its owned arrays.
     pub unsafe fn set_mapped_function_locations(
         &mut self,
         locations: &[FunctionLoc],
+        order: &[TextRange],
         owner: alloc::sync::Arc<dyn core::any::Any + Send + Sync>,
     ) {
         self.mapped_func_locs = Some(MappedFunctionLocations {
             ptr: core::ptr::NonNull::new(locations.as_ptr().cast_mut()).unwrap(),
             len: locations.len(),
+            order: core::ptr::NonNull::new(order.as_ptr().cast_mut()).unwrap(),
+            order_len: order.len(),
             _owner: owner,
         });
         self.func_locs = TryPrimaryMap::new();
+        self.text_order = Vec::new();
     }
 
     #[inline]
@@ -553,6 +611,22 @@ impl CompiledFunctionsTable {
     /// Given an offset into the text section, get the key for its associated
     /// function and its offset within that function.
     pub fn func_by_text_offset(&self, text_offset: u32) -> Option<FuncKey> {
+        let index = match self.text_order() {
+            [] => self.func_loc_by_text_offset(text_offset)?,
+            order => {
+                let at = order.partition_point(|range| range.start <= text_offset);
+                let range = order.get(at.checked_sub(1)?)?;
+                if text_offset >= range.start + range.length {
+                    return None;
+                }
+                FuncLocIndex::from_u32(range.index)
+            }
+        };
+        self.key_by_loc_index(index)
+    }
+
+    /// The function at a text offset if `function_locations` is sorted.
+    fn func_loc_by_text_offset(&self, text_offset: u32) -> Option<FuncLocIndex> {
         let index = match self.function_locations().binary_search_by(|loc| {
             if loc.is_empty() {
                 loc.start
@@ -591,7 +665,10 @@ impl CompiledFunctionsTable {
         if text_offset < start || end < text_offset {
             return None;
         }
+        Some(index)
+    }
 
+    fn key_by_loc_index(&self, index: FuncLocIndex) -> Option<FuncKey> {
         let ns_idx = match self
             .func_loc_starts
             .binary_search_values_by_key(&index, |s| *s)
@@ -967,6 +1044,45 @@ mod tests {
                 assert_eq!(expected, actual);
             }
         }
+    }
+
+    #[test]
+    fn functions_in_another_order_than_their_keys() {
+        let mut builder = CompiledFunctionsTableBuilder::new();
+        for (key, range) in [
+            (def_func_key(0, 0), 60..70),
+            (def_func_key(0, 1), 10..20),
+            (def_func_key(0, 4), 0..10),
+            (array_to_wasm_tramp_key(0, 1), 24..30),
+        ] {
+            builder.push_func(key, func_loc(range), FilePos::none());
+        }
+        let table = builder.finish();
+        assert_eq!(table.func_loc(def_func_key(0, 0)), Some(&func_loc(60..70)));
+        assert_eq!(table.func_loc(def_func_key(0, 2)), None);
+        assert_eq!(table.func_loc(def_func_key(0, 4)), Some(&func_loc(0..10)));
+        for (range, expected) in [
+            (0..10, Some(def_func_key(0, 4))),
+            (10..20, Some(def_func_key(0, 1))),
+            (20..24, None),
+            (24..30, Some(array_to_wasm_tramp_key(0, 1))),
+            (30..60, None),
+            (60..70, Some(def_func_key(0, 0))),
+            (70..80, None),
+        ] {
+            for i in range {
+                assert_eq!(expected, table.func_by_text_offset(i), "offset {i}");
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "overlap")]
+    fn overlapping_functions_are_rejected() {
+        let mut builder = CompiledFunctionsTableBuilder::new();
+        builder.push_func(def_func_key(0, 0), func_loc(5..15), FilePos::none());
+        builder.push_func(def_func_key(0, 1), func_loc(0..10), FilePos::none());
+        builder.finish();
     }
 
     #[test]

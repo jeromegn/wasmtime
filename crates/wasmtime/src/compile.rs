@@ -132,43 +132,66 @@ pub(crate) fn build_module_artifacts<T: FinishedObject>(
         for (index, function) in translation.module.functions.iter_mut() {
             function.non_collecting = unchecked.get(index.as_u32() as usize).is_some_and(|work| work.is_some());
         }
-        // Offscript: functions only Wasm calls and that run boundedly omit
-        // their entry epoch check as well
-        // (`bounded_entry_functions`); every entry from the host, and every
-        // loop, still checks. It shares the gate of the effect analysis
-        // above: fuel and debugging keep their instrumentation everywhere.
-        // OFFSCRIPT_BOUNDED_ENTRY=0 disables it (an experiment hook: the
-        // setting is not part of the engine's or module's cache keys).
-        if tunables.epoch_interruption
-            && std::env::var_os("OFFSCRIPT_BOUNDED_ENTRY").is_none_or(|value| value != "0")
-        {
+        // Offscript: functions that run boundedly omit their entry epoch check
+        // as well (`bounded_entry_functions`), exported ones included with
+        // `Config::offscript_light_entries`, which also omits the stack check
+        // of functions with bounded frames (`bounded_stack_functions`). They
+        // share the gate of the effect analysis above: fuel and debugging keep
+        // their instrumentation everywhere.
+        // OFFSCRIPT_BOUNDED_ENTRY=0 and OFFSCRIPT_BOUNDED_STACK=0 disable them
+        // (experiment hooks: the settings are not part of the engine's or
+        // module's cache keys).
+        let enabled = |name: &str| std::env::var_os(name).is_none_or(|value| value != "0");
+        let light = engine.config().light_entries;
+        let bounded_entry = tunables.epoch_interruption && enabled("OFFSCRIPT_BOUNDED_ENTRY");
+        let bounded_stack = light && enabled("OFFSCRIPT_BOUNDED_STACK");
+        if bounded_entry || bounded_stack {
+            use wasmtime_environ::EntryRole;
             let module = &translation.module;
-            // The host enters a module through its exports and start
-            // function, and through any escaping function unless only
-            // exports have host entries (`Config::
-            // offscript_host_entries_for_exports_only`; `cont.new` uses
-            // them too).
+            // Without light entries, every entry from the host checks: the
+            // exports, and any escaping function unless only exports have
+            // host entries (`cont.new` uses them too).
             let exports_only = engine.config().host_entries_for_exports_only;
             #[cfg(feature = "stack-switching")]
             let exports_only = exports_only && !owned_continuations;
-            let mut host_entered: Vec<bool> = module
+            let mut roles: Vec<EntryRole> = module
                 .functions
                 .iter()
-                .map(|(index, function)| module.is_imported_function(index) || (!exports_only && function.is_escaping()))
+                .map(|(index, function)| {
+                    if module.is_imported_function(index) {
+                        EntryRole::Import
+                    } else if translation.start_func == Some(index) {
+                        EntryRole::Checked
+                    } else if function.is_escaping() {
+                        if light || exports_only { EntryRole::Escaping } else { EntryRole::Checked }
+                    } else {
+                        EntryRole::Internal
+                    }
+                })
                 .collect();
             for entity in module.exports.values() {
                 if let EntityIndex::Function(index) = entity {
-                    host_entered[index.as_u32() as usize] = true;
+                    let role = &mut roles[index.as_u32() as usize];
+                    *role = match *role {
+                        EntryRole::Import | EntryRole::Checked => *role,
+                        _ if light => EntryRole::Escaping,
+                        _ => EntryRole::Checked,
+                    };
                 }
             }
-            if let Some(start) = translation.start_func {
-                host_entered[start.as_u32() as usize] = true;
-            }
-            let root: Vec<bool> = host_entered.iter().map(|entered| !entered).collect();
             unchecked.resize(module.functions.len(), None);
-            let bounded = wasmtime_environ::bounded_entry_functions(wasm, &root, &unchecked)?;
-            for (index, function) in translation.module.functions.iter_mut() {
-                function.bounded_entry = bounded[index.as_u32() as usize];
+            if bounded_entry {
+                let bounded = wasmtime_environ::bounded_entry_functions(wasm, &roles, &unchecked)?;
+                for (index, function) in translation.module.functions.iter_mut() {
+                    function.bounded_entry = bounded[index.as_u32() as usize];
+                }
+            }
+            if bounded_stack {
+                let known: Vec<bool> = unchecked.iter().map(|work| work.is_some()).collect();
+                let bounded = wasmtime_environ::bounded_stack_functions(wasm, &roles, &known)?;
+                for (index, function) in translation.module.functions.iter_mut() {
+                    function.bounded_stack = bounded[index.as_u32() as usize];
+                }
             }
         }
     }
@@ -2233,9 +2256,17 @@ impl FunctionIndices {
         } else {
             wasmtime_environ::OffscriptImportLinks::All
         };
+        let heat = |key| match key {
+            FuncKey::DefinedWasmFunction(module, function) => translations[module]
+                .block_profiles
+                .as_ref()
+                .map_or(0, |profiles| profiles.heat(function)),
+            _ => 0,
+        };
         let (symbol_ids_and_locs, native_len) = compiler.append_code(
             &mut obj,
             &compiled_funcs,
+            &heat,
             import_links,
             &|_caller_index: usize, callee: FuncKey| {
                 self.indices.get(&callee).copied().unwrap_or_else(|| {

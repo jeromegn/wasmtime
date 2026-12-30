@@ -524,6 +524,22 @@ impl ABIMachineSpec for X64ABIMachineSpec {
         ]
     }
 
+    fn gen_stack_lower_bound_trap_in_memory(
+        base: Reg,
+        offset: i32,
+    ) -> Option<SmallInstVec<Self::I>> {
+        Some(smallvec![
+            Inst::External {
+                inst: asm::inst::cmpq_rm::new(Gpr::RSP, Amode::imm_reg(offset, base)).into(),
+            },
+            Inst::TrapIf {
+                // B == "< unsigned"; this tests rsp < limit.
+                cc: CC::B,
+                trap_code: TrapCode::STACK_OVERFLOW,
+            },
+        ])
+    }
+
     fn gen_get_stack_addr(mem: StackAMode, into_reg: Writable<Reg>) -> Self::I {
         let mem: SyntheticAmode = mem.into();
         Inst::External {
@@ -974,6 +990,21 @@ impl ABIMachineSpec for X64ABIMachineSpec {
         }
     }
 
+    fn callee_saved_int_regs(flags: &settings::Flags, call_conv: isa::CallConv) -> PRegSet {
+        if call_conv != isa::CallConv::Tail {
+            return PRegSet::empty();
+        }
+        let mut regs = PRegSet::empty()
+            .with(regs::rbx().to_real_reg().unwrap().into())
+            .with(regs::r12().to_real_reg().unwrap().into())
+            .with(regs::r13().to_real_reg().unwrap().into())
+            .with(regs::r14().to_real_reg().unwrap().into());
+        if !flags.enable_pinned_reg() {
+            regs.add(regs::r15().to_real_reg().unwrap().into());
+        }
+        regs
+    }
+
     fn get_regs_clobbered_by_call(
         call_conv_of_callee: isa::CallConv,
         is_exception: bool,
@@ -1077,7 +1108,9 @@ impl ABIMachineSpec for X64ABIMachineSpec {
                 isa::CallConv::SystemV | isa::CallConv::Tail | isa::CallConv::Fast
             )
         };
-        sysv_like(caller_conv) && sysv_like(callee_conv)
+        // A `PreserveAll` callee clobbers nothing but its results.
+        sysv_like(caller_conv)
+            && (sysv_like(callee_conv) || callee_conv == isa::CallConv::PreserveAll)
     }
 
     fn exception_payload_regs(call_conv: isa::CallConv) -> &'static [Reg] {

@@ -430,6 +430,15 @@ impl CardTable {
         unsafe { core::slice::from_raw_parts_mut(self.table.as_ptr().add(first), end - first) }
     }
 
+    /// Whether a card of the heap bytes `start .. end` is marked.
+    fn any_marked(&mut self, start: u32, end: u32) -> bool {
+        start < end
+            && self
+                .cards((start >> CARD_SHIFT) as usize, ((end - 1) >> CARD_SHIFT) as usize + 1)
+                .iter()
+                .any(|&card| card != 0)
+    }
+
     /// Mark the cards of the heap bytes `start .. end`.
     fn mark_range(&mut self, start: u32, end: u32) {
         if start < end {
@@ -1651,6 +1660,15 @@ impl MarkCompactHeap {
                     None => bail_bug!("invalid promoted root"),
                 }
             }
+        }
+
+        // This reads the cards, which the next step clears.
+        if let Some(tables) = trace_state.ephemerons.as_deref_mut() {
+            tables.begin_minor(
+                young_start,
+                |at| raw.read_u32(at),
+                |start, end| n.cards.any_marked(start, end),
+            )?;
         }
 
         // The old space's marked cards: the slots compiled code (or the host)

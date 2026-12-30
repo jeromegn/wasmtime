@@ -254,6 +254,7 @@ pub use lower::*;
 pub mod vcode;
 pub use vcode::*;
 pub mod compile;
+mod leaf_regs;
 pub use compile::*;
 pub mod blockorder;
 pub use blockorder::*;
@@ -391,12 +392,20 @@ pub trait MachInst: Clone + Debug {
     /// Is this a safepoint?
     fn is_safepoint(&self) -> bool;
 
-    /// Offscript: for a call in a cold block, the registers its callee may
-    /// clobber that the register allocator was not told about
-    /// (`CallInfo::cold_saves`); emission saves the live ones around it.
-    /// Empty for every other instruction.
+    /// Offscript: for a call in a cold block, every register the call writes
+    /// (`CallInfo::cold_saves`), which the register allocator was not told
+    /// about; emission keeps the live ones around it. Empty for every other
+    /// instruction, and for a call that writes none.
     fn cold_call_saves(&self) -> PRegSet {
         PRegSet::empty()
+    }
+
+    /// Offscript: for a call with `cold_call_saves`, the register that the
+    /// call itself takes each operand of `get_operands` in, in that order.
+    /// Emission moves the operands there from wherever the register
+    /// allocator put them, and the results back.
+    fn cold_call_regs(&self) -> SmallVec<[regalloc2::PReg; 8]> {
+        SmallVec::new()
     }
 
     /// Generate an instruction that must appear at the beginning of a basic

@@ -898,6 +898,23 @@ pub fn translate_operator(
                 environ.stacks.push1(result);
                 return Ok(());
             }
+            if let Some(scan) = environ.offscript_byte_scan_call(function_index) {
+                let count = scan.0.args();
+                let args = environ.stacks.peekn(count).to_vec();
+                let result =
+                    environ.translate_offscript_byte_scan(builder, function_index, scan, &args)?;
+                environ.stacks.popn(count);
+                environ.stacks.push1(result);
+                return Ok(());
+            }
+            if let Some(equal) = environ.offscript_array_equal_call(function_index) {
+                let args = environ.stacks.peekn(5).to_vec();
+                let result =
+                    environ.translate_offscript_array_equal(builder, function_index, equal, &args)?;
+                environ.stacks.popn(5);
+                environ.stacks.push1(result);
+                return Ok(());
+            }
             let ty = environ.module.functions[function_index]
                 .signature
                 .unwrap_module_type_index();

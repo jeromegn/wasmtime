@@ -1974,6 +1974,45 @@ impl StoreOpaque {
         }
     }
 
+    /// Visit the definitions of `for_each_reference_global` that can refer to
+    /// an object of the GC heap. Every collection visits all of them, so this
+    /// reads each definition in place instead of through a `Global`.
+    #[cfg(feature = "gc")]
+    pub(crate) fn for_each_traced_global(
+        &self,
+        mut f: impl FnMut(NonNull<vm::VMGlobalDefinition>),
+    ) {
+        use wasmtime_environ::WasmValType;
+
+        for &index in &self.host_reference_globals {
+            let global = Global::new_host(self, index);
+            if matches!(
+                global.wasmtime_ty(self).wasm_ty,
+                WasmValType::Ref(ty) if ty.is_vmgcref_type_and_not_i31()
+            ) {
+                f(global.definition(self));
+            }
+        }
+        for (_, instance) in &self.instances {
+            let instance = instance.handle.get();
+            if let Some(indices) = instance.traced_globals() {
+                for &index in indices {
+                    f(instance.global_ptr(index));
+                }
+                continue;
+            }
+            let module = instance.env_module();
+            for (index, global) in module.globals.as_values_slice()[module.num_imported_globals..]
+                .iter()
+                .enumerate()
+            {
+                if matches!(global.wasm_ty, WasmValType::Ref(ty) if ty.is_vmgcref_type_and_not_i31()) {
+                    f(instance.global_ptr(DefinedGlobalIndex::new(index)));
+                }
+            }
+        }
+    }
+
     #[cfg(all(feature = "std", any(unix, windows)))]
     pub fn set_signal_handler(&mut self, handler: Option<SignalHandler>) {
         self.signal_handler = handler;

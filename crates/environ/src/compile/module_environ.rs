@@ -435,6 +435,13 @@ pub const OFFSCRIPT_TEXT_CODEC_NAMES: [&str; 17] = [
     "fs_regex_copy_units",
 ];
 
+/// Offscript: scans of one-byte GC arrays that the compiler may vectorize.
+pub const OFFSCRIPT_BYTE_SCAN_NAMES: [&str; 3] = [
+    "fs_bytes_index_of_pair",
+    "fs_bytes_index_of_set",
+    "fs_bytes_copy_until_set",
+];
+
 #[derive(Debug, Default)]
 #[expect(missing_docs, reason = "self-describing fields")]
 pub struct NameSection<'a> {
@@ -445,8 +452,14 @@ pub struct NameSection<'a> {
     /// `fs_units_index_of_u16`, whose calls the compiler may turn into a bulk
     /// search after checking their signatures.
     pub offscript_array_search: [Option<FuncIndex>; 2],
+    /// Offscript: the functions named `fs_units_equal_u8` and
+    /// `fs_units_equal_u16`, whose calls the compiler may lower to inline
+    /// vector/word slice equality after checking their signatures.
+    pub offscript_array_equal: [Option<FuncIndex>; 2],
     /// Codec primitives, indexed by `OFFSCRIPT_TEXT_CODEC_NAMES`.
     pub offscript_text_codec: [Option<FuncIndex>; 17],
+    /// Offscript: the functions named by `OFFSCRIPT_BYTE_SCAN_NAMES`.
+    pub offscript_byte_scans: [Option<FuncIndex>; 3],
 }
 
 #[derive(Debug, Default)]
@@ -1191,8 +1204,17 @@ and for re-adding support for interface types you can see this issue:
                             "fs_units_index_of_u16" => search[1] = Some(index),
                             _ => {}
                         }
+                        let equal = &mut self.result.debuginfo.name_section.offscript_array_equal;
+                        match name {
+                            "fs_units_equal_u8" => equal[0] = Some(index),
+                            "fs_units_equal_u16" => equal[1] = Some(index),
+                            _ => {}
+                        }
                         if let Some(slot) = OFFSCRIPT_TEXT_CODEC_NAMES.iter().position(|candidate| *candidate == name) {
                             self.result.debuginfo.name_section.offscript_text_codec[slot] = Some(index);
+                        }
+                        if let Some(slot) = OFFSCRIPT_BYTE_SCAN_NAMES.iter().position(|candidate| *candidate == name) {
+                            self.result.debuginfo.name_section.offscript_byte_scans[slot] = Some(index);
                         }
                         self.result
                             .debuginfo

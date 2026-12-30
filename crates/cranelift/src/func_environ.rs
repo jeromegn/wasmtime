@@ -282,6 +282,8 @@ pub struct FuncEnvironment<'module_environment> {
     /// (`offscript_array_search_functions`), looked up at the first call.
     offscript_codec: Option<text_codec::Primitives>,
     offscript_array_search: Option<[Option<(FuncIndex, ModuleInternedTypeIndex)>; 2]>,
+    offscript_array_equal: Option<[Option<(FuncIndex, ModuleInternedTypeIndex)>; 2]>,
+    offscript_byte_scans: Option<byte_scan::Scans>,
 
     /// Function-local support for translating stack-switching operations.
     stack_switching: StackSwitchingSupport,
@@ -389,6 +391,8 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
             offscript_small_integer: None,
             offscript_codec: None,
             offscript_array_search: None,
+            offscript_array_equal: None,
+            offscript_byte_scans: None,
 
             stack_switching: StackSwitchingSupport::default(),
 
@@ -3253,6 +3257,245 @@ impl FuncEnvironment<'_> {
         let out_of_range = builder.ins().icmp_imm(IntCC::UnsignedGreaterThan, code, max_code);
         let none = builder.ins().bor(empty, out_of_range);
 
+        let vec_ty = if elem_size == 1 {
+            ir::types::I8X16
+        } else {
+            ir::types::I16X8
+        };
+        if offscript_inline_array_search()
+            && self.pointer_type() == ir::types::I64
+            && self.isa.supports_vector_load_store(vec_ty)
+        {
+            let lanes = if elem_size == 1 { 16i64 } else { 8i64 };
+            let addr_block = builder.create_block();
+            let scalar_loop = builder.create_block();
+            let scalar_step = builder.create_block();
+            let scalar_hit = builder.create_block();
+            let vec_check = builder.create_block();
+            let simd_init = builder.create_block();
+            let simd_loop = builder.create_block();
+            let simd_step = builder.create_block();
+            let simd_tail_check = builder.create_block();
+            let simd_tail = builder.create_block();
+            let simd_hit = builder.create_block();
+            let host_block = builder.create_block();
+            let done = builder.create_block();
+            builder.append_block_param(done, I32);
+            builder.set_cold_block(host_block);
+
+            let minus_one = builder.ins().iconst(I32, -1);
+            builder
+                .ins()
+                .brif(none, done, &[minus_one.into()], addr_block, &[]);
+
+            builder.seal_block(addr_block);
+            builder.switch_to_block(addr_block);
+            let base_size = i64::from(self.array_layout(array_ty)?.base_size);
+            let array64 = builder.ins().uextend(I64, array);
+            let heap_base = self.get_gc_heap_base(builder)?;
+            let obj_ptr = builder.ins().iadd(heap_base, array64);
+            let elem0_ptr = builder.ins().iadd_imm_s(obj_ptr, base_size);
+            let first64 = builder.ins().uextend(I64, first);
+            let last64 = builder.ins().uextend(I64, last);
+            let start_byte_off = if elem_size == 1 {
+                first64
+            } else {
+                builder.ins().ishl_imm_u(first64, 1)
+            };
+            let end_byte_off = if elem_size == 1 {
+                last64
+            } else {
+                builder.ins().ishl_imm_u(last64, 1)
+            };
+            let start_ptr = builder.ins().iadd(elem0_ptr, start_byte_off);
+            let end_ptr = builder.ins().iadd(elem0_ptr, end_byte_off);
+            let access = GcAccess::ArrayElements { ty: array_ty };
+            let region = self
+                .alias_regions
+                .gc_access_region(builder.func, self.types, access);
+            let flags = ir::MemFlagsData::new()
+                .with_notrap()
+                .with_endianness(Endianness::Little)
+                .with_alias_region(Some(region));
+
+            let short = builder.ins().icmp_imm_s(IntCC::SignedLessThan, count, lanes);
+            builder.ins().brif(
+                short,
+                scalar_loop,
+                &[start_ptr.into()],
+                vec_check,
+                &[],
+            );
+
+            // Short (`1 <= count < lanes`): direct inline scalar scan without Wasm call.
+            let scalar_cur = builder.append_block_param(scalar_loop, I64);
+            builder.switch_to_block(scalar_loop);
+            let unit = if elem_size == 1 {
+                builder.ins().uload8(I32, flags, scalar_cur, 0)
+            } else {
+                builder.ins().uload16(I32, flags, scalar_cur, 0)
+            };
+            let matched = builder.ins().icmp(IntCC::Equal, unit, code);
+            builder.ins().brif(
+                matched,
+                scalar_hit,
+                &[scalar_cur.into()],
+                scalar_step,
+                &[],
+            );
+
+            builder.seal_block(scalar_step);
+            builder.switch_to_block(scalar_step);
+            let scalar_next = builder.ins().iadd_imm_s(scalar_cur, i64::from(elem_size));
+            let scalar_more =
+                builder
+                    .ins()
+                    .icmp(IntCC::UnsignedLessThan, scalar_next, end_ptr);
+            builder.ins().brif(
+                scalar_more,
+                scalar_loop,
+                &[scalar_next.into()],
+                done,
+                &[minus_one.into()],
+            );
+            builder.seal_block(scalar_loop);
+
+            let hit_ptr = builder.append_block_param(scalar_hit, I64);
+            builder.seal_block(scalar_hit);
+            builder.switch_to_block(scalar_hit);
+            let byte_diff = builder.ins().isub(hit_ptr, elem0_ptr);
+            let scalar_idx64 = if elem_size == 1 {
+                byte_diff
+            } else {
+                builder.ins().ushr_imm_u(byte_diff, 1)
+            };
+            let scalar_idx = builder.ins().ireduce(I32, scalar_idx64);
+            builder.ins().jump(done, &[scalar_idx.into()]);
+
+            // Medium (`lanes <= count < 4096`): inline 16-byte SIMD scan; huge (`>= 4096`) calls host `memchr`.
+            builder.seal_block(vec_check);
+            builder.switch_to_block(vec_check);
+            let huge = builder
+                .ins()
+                .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, count, 4096);
+            builder.ins().brif(huge, host_block, &[], simd_init, &[]);
+
+            builder.seal_block(simd_init);
+            builder.switch_to_block(simd_init);
+            let lane_val = builder.ins().ireduce(vec_ty.lane_type(), code);
+            let needle = builder.ins().splat(vec_ty, lane_val);
+            let limit_ptr = builder.ins().iadd_imm_s(end_ptr, -16);
+            builder.ins().jump(simd_loop, &[start_ptr.into()]);
+
+            let simd_cur = builder.append_block_param(simd_loop, I64);
+            builder.switch_to_block(simd_loop);
+            let chunk = builder.ins().load(vec_ty, flags, simd_cur, 0);
+            let eq = builder.ins().icmp(IntCC::Equal, chunk, needle);
+            let eq_bytes = if elem_size == 1 {
+                eq
+            } else {
+                builder.ins().bitcast(
+                    ir::types::I8X16,
+                    ir::MemFlagsData::new().with_endianness(Endianness::Little),
+                    eq,
+                )
+            };
+            let mask = builder.ins().vhigh_bits(I32, eq_bytes);
+            let any = builder.ins().icmp_imm_s(IntCC::NotEqual, mask, 0);
+            builder.ins().brif(
+                any,
+                simd_hit,
+                &[simd_cur.into(), mask.into()],
+                simd_step,
+                &[],
+            );
+
+            builder.seal_block(simd_step);
+            builder.switch_to_block(simd_step);
+            let simd_next = builder.ins().iadd_imm_s(simd_cur, 16);
+            let simd_more =
+                builder
+                    .ins()
+                    .icmp(IntCC::UnsignedLessThanOrEqual, simd_next, limit_ptr);
+            builder.ins().brif(
+                simd_more,
+                simd_loop,
+                &[simd_next.into()],
+                simd_tail_check,
+                &[],
+            );
+            builder.seal_block(simd_loop);
+
+            builder.seal_block(simd_tail_check);
+            builder.switch_to_block(simd_tail_check);
+            let has_tail = builder
+                .ins()
+                .icmp(IntCC::UnsignedLessThan, simd_next, end_ptr);
+            builder
+                .ins()
+                .brif(has_tail, simd_tail, &[], done, &[minus_one.into()]);
+
+            builder.seal_block(simd_tail);
+            builder.switch_to_block(simd_tail);
+            let tail_chunk = builder.ins().load(vec_ty, flags, limit_ptr, 0);
+            let tail_eq = builder.ins().icmp(IntCC::Equal, tail_chunk, needle);
+            let tail_eq_bytes = if elem_size == 1 {
+                tail_eq
+            } else {
+                builder.ins().bitcast(
+                    ir::types::I8X16,
+                    ir::MemFlagsData::new().with_endianness(Endianness::Little),
+                    tail_eq,
+                )
+            };
+            let tail_mask = builder.ins().vhigh_bits(I32, tail_eq_bytes);
+            let tail_any = builder.ins().icmp_imm_s(IntCC::NotEqual, tail_mask, 0);
+            builder.ins().brif(
+                tail_any,
+                simd_hit,
+                &[limit_ptr.into(), tail_mask.into()],
+                done,
+                &[minus_one.into()],
+            );
+
+            let hit_base = builder.append_block_param(simd_hit, I64);
+            let hit_mask = builder.append_block_param(simd_hit, I32);
+            builder.seal_block(simd_hit);
+            builder.switch_to_block(simd_hit);
+            let tz = builder.ins().ctz(hit_mask);
+            let tz64 = builder.ins().uextend(I64, tz);
+            let base_diff = builder.ins().isub(hit_base, elem0_ptr);
+            let total_byte_off = builder.ins().iadd(base_diff, tz64);
+            let simd_idx64 = if elem_size == 1 {
+                total_byte_off
+            } else {
+                builder.ins().ushr_imm_u(total_byte_off, 1)
+            };
+            let simd_idx = builder.ins().ireduce(I32, simd_idx64);
+            builder.ins().jump(done, &[simd_idx.into()]);
+
+            builder.seal_block(host_block);
+            builder.switch_to_block(host_block);
+            let count64 = builder.ins().uextend(I64, count);
+            let vmctx = self.vmctx_val(&mut builder.cursor());
+            let libcall = if elem_size == 1 {
+                self.builtin_functions.array_index_of_u8(builder.func)
+            } else {
+                self.builtin_functions.array_index_of_u16(builder.func)
+            };
+            let call = builder.ins().call(libcall, &[vmctx, start_ptr, code, count64]);
+            let at = builder.func.dfg.first_result(call);
+            let at = builder.ins().ireduce(I32, at);
+            let missing = builder.ins().icmp(IntCC::Equal, at, count);
+            let index = builder.ins().iadd(first, at);
+            let result = builder.ins().select(missing, minus_one, index);
+            builder.ins().jump(done, &[result.into()]);
+
+            builder.seal_block(done);
+            builder.switch_to_block(done);
+            return Ok(builder.block_params(done)[0]);
+        }
+
         let search = builder.create_block();
         let host = builder.create_block();
         let wasm = builder.create_block();
@@ -3310,6 +3553,287 @@ impl FuncEnvironment<'_> {
         let index = builder.ins().iadd(first, at);
         let result = builder.ins().select(missing, minus_one, index);
         builder.ins().jump(done, &[result.into()]);
+
+        builder.seal_block(done);
+        builder.switch_to_block(done);
+        Ok(builder.block_params(done)[0])
+    }
+
+    /// Offscript: when `function` is this module's `fs_units_equal_u8` or
+    /// `fs_units_equal_u16` (`offscript_array_equal_functions`), the element
+    /// size (1 or 2) and concrete GC array type.
+    pub fn offscript_array_equal_call(
+        &mut self,
+        function: FuncIndex,
+    ) -> Option<(u8, ModuleInternedTypeIndex)> {
+        let (translation, types) = (self.translation, self.types);
+        let found = *self
+            .offscript_array_equal
+            .get_or_insert_with(|| offscript_array_equal_functions(translation, types));
+        found.iter().enumerate().find_map(|(position, entry)| match *entry {
+            Some((index, ty)) if index == function => Some((position as u8 + 1, ty)),
+            _ => None,
+        })
+    }
+
+    /// Offscript: inline vector/word equality for `fs_units_equal_u8` and
+    /// `fs_units_equal_u16(left, left_at, right, right_at, count) -> i32`,
+    /// preserving null/bounds traps and replacing per-element Wasm `array.get_u`
+    /// loops with overlapping register loads (`1..15` bytes) and `I8X16` SIMD
+    /// chunks (`>= 16` bytes) with zero host crossings or GC safepoints.
+    pub fn translate_offscript_array_equal(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        function: FuncIndex,
+        (elem_size, array_ty): (u8, ModuleInternedTypeIndex),
+        args: &[ir::Value],
+    ) -> WasmResult<ir::Value> {
+        let &[left, left_at, right, right_at, count] = args else {
+            unreachable!("checked by offscript_array_equal_functions");
+        };
+        if !(offscript_inline_array_equal()
+            && self.pointer_type() == ir::types::I64
+            && self.isa.supports_vector_load_store(ir::types::I8X16))
+        {
+            let ty = self.module.functions[function]
+                .signature
+                .unwrap_module_type_index();
+            let sig_ref = self.get_or_create_interned_sig_ref(builder.func, ty);
+            let srcloc = builder.srcloc();
+            return match self.translate_call(builder, srcloc, function, sig_ref, args)? {
+                Reachability::Reachable(results) => Ok(results[0]),
+                Reachability::Unreachable => {
+                    unreachable!("a call to a defined or imported function returns")
+                }
+            };
+        }
+
+        let left_len = self.translate_array_len(builder, left)?;
+        let right_len = self.translate_array_len(builder, right)?;
+        let neg_lr = builder.ins().bor(left_at, right_at);
+        let neg = builder.ins().bor(neg_lr, count);
+        let non_neg = builder
+            .ins()
+            .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, neg, 0);
+        let left_at64 = builder.ins().uextend(I64, left_at);
+        let right_at64 = builder.ins().uextend(I64, right_at);
+        let count64 = builder.ins().uextend(I64, count);
+        let left_len64 = builder.ins().uextend(I64, left_len);
+        let right_len64 = builder.ins().uextend(I64, right_len);
+        let left_end64 = builder.ins().iadd(left_at64, count64);
+        let right_end64 = builder.ins().iadd(right_at64, count64);
+        let left_ok =
+            builder
+                .ins()
+                .icmp(IntCC::UnsignedLessThanOrEqual, left_end64, left_len64);
+        let right_ok =
+            builder
+                .ins()
+                .icmp(IntCC::UnsignedLessThanOrEqual, right_end64, right_len64);
+        let ok1 = builder.ins().band(non_neg, left_ok);
+        let in_bounds = builder.ins().band(ok1, right_ok);
+        self.trapz(builder, in_bounds, TRAP_ARRAY_OUT_OF_BOUNDS);
+
+        let zero = builder.ins().iconst(I32, 0);
+        let one = builder.ins().iconst(I32, 1);
+        let addr_block = builder.create_block();
+        let size_block = builder.create_block();
+        let simd_init = builder.create_block();
+        let simd_loop = builder.create_block();
+        let simd_step = builder.create_block();
+        let simd_tail_check = builder.create_block();
+        let simd_tail = builder.create_block();
+        let lt16_block = builder.create_block();
+        let b8_block = builder.create_block();
+        let lt8_block = builder.create_block();
+        let b4_block = builder.create_block();
+        let lt4_block = builder.create_block();
+        let b2_block = builder.create_block();
+        let b1_block = builder.create_block();
+        let done = builder.create_block();
+        builder.append_block_param(done, I32);
+
+        let is_empty = builder.ins().icmp_imm_s(IntCC::Equal, count, 0);
+        builder
+            .ins()
+            .brif(is_empty, done, &[one.into()], addr_block, &[]);
+
+        builder.seal_block(addr_block);
+        builder.switch_to_block(addr_block);
+        let base_size = i64::from(self.array_layout(array_ty)?.base_size);
+        let heap_base = self.get_gc_heap_base(builder)?;
+        let left64 = builder.ins().uextend(I64, left);
+        let right64 = builder.ins().uextend(I64, right);
+        let left_obj = builder.ins().iadd(heap_base, left64);
+        let right_obj = builder.ins().iadd(heap_base, right64);
+        let left_base = builder.ins().iadd_imm_s(left_obj, base_size);
+        let right_base = builder.ins().iadd_imm_s(right_obj, base_size);
+        let left_off = if elem_size == 1 {
+            left_at64
+        } else {
+            builder.ins().ishl_imm_u(left_at64, 1)
+        };
+        let right_off = if elem_size == 1 {
+            right_at64
+        } else {
+            builder.ins().ishl_imm_u(right_at64, 1)
+        };
+        let byte_len = if elem_size == 1 {
+            count64
+        } else {
+            builder.ins().ishl_imm_u(count64, 1)
+        };
+        let pa = builder.ins().iadd(left_base, left_off);
+        let pb = builder.ins().iadd(right_base, right_off);
+        let access = GcAccess::ArrayElements { ty: array_ty };
+        let region = self
+            .alias_regions
+            .gc_access_region(builder.func, self.types, access);
+        let flags = ir::MemFlagsData::new()
+            .with_notrap()
+            .with_endianness(Endianness::Little)
+            .with_alias_region(Some(region));
+
+        let same_ptr = builder.ins().icmp(IntCC::Equal, pa, pb);
+        builder
+            .ins()
+            .brif(same_ptr, done, &[one.into()], size_block, &[]);
+
+        builder.seal_block(size_block);
+        builder.switch_to_block(size_block);
+        let ge16 = builder
+            .ins()
+            .icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, byte_len, 16);
+        builder
+            .ins()
+            .brif(ge16, simd_init, &[], lt16_block, &[]);
+
+        // `>= 16` bytes: 16-byte SIMD loop + overlapping 16-byte tail.
+        builder.seal_block(simd_init);
+        builder.switch_to_block(simd_init);
+        let pa_end = builder.ins().iadd(pa, byte_len);
+        let pb_end = builder.ins().iadd(pb, byte_len);
+        let pa_limit = builder.ins().iadd_imm_s(pa_end, -16);
+        let pb_limit = builder.ins().iadd_imm_s(pb_end, -16);
+        builder.ins().jump(simd_loop, &[pa.into(), pb.into()]);
+
+        let cur_a = builder.append_block_param(simd_loop, I64);
+        let cur_b = builder.append_block_param(simd_loop, I64);
+        builder.switch_to_block(simd_loop);
+        let va = builder.ins().load(ir::types::I8X16, flags, cur_a, 0);
+        let vb = builder.ins().load(ir::types::I8X16, flags, cur_b, 0);
+        let diff = builder.ins().bxor(va, vb);
+        let any = builder.ins().vany_true(diff);
+        builder
+            .ins()
+            .brif(any, done, &[zero.into()], simd_step, &[]);
+
+        builder.seal_block(simd_step);
+        builder.switch_to_block(simd_step);
+        let next_a = builder.ins().iadd_imm_s(cur_a, 16);
+        let next_b = builder.ins().iadd_imm_s(cur_b, 16);
+        let more = builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThanOrEqual, next_a, pa_limit);
+        builder.ins().brif(
+            more,
+            simd_loop,
+            &[next_a.into(), next_b.into()],
+            simd_tail_check,
+            &[],
+        );
+        builder.seal_block(simd_loop);
+
+        builder.seal_block(simd_tail_check);
+        builder.switch_to_block(simd_tail_check);
+        let has_tail = builder.ins().icmp(IntCC::UnsignedLessThan, next_a, pa_end);
+        builder
+            .ins()
+            .brif(has_tail, simd_tail, &[], done, &[one.into()]);
+
+        builder.seal_block(simd_tail);
+        builder.switch_to_block(simd_tail);
+        let va_t = builder.ins().load(ir::types::I8X16, flags, pa_limit, 0);
+        let vb_t = builder.ins().load(ir::types::I8X16, flags, pb_limit, 0);
+        let diff_t = builder.ins().bxor(va_t, vb_t);
+        let any_t = builder.ins().vany_true(diff_t);
+        let eq_t = builder.ins().select(any_t, zero, one);
+        builder.ins().jump(done, &[eq_t.into()]);
+
+        // `1..=15` bytes: zero-loop overlapping integer comparisons.
+        builder.seal_block(lt16_block);
+        builder.switch_to_block(lt16_block);
+        let ge8 = builder
+            .ins()
+            .icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, byte_len, 8);
+        builder.ins().brif(ge8, b8_block, &[], lt8_block, &[]);
+
+        builder.seal_block(b8_block);
+        builder.switch_to_block(b8_block);
+        let pa_t8 = builder.ins().iadd(pa, byte_len);
+        let pb_t8 = builder.ins().iadd(pb, byte_len);
+        let a8_0 = builder.ins().load(I64, flags, pa, 0);
+        let b8_0 = builder.ins().load(I64, flags, pb, 0);
+        let a8_1 = builder.ins().load(I64, flags, pa_t8, -8);
+        let b8_1 = builder.ins().load(I64, flags, pb_t8, -8);
+        let d8_0 = builder.ins().bxor(a8_0, b8_0);
+        let d8_1 = builder.ins().bxor(a8_1, b8_1);
+        let d8 = builder.ins().bor(d8_0, d8_1);
+        let eq8_cc = builder.ins().icmp_imm_s(IntCC::Equal, d8, 0);
+        let eq8 = builder.ins().select(eq8_cc, one, zero);
+        builder.ins().jump(done, &[eq8.into()]);
+
+        builder.seal_block(lt8_block);
+        builder.switch_to_block(lt8_block);
+        let ge4 = builder
+            .ins()
+            .icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, byte_len, 4);
+        builder.ins().brif(ge4, b4_block, &[], lt4_block, &[]);
+
+        builder.seal_block(b4_block);
+        builder.switch_to_block(b4_block);
+        let pa_t4 = builder.ins().iadd(pa, byte_len);
+        let pb_t4 = builder.ins().iadd(pb, byte_len);
+        let a4_0 = builder.ins().load(I32, flags, pa, 0);
+        let b4_0 = builder.ins().load(I32, flags, pb, 0);
+        let a4_1 = builder.ins().load(I32, flags, pa_t4, -4);
+        let b4_1 = builder.ins().load(I32, flags, pb_t4, -4);
+        let d4_0 = builder.ins().bxor(a4_0, b4_0);
+        let d4_1 = builder.ins().bxor(a4_1, b4_1);
+        let d4 = builder.ins().bor(d4_0, d4_1);
+        let eq4_cc = builder.ins().icmp_imm_s(IntCC::Equal, d4, 0);
+        let eq4 = builder.ins().select(eq4_cc, one, zero);
+        builder.ins().jump(done, &[eq4.into()]);
+
+        builder.seal_block(lt4_block);
+        builder.switch_to_block(lt4_block);
+        let ge2 = builder
+            .ins()
+            .icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, byte_len, 2);
+        builder.ins().brif(ge2, b2_block, &[], b1_block, &[]);
+
+        builder.seal_block(b2_block);
+        builder.switch_to_block(b2_block);
+        let pa_t2 = builder.ins().iadd(pa, byte_len);
+        let pb_t2 = builder.ins().iadd(pb, byte_len);
+        let a2_0 = builder.ins().uload16(I32, flags, pa, 0);
+        let b2_0 = builder.ins().uload16(I32, flags, pb, 0);
+        let a2_1 = builder.ins().uload16(I32, flags, pa_t2, -2);
+        let b2_1 = builder.ins().uload16(I32, flags, pb_t2, -2);
+        let d2_0 = builder.ins().bxor(a2_0, b2_0);
+        let d2_1 = builder.ins().bxor(a2_1, b2_1);
+        let d2 = builder.ins().bor(d2_0, d2_1);
+        let eq2_cc = builder.ins().icmp_imm_s(IntCC::Equal, d2, 0);
+        let eq2 = builder.ins().select(eq2_cc, one, zero);
+        builder.ins().jump(done, &[eq2.into()]);
+
+        builder.seal_block(b1_block);
+        builder.switch_to_block(b1_block);
+        let a1 = builder.ins().uload8(I32, flags, pa, 0);
+        let b1 = builder.ins().uload8(I32, flags, pb, 0);
+        let eq1_cc = builder.ins().icmp(IntCC::Equal, a1, b1);
+        let eq1 = builder.ins().select(eq1_cc, one, zero);
+        builder.ins().jump(done, &[eq1.into()]);
 
         builder.seal_block(done);
         builder.switch_to_block(done);
@@ -4261,16 +4785,25 @@ impl FuncEnvironment<'_> {
         if let BulkOp::MemoryCopy {
             dst,
             src,
-            const_len: Some(bytes),
+            len,
+            const_len,
             src_entity,
             dst_entity,
-            ..
         } = op
         {
-            if bytes <= INLINE_COPY_MAX_BYTES {
+            if let Some(bytes) = const_len {
+                if bytes <= INLINE_COPY_MAX_BYTES {
+                    let src_region = self.bulk_copy_alias_region(builder.func, src_entity);
+                    let dst_region = self.bulk_copy_alias_region(builder.func, dst_entity);
+                    self.emit_inline_memcpy(builder, dst, src, bytes, src_region, dst_region);
+                    return Ok(());
+                }
+            } else if offscript_inline_dynamic_memcpy()
+                && self.isa.supports_vector_load_store(ir::types::I8X16)
+            {
                 let src_region = self.bulk_copy_alias_region(builder.func, src_entity);
                 let dst_region = self.bulk_copy_alias_region(builder.func, dst_entity);
-                self.emit_inline_memcpy(builder, dst, src, bytes, src_region, dst_region);
+                self.emit_inline_dynamic_memcpy(builder, dst, src, len, src_region, dst_region);
                 return Ok(());
             }
         }
@@ -5439,6 +5972,186 @@ impl FuncEnvironment<'_> {
         for (&(off, _), val) in chunks.iter().zip(vals) {
             builder.ins().store(store_flags, val, dst_addr, off);
         }
+    }
+
+    /// Expand a dynamic-length `memory.copy` / `array.copy` inline for `0..=128`
+    /// bytes without a `Wasm -> Host` libcall crossing, falling back to the cold
+    /// `memory_copy` builtin only when `len > 128`.
+    ///
+    /// Every size bucket loads all covering endpoints/vectors into registers
+    /// before storing any bytes to `dst_addr`, preserving exact `memmove`
+    /// overlap semantics for arbitrary forward/backward overlap with zero
+    /// out-of-bounds reads or writes.
+    fn emit_inline_dynamic_memcpy(
+        &mut self,
+        builder: &mut FunctionBuilder<'_>,
+        dst_addr: ir::Value,
+        src_addr: ir::Value,
+        len: ir::Value,
+        src_region: ir::AliasRegion,
+        dst_region: ir::AliasRegion,
+    ) {
+        let load_flags = ir::MemFlagsData::new()
+            .with_notrap()
+            .with_endianness(Endianness::Little)
+            .with_alias_region(Some(src_region));
+        let store_flags = ir::MemFlagsData::new()
+            .with_notrap()
+            .with_endianness(Endianness::Little)
+            .with_alias_region(Some(dst_region));
+
+        let non_empty = builder.create_block();
+        let small_block = builder.create_block();
+        let b_16_128 = builder.create_block();
+        let b_16_32 = builder.create_block();
+        let b_33_128 = builder.create_block();
+        let b_33_64 = builder.create_block();
+        let b_65_128 = builder.create_block();
+        let b_1_15 = builder.create_block();
+        let b_4_15 = builder.create_block();
+        let b_8_15 = builder.create_block();
+        let b_4_7 = builder.create_block();
+        let b_1_3 = builder.create_block();
+        let libcall_block = builder.create_block();
+        let done_block = builder.create_block();
+        builder.set_cold_block(libcall_block);
+
+        let empty = builder.ins().icmp_imm_u(IntCC::Equal, len, 0);
+        builder
+            .ins()
+            .brif(empty, done_block, &[], non_empty, &[]);
+
+        builder.seal_block(non_empty);
+        builder.switch_to_block(non_empty);
+        let small = builder
+            .ins()
+            .icmp_imm_u(IntCC::UnsignedLessThanOrEqual, len, 128);
+        builder
+            .ins()
+            .brif(small, small_block, &[], libcall_block, &[]);
+
+        builder.seal_block(small_block);
+        builder.switch_to_block(small_block);
+        let src_end = builder.ins().iadd(src_addr, len);
+        let dst_end = builder.ins().iadd(dst_addr, len);
+        let ge_16 = builder
+            .ins()
+            .icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, len, 16);
+        builder.ins().brif(ge_16, b_16_128, &[], b_1_15, &[]);
+
+        builder.seal_block(b_16_128);
+        builder.switch_to_block(b_16_128);
+        let le_32 = builder
+            .ins()
+            .icmp_imm_u(IntCC::UnsignedLessThanOrEqual, len, 32);
+        builder.ins().brif(le_32, b_16_32, &[], b_33_128, &[]);
+
+        // 16..=32 bytes: 2 overlapping I8X16 loads then stores.
+        builder.seal_block(b_16_32);
+        builder.switch_to_block(b_16_32);
+        let v0 = builder.ins().load(ir::types::I8X16, load_flags, src_addr, 0);
+        let v1 = builder.ins().load(ir::types::I8X16, load_flags, src_end, -16);
+        builder.ins().store(store_flags, v0, dst_addr, 0);
+        builder.ins().store(store_flags, v1, dst_end, -16);
+        builder.ins().jump(done_block, &[]);
+
+        builder.seal_block(b_33_128);
+        builder.switch_to_block(b_33_128);
+        let le_64 = builder
+            .ins()
+            .icmp_imm_u(IntCC::UnsignedLessThanOrEqual, len, 64);
+        builder.ins().brif(le_64, b_33_64, &[], b_65_128, &[]);
+
+        // 33..=64 bytes: 4 I8X16 loads then stores.
+        builder.seal_block(b_33_64);
+        builder.switch_to_block(b_33_64);
+        let c0 = builder.ins().load(ir::types::I8X16, load_flags, src_addr, 0);
+        let c1 = builder.ins().load(ir::types::I8X16, load_flags, src_addr, 16);
+        let c2 = builder.ins().load(ir::types::I8X16, load_flags, src_end, -32);
+        let c3 = builder.ins().load(ir::types::I8X16, load_flags, src_end, -16);
+        builder.ins().store(store_flags, c0, dst_addr, 0);
+        builder.ins().store(store_flags, c1, dst_addr, 16);
+        builder.ins().store(store_flags, c2, dst_end, -32);
+        builder.ins().store(store_flags, c3, dst_end, -16);
+        builder.ins().jump(done_block, &[]);
+
+        // 65..=128 bytes: 8 I8X16 loads then stores.
+        builder.seal_block(b_65_128);
+        builder.switch_to_block(b_65_128);
+        let w0 = builder.ins().load(ir::types::I8X16, load_flags, src_addr, 0);
+        let w1 = builder.ins().load(ir::types::I8X16, load_flags, src_addr, 16);
+        let w2 = builder.ins().load(ir::types::I8X16, load_flags, src_addr, 32);
+        let w3 = builder.ins().load(ir::types::I8X16, load_flags, src_addr, 48);
+        let w4 = builder.ins().load(ir::types::I8X16, load_flags, src_end, -64);
+        let w5 = builder.ins().load(ir::types::I8X16, load_flags, src_end, -48);
+        let w6 = builder.ins().load(ir::types::I8X16, load_flags, src_end, -32);
+        let w7 = builder.ins().load(ir::types::I8X16, load_flags, src_end, -16);
+        builder.ins().store(store_flags, w0, dst_addr, 0);
+        builder.ins().store(store_flags, w1, dst_addr, 16);
+        builder.ins().store(store_flags, w2, dst_addr, 32);
+        builder.ins().store(store_flags, w3, dst_addr, 48);
+        builder.ins().store(store_flags, w4, dst_end, -64);
+        builder.ins().store(store_flags, w5, dst_end, -48);
+        builder.ins().store(store_flags, w6, dst_end, -32);
+        builder.ins().store(store_flags, w7, dst_end, -16);
+        builder.ins().jump(done_block, &[]);
+
+        builder.seal_block(b_1_15);
+        builder.switch_to_block(b_1_15);
+        let ge_4 = builder
+            .ins()
+            .icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, len, 4);
+        builder.ins().brif(ge_4, b_4_15, &[], b_1_3, &[]);
+
+        builder.seal_block(b_4_15);
+        builder.switch_to_block(b_4_15);
+        let ge_8 = builder
+            .ins()
+            .icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, len, 8);
+        builder.ins().brif(ge_8, b_8_15, &[], b_4_7, &[]);
+
+        // 8..=15 bytes: 2 overlapping I64 loads then stores.
+        builder.seal_block(b_8_15);
+        builder.switch_to_block(b_8_15);
+        let q0 = builder.ins().load(ir::types::I64, load_flags, src_addr, 0);
+        let q1 = builder.ins().load(ir::types::I64, load_flags, src_end, -8);
+        builder.ins().store(store_flags, q0, dst_addr, 0);
+        builder.ins().store(store_flags, q1, dst_end, -8);
+        builder.ins().jump(done_block, &[]);
+
+        // 4..=7 bytes: 2 overlapping I32 loads then stores.
+        builder.seal_block(b_4_7);
+        builder.switch_to_block(b_4_7);
+        let d0 = builder.ins().load(ir::types::I32, load_flags, src_addr, 0);
+        let d1 = builder.ins().load(ir::types::I32, load_flags, src_end, -4);
+        builder.ins().store(store_flags, d0, dst_addr, 0);
+        builder.ins().store(store_flags, d1, dst_end, -4);
+        builder.ins().jump(done_block, &[]);
+
+        // 1..=3 bytes: 3 I8 loads ([0], [len >> 1], [len - 1]) then stores.
+        builder.seal_block(b_1_3);
+        builder.switch_to_block(b_1_3);
+        let mid = builder.ins().ushr_imm_u(len, 1);
+        let src_mid = builder.ins().iadd(src_addr, mid);
+        let dst_mid = builder.ins().iadd(dst_addr, mid);
+        let b0 = builder.ins().load(ir::types::I8, load_flags, src_addr, 0);
+        let b1 = builder.ins().load(ir::types::I8, load_flags, src_mid, 0);
+        let b2 = builder.ins().load(ir::types::I8, load_flags, src_end, -1);
+        builder.ins().store(store_flags, b0, dst_addr, 0);
+        builder.ins().store(store_flags, b1, dst_mid, 0);
+        builder.ins().store(store_flags, b2, dst_end, -1);
+        builder.ins().jump(done_block, &[]);
+
+        // > 128 bytes: cold host `memory_copy` builtin.
+        builder.seal_block(libcall_block);
+        builder.switch_to_block(libcall_block);
+        let vmctx = self.vmctx_val(&mut builder.cursor());
+        let memory_copy = self.builtin_functions.memory_copy(&mut builder.func);
+        builder.ins().call(memory_copy, &[vmctx, dst_addr, src_addr, len]);
+        builder.ins().jump(done_block, &[]);
+
+        builder.seal_block(done_block);
+        builder.switch_to_block(done_block);
     }
 
     /// For bulk operations (copies, fills, etc) this is an extra check layered
@@ -7422,6 +8135,29 @@ fn offscript_fast_table_startup() -> bool {
     *ON.get_or_init(|| std::env::var("OFFSCRIPT_FAST_TABLE_STARTUP").as_deref() != Ok("0"))
 }
 
+/// Whether dynamic `memory.copy` / `array.copy` of `0..=128` bytes expands
+/// inline via overlap-safe vector/integer moves (`OFFSCRIPT_INLINE_MEMCPY=0`
+/// turns it off for measurement).
+fn offscript_inline_dynamic_memcpy() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OFFSCRIPT_INLINE_MEMCPY").as_deref() != Ok("0"))
+}
+
+/// Whether `fs_units_index_of_u8`/`_u16` searches `< 4096` elements inline via
+/// SIMD `I8X16`/`I16X8` without a host libcall (`OFFSCRIPT_INLINE_ARRAY_SEARCH=0`
+/// turns it off for measurement).
+fn offscript_inline_array_search() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OFFSCRIPT_INLINE_ARRAY_SEARCH").as_deref() != Ok("0"))
+}
+
+/// Whether `fs_units_equal_u8`/`_u16` lowers inline to vector/word slice
+/// equality (`OFFSCRIPT_INLINE_ARRAY_EQUAL=0` turns it off for measurement).
+fn offscript_inline_array_equal() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OFFSCRIPT_INLINE_ARRAY_EQUAL").as_deref() != Ok("0"))
+}
+
 /// Whether a fresh array's few zeros are stored inline rather than through
 /// the fill libcall (`OFFSCRIPT_INLINE_ZERO_FILL=0` turns it off for
 /// measurement).
@@ -7505,6 +8241,62 @@ pub(crate) fn offscript_array_search_functions(
     ]
 }
 
+/// Offscript: the module's functions `fs_units_equal_u8` and
+/// `fs_units_equal_u16`, with their concrete GC array type (`i8` or `i16`),
+/// when the signature is `(ref null? $a, i32, ref null? $a, i32, i32) -> i32`.
+pub(crate) fn offscript_array_equal_functions(
+    translation: &ModuleTranslation<'_>,
+    types: &ModuleTypesBuilder,
+) -> [Option<(FuncIndex, ModuleInternedTypeIndex)>; 2] {
+    if !offscript_inline_array_equal() {
+        return [None, None];
+    }
+    let module = &translation.module;
+    let named = translation.debuginfo.name_section.offscript_array_equal;
+    let find = |position: usize, name: &str, storage: WasmStorageType| {
+        let index = match named[position] {
+            Some(index) if module.defined_func_index(index).is_some() => index,
+            _ => {
+                let atom = module.strings.get_atom(name)?;
+                module.initializers.iter().find_map(|initializer| match initializer {
+                    wasmtime_environ::Initializer::Import {
+                        field,
+                        index: wasmtime_environ::EntityIndex::Function(index),
+                        ..
+                    } if *field == atom => Some(*index),
+                    _ => None,
+                })?
+            }
+        };
+        let signature = module.functions[index].signature.unwrap_module_type_index();
+        let func = types.unwrap_func(signature).ok()?;
+        let [
+            WasmValType::Ref(left),
+            WasmValType::I32,
+            WasmValType::Ref(right),
+            WasmValType::I32,
+            WasmValType::I32,
+        ] = func.params()
+        else {
+            return None;
+        };
+        if func.results() != [WasmValType::I32] || left.heap_type != right.heap_type {
+            return None;
+        }
+        let WasmHeapType::ConcreteArray(EngineOrModuleTypeIndex::Module(array_ty)) = left.heap_type
+        else {
+            return None;
+        };
+        (types.unwrap_array(array_ty).ok()?.0.element_type == storage).then_some((index, array_ty))
+    };
+    [
+        find(0, "func/fs_units_equal_u8", WasmStorageType::I8),
+        find(1, "func/fs_units_equal_u16", WasmStorageType::I16),
+    ]
+}
 
+
+mod byte_scan;
+pub(crate) use byte_scan::{offscript_byte_scans, offscript_byte_scans_enabled};
 mod text_codec;
 pub(crate) use text_codec::{offscript_codec_functions, offscript_codec_bulk_enabled};

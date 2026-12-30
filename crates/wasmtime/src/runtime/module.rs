@@ -169,6 +169,9 @@ struct ModuleInner {
     // of this Module. None means enumeration should fall back to Wasm types.
     #[cfg(feature = "gc")]
     reference_globals: OnceLock<Option<Box<[wasmtime_environ::DefinedGlobalIndex]>>>,
+    /// The subset of `reference_globals` a collection has to look at.
+    #[cfg(feature = "gc")]
+    traced_globals: OnceLock<Option<Box<[wasmtime_environ::DefinedGlobalIndex]>>>,
 
     #[cfg(all(feature = "gc-copying", feature = "std", target_arch = "x86_64"))]
     realm_bank_layout: OnceLock<Option<Arc<(crate::offscript::realm_bank::Plan, crate::FuncType)>>>,
@@ -563,8 +566,10 @@ impl Module {
             #[cfg(has_near_code)]
             engine.near_code_hint(len),
         )?;
-        let code = engine.load_code(image, ObjectKind::Module)?;
-        Module::from_parts(engine, code, None)
+        let mut code = engine.load_unpublished(image, ObjectKind::Module)?;
+        code.offscript_use_near_text(engine);
+        code.publish()?;
+        Module::from_parts(engine, try_new(code)?, None)
     }
 
     /// Offscript: as [`Module::deserialize_open_file_prefix`], but calls that
@@ -645,6 +650,8 @@ impl Module {
             "runtime module from another engine"
         );
         let mut code = engine.load_unpublished(image, ObjectKind::Module)?;
+        // Links depend on the final address.
+        code.offscript_use_near_text(engine);
         let parts: (CompiledModuleInfo, CompiledFunctionsTable, ModuleTypes) =
             postcard::from_bytes(code.wasmtime_info())?;
         #[cfg(has_import_links)]
@@ -681,8 +688,9 @@ impl Module {
         CodeMemory::release_unneeded_file(&mut code_memory, engine, [&info.module]);
 
         if let Some(locations) = code_memory.function_locations()? {
-            // SAFETY: locations are immutable in code_memory, retained by this index.
-            unsafe { index.set_mapped_function_locations(locations, code_memory.clone()) };
+            let order = code_memory.text_order()?;
+            // SAFETY: both are immutable in code_memory, retained by this index.
+            unsafe { index.set_mapped_function_locations(locations, order, code_memory.clone()) };
         }
 
         if let Some(names) = code_memory.module_names() {
@@ -735,6 +743,8 @@ impl Module {
                 realm_bank_layout: OnceLock::new(),
                 #[cfg(feature = "gc")]
                 reference_globals: OnceLock::new(),
+                #[cfg(feature = "gc")]
+                traced_globals: OnceLock::new(),
                 module,
                 #[cfg(any(feature = "cranelift", feature = "winch"))]
                 serializable,
@@ -862,21 +872,41 @@ impl Module {
 
     #[cfg(feature = "gc")]
     pub(crate) fn reference_globals(&self) -> Option<&[wasmtime_environ::DefinedGlobalIndex]> {
+        self.inner
+            .reference_globals
+            .get_or_init(|| self.globals_where(|_| true))
+            .as_deref()
+    }
+
+    /// Defined globals that can refer to an object of the GC heap: function
+    /// references and `i31ref`s never do.
+    #[cfg(feature = "gc")]
+    pub(crate) fn traced_globals(&self) -> Option<&[wasmtime_environ::DefinedGlobalIndex]> {
+        self.inner
+            .traced_globals
+            .get_or_init(|| self.globals_where(|ty| ty.is_vmgcref_type_and_not_i31()))
+            .as_deref()
+    }
+
+    /// `None` when the index could not be allocated.
+    #[cfg(feature = "gc")]
+    fn globals_where(
+        &self,
+        include: impl Fn(&wasmtime_environ::WasmRefType) -> bool,
+    ) -> Option<Box<[wasmtime_environ::DefinedGlobalIndex]>> {
         use wasmtime_environ::{DefinedGlobalIndex, WasmValType};
 
-        self.inner.reference_globals.get_or_init(|| {
-            let module = self.env_module();
-            let mut indices = TryVec::new();
-            for (index, global) in module.globals.as_values_slice()[module.num_imported_globals..]
-                .iter()
-                .enumerate()
-            {
-                if matches!(global.wasm_ty, WasmValType::Ref(_)) {
-                    indices.push(DefinedGlobalIndex::from_u32(index as u32)).ok()?;
-                }
+        let module = self.env_module();
+        let mut indices = TryVec::new();
+        for (index, global) in module.globals.as_values_slice()[module.num_imported_globals..]
+            .iter()
+            .enumerate()
+        {
+            if matches!(&global.wasm_ty, WasmValType::Ref(ty) if include(ty)) {
+                indices.push(DefinedGlobalIndex::from_u32(index as u32)).ok()?;
             }
-            indices.into_boxed_slice().ok()
-        }).as_deref()
+        }
+        indices.into_boxed_slice().ok()
     }
 
     /// Original module-local index for cold JavaScript type reflection.
@@ -1348,6 +1378,23 @@ impl Module {
     /// the whole component.
     pub fn offscript_block_counters(&self) -> Option<crate::BlockCounters<'_>> {
         self.engine_code().block_counters()
+    }
+
+    /// Offscript: moves up to `limit` bytes from the front of this module's
+    /// code to huge pages, which cost far fewer instruction TLB misses. Returns
+    /// how many bytes that was, perhaps none.
+    ///
+    /// The code may be running. Addresses and contents stay the same, but these
+    /// bytes become private memory of this process, so only use this for hot
+    /// code in a process that keeps running it. A block layout
+    /// ([`CodeBuilder::offscript_block_layout`](crate::CodeBuilder::offscript_block_layout))
+    /// puts hot functions at the front.
+    ///
+    /// This is only a preference. Hosts other than x86-64 Linux ignore it, as
+    /// does one without free huge pages. It may take some milliseconds, so do
+    /// not call it on a thread that serves requests.
+    pub fn offscript_use_huge_pages(&self, limit: usize) -> usize {
+        self.engine_code().offscript_use_huge_pages(limit)
     }
 
     /// This module's compiled executable code.

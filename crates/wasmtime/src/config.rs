@@ -195,6 +195,7 @@ pub struct Config {
     pub(crate) force_memory_init_memfd: bool,
     pub(crate) wmemcheck: bool,
     pub(crate) host_entries_for_exports_only: bool,
+    pub(crate) light_entries: bool,
     pub(crate) accept_block_counters: bool,
     pub(crate) import_links: Option<(Arc<str>, usize)>,
     pub(crate) quick_compiler: Option<(OptLevel, RegallocAlgorithm)>,
@@ -312,6 +313,7 @@ impl Config {
             force_memory_init_memfd: false,
             wmemcheck: false,
             host_entries_for_exports_only: false,
+            light_entries: false,
             accept_block_counters: false,
             import_links: None,
             quick_compiler: None,
@@ -2324,6 +2326,31 @@ impl Config {
         self
     }
 
+    /// Offscript: shorten the entry sequence of compiled functions.
+    ///
+    /// * An exported or indirectly called function that runs a small bounded
+    ///   number of operators and calls nothing unknown omits its entry epoch
+    ///   check, as functions only their own module calls already do
+    ///   (`wasmtime_environ::bounded_entry_functions`). The host can then call
+    ///   such an export without noticing that the deadline passed; whatever
+    ///   it calls that can run longer still checks.
+    /// * A function with a frame below 1 KiB compares the stack pointer itself
+    ///   with the limit.
+    /// * A function whose own small frame and those of its callees up to their
+    ///   next stack check are bounded in number omits its stack check
+    ///   (`wasmtime_environ::bounded_stack_functions`). Entering Wasm from a
+    ///   host function that Wasm called checks instead.
+    ///
+    /// Wasm can then use up to 9 KiB of stack beyond `max_wasm_stack`, which
+    /// the thread, or `async_stack_size` with async support, must leave.
+    ///
+    /// Off by default. Generated code differs, so the setting is part of the
+    /// engine's compiler flags (`stack_limit_slack_log2`).
+    pub fn offscript_light_entries(&mut self, enable: bool) -> &mut Self {
+        self.light_entries = enable;
+        self
+    }
+
     /// Offscript: compile modules with a block layout
     /// ([`CodeBuilder::offscript_block_layout`](crate::CodeBuilder::offscript_block_layout))
     /// so that they can call imported functions directly instead of through a
@@ -3345,6 +3372,16 @@ impl Config {
                     "compiler option 'stack_switch_model' must be set to '{model}' on this platform"
                 );
             }
+        }
+
+        if self.light_entries
+            && !target.is_pulley()
+            && matches!(self.compiler_config.as_ref().and_then(|config| config.strategy), None | Some(Strategy::Cranelift))
+        {
+            self.compiler_config_mut().settings.insert(
+                "stack_limit_slack_log2".into(),
+                ("10".into(), UserSpecified::No),
+            );
         }
 
         // Apply compiler settings and flags

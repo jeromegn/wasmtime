@@ -1478,6 +1478,19 @@ pub(crate) fn invoke_wasm_and_catch_traps<T>(
     store: &mut StoreContextMut<'_, T>,
     closure: impl FnMut(NonNull<VMContext>, Option<InterpreterRef<'_>>) -> bool,
 ) -> Result<()> {
+    // Offscript: with light entries an exported function may leave the stack
+    // check to its callees or to its caller, and here the caller is a host
+    // function. Without this check, recursion through the host could overflow
+    // the native stack.
+    #[cfg(has_host_compiler_backend)]
+    if store.engine().config().light_entries && !cfg!(miri) && !store.0.can_block() {
+        // SAFETY: only this thread accesses the store's runtime limits.
+        let limit = unsafe { *store.0.vm_store_context().stack_limit.get() };
+        if limit != usize::MAX && crate::runtime::vm::get_stack_pointer() < limit {
+            return Err(crate::Trap::StackOverflow.into());
+        }
+    }
+
     // The `enter_wasm` call below will reset the store context's
     // `stack_chain` to a new `InitialStack`, pointing to the
     // stack-allocated `initial_stack_csi`.

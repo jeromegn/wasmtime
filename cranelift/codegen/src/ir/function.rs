@@ -236,6 +236,13 @@ pub struct FunctionStencil {
     /// ensure that a trap happens if the stack pointer goes below the
     /// threshold specified here.
     pub stack_limit: Option<ir::GlobalValue>,
+
+    /// Offscript: the caller guarantees that the stack this function and its
+    /// callees use up to their next check is reserved below `stack_limit`, as
+    /// long as each frame stays below a fixed size
+    /// (`machinst::abi::BOUNDED_STACK_FRAME`). Such a function does not check
+    /// the limit. Inlining a function without this mark clears the caller's.
+    pub bounded_stack: bool,
 }
 
 impl FunctionStencil {
@@ -249,6 +256,7 @@ impl FunctionStencil {
         self.srclocs.clear();
         self.debug_tags.clear();
         self.stack_limit = None;
+        self.bounded_stack = false;
     }
 
     /// Create a `ReplaceBuilder` that will replace `inst` with a new
@@ -450,6 +458,7 @@ impl Function {
                 layout: Layout::new(),
                 srclocs: SecondaryMap::new(),
                 stack_limit: None,
+                bounded_stack: false,
                 debug_tags: DebugTags::default(),
             },
             params: FunctionParameters::new(),

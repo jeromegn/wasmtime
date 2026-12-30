@@ -40,6 +40,8 @@ use wasmtime_environ::{FlagValue, ObjectKind, OperatorCostStrategy, Tunables, ob
 /// (`wasmtime_environ::copying::HEADER_SIZE` and `ALIGN`), which Offscript's
 /// vendored `wasmtime-environ` changes from upstream's 16 and 16. Artifacts of
 /// the other layout must not load, so it has its own version byte.
+/// Versions 10/11 let functions have another order in the text than their
+/// keys (`ELF_WASMTIME_TEXT_ORDER`), which earlier runtimes would misattribute.
 /// Versions 8/9 let compiled type tests read a reserved null header on the
 /// mark-compact and generational heaps. Earlier runtimes do not install it.
 /// Versions 6/7 add the isolated author GC domain and traced wrapper layout.
@@ -51,12 +53,12 @@ use wasmtime_environ::{FlagValue, ObjectKind, OperatorCostStrategy, Tunables, ob
 pub(crate) const VERSION: u8 = if wasmtime_environ::copying::HEADER_SIZE == 16
     && wasmtime_environ::copying::ALIGN == 16
 {
-    8
+    10
 } else {
-    9
+    11
 };
 #[cfg(not(feature = "gc-copying"))]
-pub(crate) const VERSION: u8 = 4;
+pub(crate) const VERSION: u8 = 5;
 
 /// Verifies that the serialized engine in `mmap` is compatible with the
 /// `engine` provided.
@@ -217,7 +219,8 @@ impl Metadata<'_> {
         // they do not know, whatever its value.
         let mut shared_flags = compiler.flags().to_vec();
         shared_flags.retain(|(name, value)| {
-            *name != "enable_block_counters" || *value != FlagValue::Bool(false)
+            (*name != "enable_block_counters" || *value != FlagValue::Bool(false))
+                && (*name != "stack_limit_slack_log2" || *value != FlagValue::Num(0))
         });
         Ok(Metadata {
             target: compiler.triple().to_string().into(),

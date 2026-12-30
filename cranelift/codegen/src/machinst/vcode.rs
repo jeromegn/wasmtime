@@ -26,7 +26,7 @@ use crate::trace;
 use crate::{LabelValueLoc, ValueLocRange};
 use crate::{machinst::*, trace_log_enabled};
 use regalloc2::{
-    Edit, Function as RegallocFunction, InstOrEdit, InstPosition, InstRange, Operand,
+    Allocation, Edit, Function as RegallocFunction, InstOrEdit, InstPosition, InstRange, Operand,
     OperandConstraint, OperandKind, PRegSet, ProgPoint, RegClass,
 };
 
@@ -668,6 +668,16 @@ impl<I: VCodeInst> VCode<I> {
         self.block_ranges.len()
     }
 
+    /// The instruction at `inst`.
+    pub(crate) fn inst(&self, inst: InsnIndex) -> &I {
+        &self.insts[inst.index()]
+    }
+
+    /// Whether `block` was placed out of the way.
+    pub(crate) fn is_cold_block(&self, block: BlockIndex) -> bool {
+        self.block_order.is_cold(block)
+    }
+
     /// The number of lowered instructions.
     pub fn num_insts(&self) -> usize {
         self.insts.len()
@@ -734,16 +744,18 @@ impl<I: VCodeInst> VCode<I> {
         (clobbered_regs, function_calls)
     }
 
-    /// Offscript: what each call in a cold block saves and restores
+    /// Offscript: the moves around each call in a cold block
     /// (`CallInfo::cold_saves`), or `None` when the function has none.
     ///
-    /// Such a call told the register allocator that it clobbers only its
-    /// argument registers (`Callee::make_cold_call`), so other values stay
-    /// in caller-saved registers across it instead of being moved to
-    /// callee-saved ones or spilled on the hot paths around it. To
-    /// make that true, emission stores every register that holds a live
-    /// value after the call and that the callee may clobber just before
-    /// the call, and reloads it just after. Liveness is computed here over
+    /// Such a call told the register allocator nothing about the registers it
+    /// writes (`Callee::make_cold_call`), so other values stay in
+    /// caller-saved registers across it, and its arguments and results
+    /// wherever they are, instead of being moved to callee-saved ones or
+    /// spilled on the hot paths around it. To make that true, emission
+    /// stores every register that holds a live value after the call and that
+    /// the call may write just before the call, moves the arguments to their
+    /// registers, and after the call moves the results from theirs and
+    /// reloads what it stored. Liveness is computed here over
     /// physical registers, from the allocator's output: each operand's
     /// allocation, the clobbers of the other instructions, and the moves the
     /// allocator inserted, backwards to a fixed point over the CFG. This is
@@ -758,7 +770,7 @@ impl<I: VCodeInst> VCode<I> {
     /// the call (a trap, or an exception caught by an outer frame) discards
     /// this frame, so nothing needs to be restored on that path; try-calls
     /// never take this path (`Callee::make_cold_call`).
-    fn offscript_cold_call_saves(&self, regalloc: &regalloc2::Output) -> Option<ColdCallSaves> {
+    fn offscript_cold_calls(&self, regalloc: &regalloc2::Output) -> Option<ColdCalls> {
         let num_blocks = self.num_blocks();
         // Only calls in cold blocks have saves (`Lower::gen_call_info`).
         let mut cold_blocks = Vec::new();
@@ -900,41 +912,95 @@ impl<I: VCodeInst> VCode<I> {
         // index, then integers; every call reuses the same area.
         let base = regalloc.num_spillslots.next_multiple_of(2);
         let mut size = 0;
-        let mut saves: FxHashMap<InsnIndex, SmallVec<[(regalloc2::PReg, u32); 8]>> =
-            FxHashMap::default();
+        let mut calls = FxHashMap::default();
         for (iix, live) in live_after {
-            let mut regs = self.insts[iix.index()].cold_call_saves();
-            regs.intersect_from(live);
-            // Results are written by the call.
+            let inst = &self.insts[iix.index()];
+            let mut saves = inst.cold_call_saves();
+            saves.intersect_from(live);
+            let mut arguments = SmallVec::<[_; 8]>::new();
+            let mut results = SmallVec::<[_; 8]>::new();
             let operands = self.inst_operands(iix);
-            for (operand, alloc) in operands.iter().zip(regalloc.inst_allocs(iix)) {
-                if operand.kind() == OperandKind::Def
-                    && let Some(preg) = alloc.as_reg()
-                {
-                    regs.remove(preg);
+            let regs = inst.cold_call_regs();
+            debug_assert_eq!(operands.len(), regs.len());
+            for ((operand, &alloc), reg) in
+                operands.iter().zip(regalloc.inst_allocs(iix)).zip(regs)
+            {
+                let reg = Allocation::reg(reg);
+                match operand.kind() {
+                    OperandKind::Use => arguments.push((alloc, reg)),
+                    OperandKind::Def => {
+                        results.push((reg, alloc));
+                        if let Some(preg) = alloc.as_reg() {
+                            saves.remove(preg);
+                        }
+                    }
                 }
             }
-            if regs.len() == 0 {
-                continue;
-            }
-            let mut slot = base as u32;
-            let mut list = SmallVec::new();
-            for ints in [false, true] {
-                for preg in regs.into_iter().filter(|preg| (preg.class() == RegClass::Int) == ints) {
-                    list.push((preg, slot));
-                    slot += self.abi.get_spillslot_size(preg.class());
+            let mut slot = base;
+            let mut next_slot = |class: RegClass| {
+                let next = Allocation::stack(SpillSlot::new(slot));
+                slot += self.abi.get_spillslot_size(class) as usize;
+                next
+            };
+            let mut call = ColdCall::default();
+            let mut after = SmallVec::<[_; 8]>::new();
+            for class in [RegClass::Float, RegClass::Vector, RegClass::Int] {
+                for preg in saves.into_iter().filter(|preg| preg.class() == class) {
+                    let (reg, slot) = (Allocation::reg(preg), next_slot(class));
+                    call.before.push((reg, slot));
+                    after.push((slot, reg));
+                }
+                let mut scratch = None;
+                for (moves, out) in [(&arguments, &mut call.before), (&results, &mut call.after)] {
+                    let moves = moves.iter().copied().filter(|(from, to)| {
+                        let preg = from.as_reg().or(to.as_reg()).expect("one side is a register");
+                        preg.class() == class
+                    });
+                    push_parallel_moves(moves.collect(), out, || {
+                        *scratch.get_or_insert_with(|| next_slot(class))
+                    });
                 }
             }
-            size = size.max(slot as usize - base);
-            saves.insert(iix, list);
+            call.after.extend(after);
+            size = size.max(slot - base);
+            calls.insert(iix, call);
         }
-        if saves.is_empty() {
-            return None;
-        }
-        Some(ColdCallSaves {
-            saves,
-            extra_slots: base - regalloc.num_spillslots + size,
+        Some(ColdCalls {
+            calls,
+            extra_slots: if size == 0 {
+                0
+            } else {
+                base - regalloc.num_spillslots + size
+            },
         })
+    }
+
+    /// Create a move, spill or reload instruction.
+    fn gen_edit(&self, from: Allocation, to: Allocation) -> I {
+        match (from.as_reg(), to.as_reg()) {
+            (Some(from), Some(to)) => {
+                // Reg-to-reg move.
+                let from_rreg = Reg::from(from);
+                let to_rreg = Writable::from_reg(Reg::from(to));
+                debug_assert_eq!(from.class(), to.class());
+                let ty = I::canonical_type_for_rc(from.class());
+                I::gen_move(to_rreg, from_rreg, ty)
+            }
+            (Some(from), None) => {
+                // Spill from register to spillslot.
+                let to = to.as_stack().unwrap();
+                self.abi.gen_spill(to, RealReg::from(from))
+            }
+            (None, Some(to)) => {
+                // Load from spillslot to register.
+                let from = from.as_stack().unwrap();
+                self.abi
+                    .gen_reload(Writable::from_reg(RealReg::from(to)), from)
+            }
+            (None, None) => {
+                panic!("regalloc2 should have eliminated stack-to-stack moves!");
+            }
+        }
     }
 
     /// Emit the instructions to a `MachBuffer`, containing fixed-up
@@ -1007,12 +1073,12 @@ impl<I: VCodeInst> VCode<I> {
         // setting clobbers is fairly minimal so this should be
         // relatively cheap.
         let (clobbers, function_calls) = self.compute_clobbers_and_function_calls(regalloc);
-        // Offscript: the saves around calls in cold blocks take spill slots
+        // Offscript: the moves around calls in cold blocks take spill slots
         // after the register allocator's.
-        let cold_saves = self.offscript_cold_call_saves(regalloc);
+        let cold_calls = self.offscript_cold_calls(regalloc);
         self.abi.compute_frame_layout(
             &self.sigs,
-            regalloc.num_spillslots + cold_saves.as_ref().map_or(0, |saves| saves.extra_slots),
+            regalloc.num_spillslots + cold_calls.as_ref().map_or(0, |calls| calls.extra_slots),
             clobbers,
             function_calls,
         )?;
@@ -1244,22 +1310,27 @@ impl<I: VCodeInst> VCode<I> {
                             cur_srcloc = Some(srcloc);
                         }
 
-                        // Offscript: a call in a cold block saves the
-                        // live registers its callee may clobber, after its
-                        // argument moves (the edits before it) and before
-                        // its stack map is taken, so that nothing but the
-                        // call itself sits between the two.
-                        let cold_call_saves = cold_saves
-                            .as_ref()
-                            .and_then(|saves| saves.saves.get(&iix));
-                        if let Some(regs) = cold_call_saves {
-                            for &(preg, slot) in regs.iter() {
-                                let spill = self
-                                    .abi
-                                    .gen_spill(SpillSlot::new(slot as usize), RealReg::from(preg));
-                                do_emit(&spill, &mut disasm, &mut buffer, &mut state)?;
+                        // Offscript: a call in a cold block saves the live
+                        // registers it writes and moves its arguments to
+                        // theirs, after the edits before it and before its
+                        // stack map is taken, so that nothing but the call
+                        // itself sits between the two.
+                        let cold_call = cold_calls.as_ref().and_then(|calls| calls.calls.get(&iix));
+                        if let Some(call) = cold_call {
+                            for &(from, to) in &call.before {
+                                let inst = self.gen_edit(from, to);
+                                do_emit(&inst, &mut disasm, &mut buffer, &mut state)?;
                             }
                         }
+                        let mut cold_call_regs = if cold_call.is_some() {
+                            self.insts[iix.index()].cold_call_regs()
+                        } else {
+                            debug_assert!(
+                                self.insts[iix.index()].cold_call_saves() == PRegSet::empty()
+                            );
+                            SmallVec::new()
+                        }
+                        .into_iter();
 
                         // If this is a safepoint, compute a stack map
                         // and pass it to the emit state.
@@ -1344,6 +1415,14 @@ impl<I: VCodeInst> VCode<I> {
                                     let alloc =
                                         allocs.next().expect("enough allocations for all operands");
 
+                                    // Offscript: the moves around a cold
+                                    // call put its operands in the call's
+                                    // own registers.
+                                    if let Some(preg) = cold_call_regs.next() {
+                                        *reg = preg.into();
+                                        return;
+                                    }
+
                                     if let Some(alloc) = alloc.as_reg() {
                                         let alloc: Reg = alloc.into();
                                         if let OperandConstraint::FixedReg(rreg) = constraint {
@@ -1381,17 +1460,15 @@ impl<I: VCodeInst> VCode<I> {
                                 disasm.push('\n');
                             }
 
-                            // Offscript: restore what the cold call's
-                            // saves above kept, after its return address
-                            // (where its stack map and debug tags are) and
-                            // before the edits that read its results.
-                            if let Some(regs) = cold_call_saves {
-                                for &(preg, slot) in regs.iter() {
-                                    let reload = self.abi.gen_reload(
-                                        Writable::from_reg(RealReg::from(preg)),
-                                        SpillSlot::new(slot as usize),
-                                    );
-                                    do_emit(&reload, &mut disasm, &mut buffer, &mut state)?;
+                            // Offscript: move the cold call's results and
+                            // restore what the saves above kept, after its
+                            // return address (where its stack map and debug
+                            // tags are) and before the edits that read its
+                            // results.
+                            if let Some(call) = cold_call {
+                                for &(from, to) in &call.after {
+                                    let inst = self.gen_edit(from, to);
+                                    do_emit(&inst, &mut disasm, &mut buffer, &mut state)?;
                                 }
                             }
                         }
@@ -1400,34 +1477,8 @@ impl<I: VCodeInst> VCode<I> {
                     InstOrEdit::Edit(Edit::Move { from, to }) => {
                         // Create a move/spill/reload instruction and
                         // immediately emit it.
-                        match (from.as_reg(), to.as_reg()) {
-                            (Some(from), Some(to)) => {
-                                // Reg-to-reg move.
-                                let from_rreg = Reg::from(from);
-                                let to_rreg = Writable::from_reg(Reg::from(to));
-                                debug_assert_eq!(from.class(), to.class());
-                                let ty = I::canonical_type_for_rc(from.class());
-                                let mv = I::gen_move(to_rreg, from_rreg, ty);
-                                do_emit(&mv, &mut disasm, &mut buffer, &mut state)?;
-                            }
-                            (Some(from), None) => {
-                                // Spill from register to spillslot.
-                                let to = to.as_stack().unwrap();
-                                let from_rreg = RealReg::from(from);
-                                let spill = self.abi.gen_spill(to, from_rreg);
-                                do_emit(&spill, &mut disasm, &mut buffer, &mut state)?;
-                            }
-                            (None, Some(to)) => {
-                                // Load from spillslot to register.
-                                let from = from.as_stack().unwrap();
-                                let to_rreg = Writable::from_reg(RealReg::from(to));
-                                let reload = self.abi.gen_reload(to_rreg, from);
-                                do_emit(&reload, &mut disasm, &mut buffer, &mut state)?;
-                            }
-                            (None, None) => {
-                                panic!("regalloc2 should have eliminated stack-to-stack moves!");
-                            }
-                        }
+                        let inst = self.gen_edit(*from, *to);
+                        do_emit(&inst, &mut disasm, &mut buffer, &mut state)?;
                     }
                 }
             }
@@ -1908,14 +1959,51 @@ impl<I: VCodeInst> core::ops::Index<InsnIndex> for VCode<I> {
     }
 }
 
-/// Offscript: the saves and restores around the calls in cold blocks of
-/// one function (`VCode::offscript_cold_call_saves`).
-struct ColdCallSaves {
-    /// For each such call with live registers to keep: each register and the
-    /// spill slot it is kept in.
-    saves: FxHashMap<InsnIndex, SmallVec<[(regalloc2::PReg, u32); 8]>>,
-    /// The spill slots the saves add after the register allocator's.
+/// Offscript: the calls in cold blocks of one function
+/// (`VCode::offscript_cold_calls`).
+struct ColdCalls {
+    calls: FxHashMap<InsnIndex, ColdCall>,
+    /// The spill slots their moves add after the register allocator's.
     extra_slots: usize,
+}
+
+/// Offscript: the moves around one call in a cold block, in order.
+#[derive(Default)]
+struct ColdCall {
+    /// Saves, then the arguments.
+    before: SmallVec<[(Allocation, Allocation); 8]>,
+    /// The results, then the reloads.
+    after: SmallVec<[(Allocation, Allocation); 8]>,
+}
+
+/// Offscript: append to `out` moves that together do all of `moves` at once,
+/// using the spill slot `scratch` returns to break a cycle. Each destination
+/// is written once, and nothing is moved from one slot to another.
+fn push_parallel_moves(
+    mut moves: SmallVec<[(Allocation, Allocation); 8]>,
+    out: &mut SmallVec<[(Allocation, Allocation); 8]>,
+    mut scratch: impl FnMut() -> Allocation,
+) {
+    moves.retain(|&mut (from, to)| from != to);
+    while !moves.is_empty() {
+        let ready = moves
+            .iter()
+            .position(|&(_, to)| moves.iter().all(|&(from, _)| from != to));
+        if let Some(ready) = ready {
+            out.push(moves.remove(ready));
+            continue;
+        }
+        // Every destination left is read by another move: keep one of them in
+        // the slot instead. Its cycle is done before another needs the slot.
+        let (_, blocked) = moves[0];
+        let slot = scratch();
+        out.push((blocked, slot));
+        for (from, _) in &mut moves {
+            if *from == blocked {
+                *from = slot;
+            }
+        }
+    }
 }
 
 impl<I: VCodeInst> RegallocFunction for VCode<I> {
@@ -2359,5 +2447,62 @@ mod test {
         // TODO The VCodeConstants structure's memory size could be further optimized.
         // With certain versions of Rust, each `HashMap` in `VCodeConstants` occupied at
         // least 48 bytes, making an empty `VCodeConstants` cost 120 bytes.
+    }
+}
+
+#[cfg(test)]
+mod cold_call_tests {
+    use super::*;
+
+    fn reg(index: usize) -> Allocation {
+        Allocation::reg(regalloc2::PReg::new(index, RegClass::Int))
+    }
+
+    fn slot(index: usize) -> Allocation {
+        Allocation::stack(SpillSlot::new(index))
+    }
+
+    /// Check that the sequence for `moves` gives every destination what its
+    /// source held before, and return how often it used the scratch slot.
+    fn check(moves: &[(Allocation, Allocation)]) -> usize {
+        let mut out = SmallVec::new();
+        let mut scratch = 0;
+        push_parallel_moves(moves.into(), &mut out, || {
+            scratch += 1;
+            slot(99)
+        });
+        let mut held = FxHashMap::default();
+        for &(from, to) in &out {
+            assert!(from.is_reg() || to.is_reg());
+            let value = held.get(&from).copied().unwrap_or(from);
+            held.insert(to, value);
+        }
+        for &(from, to) in moves {
+            assert_eq!(held.get(&to).copied().unwrap_or(to), from);
+        }
+        scratch
+    }
+
+    #[test]
+    fn parallel_moves_read_their_sources_first() {
+        assert_eq!(check(&[]), 0);
+        // In place, a chain, one source for two, and from and to slots.
+        assert_eq!(check(&[(reg(1), reg(1))]), 0);
+        assert_eq!(check(&[(reg(1), reg(2)), (reg(2), reg(3)), (reg(3), reg(4))]), 0);
+        assert_eq!(check(&[(reg(1), reg(2)), (reg(1), reg(3)), (slot(4), reg(1))]), 0);
+        assert_eq!(check(&[(reg(1), slot(4)), (reg(2), reg(1))]), 0);
+        // A swap; one whose value goes elsewhere too; two cycles.
+        assert_eq!(check(&[(reg(1), reg(2)), (reg(2), reg(1))]), 1);
+        assert_eq!(check(&[(reg(1), reg(2)), (reg(2), reg(1)), (reg(1), reg(3))]), 1);
+        assert_eq!(
+            check(&[
+                (reg(1), reg(2)),
+                (reg(2), reg(3)),
+                (reg(3), reg(1)),
+                (reg(4), reg(5)),
+                (reg(5), reg(4)),
+            ]),
+            2
+        );
     }
 }

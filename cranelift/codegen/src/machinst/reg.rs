@@ -523,6 +523,17 @@ pub trait OperandVisitorImpl: OperandVisitor {
     }
 
     /// Add a use that can be allocated to either a register or a
+    /// spillslot, at the start of the instruction (`Before` position).
+    fn any_use(&mut self, reg: &mut impl AsMut<Reg>) {
+        self.add_operand(
+            reg.as_mut(),
+            OperandConstraint::Any,
+            OperandKind::Use,
+            OperandPos::Early,
+        );
+    }
+
+    /// Add a use that can be allocated to either a register or a
     /// spillslot, at the end of the instruction (`After` position).
     fn any_late_use(&mut self, reg: &mut impl AsMut<Reg>) {
         self.add_operand(
