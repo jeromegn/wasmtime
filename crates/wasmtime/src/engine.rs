@@ -755,6 +755,15 @@ information about this check\
     }
 }
 
+#[cfg(all(feature = "runtime", has_import_links))]
+impl Engine {
+    pub(crate) fn import_link_budget(
+        &self,
+    ) -> &Arc<crate::runtime::import_links::ImportLinkBudget> {
+        &self.inner.import_links
+    }
+}
+
 #[cfg(any(feature = "cranelift", feature = "winch"))]
 impl Engine {
     pub(crate) fn compiler_metadata(&self) -> Option<&wasmtime_environ::CompilerMetadata> {
@@ -840,13 +849,6 @@ impl Engine {
     #[cfg(feature = "runtime")]
     pub fn offscript_import_link_stats(&self) -> crate::OffscriptImportLinkStats {
         self.inner.import_links.stats()
-    }
-
-    #[cfg(all(feature = "runtime", has_import_links))]
-    pub(crate) fn import_link_budget(
-        &self,
-    ) -> &Arc<crate::runtime::import_links::ImportLinkBudget> {
-        &self.inner.import_links
     }
 
     /// Offscript: whether this engine can load and run modules compiled for its

@@ -166,7 +166,12 @@ pub fn offscript_is_number_type(ty: &WasmSubType) -> bool {
         }
 }
 
+/// `VMFuncRef::facts`: a proven non-collecting function.
+pub const FUNCTION_NON_COLLECTING: u32 = 1;
+/// `VMFuncRef::facts`: a function no indirect call may enter (`non_collecting::DIRECT_EXPORTS`).
+pub const FUNCTION_DIRECT_ONLY: u32 = 2;
+
 #[cfg(feature = "compile")]
 mod non_collecting;
 #[cfg(feature = "compile")]
-pub use non_collecting::{bounded_entry_functions, bounded_stack_functions, referenced_functions, Entry, EntryRole, DIRECT_EXPORTS, FUNCTION_DIRECT_ONLY, FUNCTION_NON_COLLECTING, non_collecting_functions, non_collecting_work, NON_COLLECTING_IMPORTS, ONE_INSTANCE_IMPORTS};
+pub use non_collecting::{bounded_entry_functions, bounded_stack_functions, referenced_functions, Entry, EntryRole, DIRECT_EXPORTS, non_collecting_functions, non_collecting_work, NON_COLLECTING_IMPORTS, ONE_INSTANCE_IMPORTS};

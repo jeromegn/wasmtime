@@ -11,11 +11,6 @@ use wasmparser::{Operator as O, Parser, Payload, TypeRef};
 
 const MAX_WORK: usize = 1024;
 
-/// `VMFuncRef::facts`: a proven non-collecting function.
-pub const FUNCTION_NON_COLLECTING: u32 = 1;
-/// `VMFuncRef::facts`: a function no indirect call may enter (`DIRECT_EXPORTS`).
-pub const FUNCTION_DIRECT_ONLY: u32 = 2;
-
 /// Custom section: packed little-endian u32 function-import indices.
 pub const NON_COLLECTING_IMPORTS: &str = "offscript.non-collecting-imports.v1";
 
