@@ -112,6 +112,26 @@ fn run_wast(test: &WastTest, config: WastConfig) -> wasmtime::Result<()> {
         cfg.cranelift_wasmtime_debug_checks(true);
     }
 
+    // `OFFSCRIPT_WAST=1` runs the tests with the options Offscript's runtime
+    // uses instead of the default ones.
+    let offscript = is_cranelift && std::env::var_os("OFFSCRIPT_WAST").is_some();
+    if offscript {
+        // Wasmtime refuses to inline with stack switching, and a continuation
+        // enters its function like the host.
+        let stack_switching = test_config.stack_switching();
+        cfg.collector(wasmtime::Collector::Generational)
+            .compiler_inlining(if stack_switching {
+                wasmtime::Inlining::No
+            } else {
+                wasmtime::Inlining::Yes
+            })
+            .epoch_interruption(true)
+            .offscript_light_entries(true)
+            .offscript_gc_heap_segment(true)
+            .offscript_host_entries_for_exports_only(!stack_switching)
+            .offscript_reserved_type_ids(256);
+    }
+
     // By default we'll allocate huge chunks (6gb) of the address space for each
     // linear memory. This is typically fine but when we emulate tests with QEMU
     // it turns out that it causes memory usage to balloon massively. Leave a
@@ -210,7 +230,9 @@ fn run_wast(test: &WastTest, config: WastConfig) -> wasmtime::Result<()> {
 
     for (engine, desc) in engines {
         let result = engine.and_then(|engine| {
-            let mut wast_context = WastContext::new(&engine, Async::Yes, |_store| {});
+            let mut wast_context = WastContext::new(&engine, Async::Yes, |store| {
+                store.set_epoch_deadline(1);
+            });
             wast_context.generate_dwarf(true);
             wast_context.register_spectest(&SpectestConfig {
                 use_shared_memory: true,

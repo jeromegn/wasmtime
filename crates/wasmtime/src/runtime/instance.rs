@@ -510,10 +510,15 @@ impl Instance {
         // from the input binary. Check even InstancePre's fast path, before
         // allocating an instance or executing its start function.
         for (index, import) in imports.functions.iter().enumerate() {
-            if module.env_module().functions[FuncIndex::from_u32(index as u32)].non_collecting
-                && import.non_collecting == 0
+            check_function_facts(module, index as u32, import.facts)?;
+        }
+        // Offscript: calls to these take the context from the first one's slot.
+        let mut one = None;
+        for (index, import) in imports.functions.iter().enumerate() {
+            if module.env_module().functions[FuncIndex::from_u32(index as u32)].one_instance
+                && *one.get_or_insert(import.vmctx) != import.vmctx
             {
-                bail!("function import {index} requires a proven non-collecting callee");
+                bail!("function import {index} belongs to another instance than those before");
             }
         }
         // Offscript: calls that bypass the import slots must go where the slots
@@ -1439,6 +1444,20 @@ where
     Ok(())
 }
 
+/// Offscript: that function import `index` can be a function with these
+/// `VMFuncRef::facts`.
+fn check_function_facts(module: &Module, index: u32, facts: u32) -> Result<()> {
+    let import = &module.env_module().functions[FuncIndex::from_u32(index)];
+    if import.non_collecting && facts & wasmtime_environ::FUNCTION_NON_COLLECTING == 0 {
+        bail!("function import {index} requires a proven non-collecting callee");
+    }
+    // An indirect call could enter it without an epoch check.
+    if !import.direct_only && facts & wasmtime_environ::FUNCTION_DIRECT_ONLY != 0 {
+        bail!("function import {index} may only be called, but the module references it");
+    }
+    Ok(())
+}
+
 // Must run while borrowing the owning Store and after ordinary import type
 // validation. Never dereference a Func stored in a Linker without that borrow:
 // its original store may already have been dropped.
@@ -1448,11 +1467,9 @@ fn check_function_import(
     index: u32,
     function: &crate::Func,
 ) -> Result<()> {
-    if module.env_module().functions[FuncIndex::from_u32(index)].non_collecting {
-        // The store ownership and lifetime were checked by the caller.
-        let effect = unsafe { function.vm_func_ref(store).as_ref().non_collecting };
-        if effect == 0 { bail!("function import {index} requires a proven non-collecting callee"); }
-    }
+    // SAFETY: the store ownership and lifetime were checked by the caller.
+    let facts = unsafe { function.vm_func_ref(store).as_ref().facts };
+    check_function_facts(module, index, facts)?;
     // Offscript: `new_raw` checks this again, but only after the store has
     // registered the module. Without a trampoline yet it is a host function.
     if let Some(links) = module.offscript_import_links() {

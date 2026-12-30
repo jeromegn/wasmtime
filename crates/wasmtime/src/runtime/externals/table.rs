@@ -625,7 +625,7 @@ impl Ref {
                     f.comes_from_same_store(store),
                     "checked in `ensure_matches_ty`"
                 );
-                Ok(Some(f.vm_func_ref(store)))
+                Ok(Some(f.vm_reference(store)))
             }
 
             _ => unreachable!("checked that the value matches the type above"),

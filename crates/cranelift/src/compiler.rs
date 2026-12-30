@@ -48,7 +48,7 @@ use wasmtime_environ::obj::{ELF_WASMTIME_EXCEPTIONS, ELF_WASMTIME_FRAMES};
 use wasmtime_environ::{
     Abi, AddressMapSection, BlockReuse, BuiltinFunctionIndex, CacheStore, CompileError, CompiledFunctionBody,
     DefinedFuncIndex, FlagValue, FrameInstPos, FrameStackShape, FrameStateSlotBuilder,
-    FrameTableBuilder, FuncKey, FunctionBodyData, FunctionLoc, GetPtrSize, HostCall,
+    FrameTableBuilder, FuncKey, FunctionBodyData, FunctionCount, FunctionLoc, GetPtrSize, HostCall,
     InliningCompiler, KnownFunc, ModulePC, ModuleStartup, ModuleTranslation, ModuleTypesBuilder, PtrSize,
     StackMapSection, StaticModuleIndex, TrapEncodingBuilder, TrapSentinel, TripleExt, Tunables,
     WasmFuncType, WasmValType, prelude::*,
@@ -1849,12 +1849,18 @@ impl InliningCompiler for Compiler {
         self.inline_calls(func_body, get_callee, false)
     }
 
-    fn visit_weighted_calls(&self, body: &CompiledFunctionBody, visit: &mut dyn FnMut(FuncKey, u64)) {
-        if let Some(code) = body.code.downcast_ref::<CompiledFunction>() {
-            for (relocation, weight) in code.weighted_relocations() {
-                visit(relocation.reloc_target, weight);
-            }
+    fn visit_weighted_calls(
+        &self,
+        body: &CompiledFunctionBody,
+        visit: &mut dyn FnMut(FuncKey, u64, bool),
+    ) -> FunctionCount {
+        let Some(code) = body.code.downcast_ref::<CompiledFunction>() else {
+            return FunctionCount::default();
+        };
+        for (relocation, weight, tail) in code.weighted_relocations() {
+            visit(relocation.reloc_target, weight, tail);
         }
+        code.counts()
     }
 
     fn visit_function_targets(

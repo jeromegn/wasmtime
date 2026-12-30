@@ -673,6 +673,11 @@ impl<I: VCodeInst> VCode<I> {
         &self.insts[inst.index()]
     }
 
+    /// Offscript: `BlockLoweringOrder::weights`.
+    pub(crate) fn block_weights(&self) -> Option<&[u64]> {
+        self.block_order.weights()
+    }
+
     /// Whether `block` was placed out of the way.
     pub(crate) fn is_cold_block(&self, block: BlockIndex) -> bool {
         self.block_order.is_cold(block)
@@ -736,8 +741,8 @@ impl<I: VCodeInst> VCode<I> {
             }
         }
 
-        if let Some(home) = self.abi.context_home() {
-            clobbered.add(home.into());
+        for home in self.abi.context_homes() {
+            clobbered.add(home.to_real_reg().unwrap().into());
         }
 
         let clobbered_regs = clobbered
@@ -1166,6 +1171,7 @@ impl<I: VCodeInst> VCode<I> {
 
         let mut executed_relocs = Vec::new();
         let mut reloc_weights = Vec::new();
+        let mut prologue_len = 0;
         for &block in final_order.iter() {
             let first_reloc = buffer.relocs.len();
             #[cfg(feature = "incremental-cache")]
@@ -1220,7 +1226,9 @@ impl<I: VCodeInst> VCode<I> {
             if block == self.entry {
                 trace!(" -> entry block");
                 buffer.start_srcloc(Default::default());
-                for inst in &self.abi.gen_prologue() {
+                let prologue = self.abi.gen_prologue();
+                prologue_len = prologue.len() as u32;
+                for inst in &prologue {
                     do_emit(&inst, &mut disasm, &mut buffer, &mut state)?;
                 }
                 buffer.end_srcloc();
@@ -1511,8 +1519,10 @@ impl<I: VCodeInst> VCode<I> {
                 && weights[block.index()] > 0
                 && first_reloc < buffer.relocs.len()
             {
+                let last = self.block_ranges.get(block.index()).end - 1;
+                let tail = matches!(self.insts[last].is_term(), MachTerminator::RetCall);
                 let range = first_reloc as u32..buffer.relocs.len() as u32;
-                reloc_weights.push((range, weights[block.index()]));
+                reloc_weights.push((range, weights[block.index()], tail));
             }
 
             // Insert padding, if configured, to stress the `MachBuffer`'s
@@ -1597,6 +1607,10 @@ impl<I: VCodeInst> VCode<I> {
         let mut buffer = buffer.finish(&self.constants, ctrl_plane);
         buffer.executed_relocs = executed_relocs;
         buffer.reloc_weights = reloc_weights;
+        if let Some(weights) = &call_weights {
+            buffer.runs = weights[self.entry.index()];
+            buffer.prologue = prologue_len;
+        }
         #[cfg(feature = "incremental-cache")]
         let buffer = if let Some(recording) = recording {
             let mut buffer = buffer;

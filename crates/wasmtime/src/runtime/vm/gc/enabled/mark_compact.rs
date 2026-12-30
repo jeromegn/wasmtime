@@ -1627,6 +1627,10 @@ impl MarkCompactHeap {
             return false;
         }
         let used = self.nursery_used();
+        // Also true of a heap that is still empty and has no nursery yet.
+        if used == 0 {
+            return false;
+        }
         let room = n.start - n.old_end;
         let nursery_bytes = (self.space_end() - n.start).max(1);
         let ample_headroom = self.capacity() >= LARGE_NURSERY_EXIT_MIN_CAPACITY
@@ -1642,7 +1646,7 @@ impl MarkCompactHeap {
                     >= MIN_PROMOTED_SENTINELS_BEFORE_COLLECTION
                         .max(n.major_live / LIVE_BYTES_PER_PROMOTED_SENTINEL));
         !n.full_requested && !n.prefix.large_pending
-            && n.crossing_valid && used != 0 && used <= room && !sentinels_due
+            && n.crossing_valid && used <= room && !sentinels_due
     }
 
     /// A minor collection: copy the nursery objects reachable from the roots
@@ -4579,8 +4583,9 @@ impl MarkCompactCollection<'_, '_> {
         log::trace!("End mark-compact collection");
         self.heap.holes = None;
         let old_end = self.end;
-        let new_end = self.new_end;
-        debug_assert!(new_end <= old_end);
+        // The first object's address if nothing is live, also in a heap that
+        // has no memory yet.
+        let new_end = self.new_end.min(old_end);
         let capacity = self.heap.capacity();
         let skipped_retry = self.estimate_retry;
         if let Some(n) = self.heap.nursery.as_deref_mut() {

@@ -203,11 +203,43 @@ pub(crate) fn build_module_artifacts<T: FinishedObject>(
                     };
                 }
             }
-            unchecked.resize(module.functions.len(), None);
+            // Unless the module promises otherwise, another one can reference
+            // what it exports.
+            let promises = light && bounded_entry && translation.direct_exports;
+            // `ModuleEnvironment` counts declared elements as references. The
+            // import would then refuse a function it can call.
+            let declares = module.functions.iter().any(|(index, function)| {
+                module.is_imported_function(index) && !function.direct_only
+            });
+            if promises || declares {
+                let mut referenced = wasmtime_environ::referenced_functions(wasm, roles.len())?;
+                for entity in module.exports.values() {
+                    if let EntityIndex::Function(index) = entity
+                        && module.is_imported_function(*index)
+                    {
+                        referenced[index.as_u32() as usize] = true;
+                    }
+                }
+                for (index, function) in translation.module.functions.iter_mut() {
+                    let index = index.as_u32() as usize;
+                    if referenced[index] {
+                        continue;
+                    }
+                    if roles[index] == EntryRole::Import {
+                        function.direct_only = true;
+                    } else if promises && roles[index] == EntryRole::Escaping {
+                        roles[index] = EntryRole::Exported;
+                    }
+                }
+            }
+            unchecked.resize(roles.len(), None);
             if bounded_entry {
                 let bounded = wasmtime_environ::bounded_entry_functions(wasm, &roles, &unchecked)?;
                 for (index, function) in translation.module.functions.iter_mut() {
-                    function.bounded_entry = bounded[index.as_u32() as usize];
+                    let entry = bounded[index.as_u32() as usize];
+                    function.bounded_entry = entry != wasmtime_environ::Entry::Checked;
+                    // Imports keep what `ModuleEnvironment` found.
+                    function.direct_only |= entry == wasmtime_environ::Entry::DirectOnly;
                 }
             }
             if bounded_stack {
@@ -2184,21 +2216,30 @@ fn collect_calls(outputs: &[CompileOutput<'_>], inlining_compiler: &dyn Inlining
         let FuncKey::DefinedWasmFunction(module, caller) = output.key else {
             continue;
         };
-        let Some(calls) = output
+        let Some(counts) = output
             .translation
             .and_then(|t| t.block_profiles.as_ref())
             .and_then(|profiles| profiles.calls.as_ref())
         else {
             continue;
         };
-        let mut calls = calls.lock().unwrap();
-        inlining_compiler.visit_weighted_calls(&output.function, &mut |key, weight| {
-            if let FuncKey::DefinedWasmFunction(m, callee) = key
-                && m == module
-            {
-                calls.push((caller.as_u32(), callee.as_u32(), weight));
-            }
-        });
+        let mut counts = counts.lock().unwrap();
+        let function =
+            inlining_compiler.visit_weighted_calls(&output.function, &mut |key, count, tail| {
+                if let FuncKey::DefinedWasmFunction(m, callee) = key
+                    && m == module
+                {
+                    let count = wasmtime_environ::CallCount {
+                        count,
+                        tail: if tail { count } else { 0 },
+                    };
+                    let calls = &mut counts.calls;
+                    *calls.entry((caller.as_u32(), callee.as_u32())).or_default() += count;
+                }
+            });
+        if function.runs != 0 {
+            counts.functions.insert(caller.as_u32(), function);
+        }
     }
 }
 

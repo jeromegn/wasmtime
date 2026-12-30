@@ -6,7 +6,7 @@ use crate::{CodeBuilder, CodeMemory, Engine, Module};
 use object::write::WritableBuffer;
 use std::sync::Arc;
 use wasmtime_environ::{
-    BlockProfiles, DefinedFuncIndex, FinishedObject, FuncKey, HotCalls, ObjectBuilder,
+    BlockProfiles, CallCounts, DefinedFuncIndex, FinishedObject, FuncKey, HotCalls, ObjectBuilder,
 };
 
 impl<'a> CodeBuilder<'a> {
@@ -113,9 +113,8 @@ impl<'a> CodeBuilder<'a> {
         self
     }
 
-    /// The caller, the callee and the number of calls, by defined index, for
-    /// each direct call in the module that ran.
-    pub fn offscript_take_calls(&mut self) -> Vec<(u32, u32, u64)> {
+    /// The direct calls in the module that ran.
+    pub fn offscript_take_calls(&mut self) -> CallCounts {
         self.block_profiles
             .as_ref()
             .and_then(|profiles| profiles.calls.as_ref())

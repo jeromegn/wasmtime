@@ -34,14 +34,72 @@ pub struct BlockProfiles {
     /// Whether the counts also guide register allocation. Such a compilation
     /// cannot replay a recording.
     pub guide_codegen: bool,
-    /// Where to put how often each function called another one directly:
-    /// the defined indices of both, and the number of calls.
-    pub calls: Option<std::sync::Mutex<Vec<(u32, u32, u64)>>>,
+    /// Where to put how often each function called another one directly.
+    pub calls: Option<std::sync::Mutex<CallCounts>>,
     /// Calls worth inlining beyond the ordinary limits.
     pub hot_calls: HotCalls,
     /// Functions to place before the others that ran, if given. The counts of
     /// different workloads do not compare.
     pub leading: Option<BTreeSet<u32>>,
+}
+
+/// How often calls from one function to another ran, and how many of them were
+/// tail calls.
+#[derive(Clone, Copy, Default)]
+pub struct CallCount {
+    /// All of them.
+    pub count: u64,
+    /// The tail calls among them.
+    pub tail: u64,
+}
+
+impl core::ops::AddAssign for CallCount {
+    fn add_assign(&mut self, other: CallCount) {
+        self.count = self.count.saturating_add(other.count);
+        self.tail = self.tail.saturating_add(other.tail);
+    }
+}
+
+/// How often a function ran.
+#[derive(Clone, Copy, Default)]
+pub struct FunctionCount {
+    /// The number of runs.
+    pub runs: u64,
+    /// The number of instructions in its prologue.
+    pub prologue: u32,
+}
+
+/// How often the functions of a module called each other
+/// (`BlockProfiles::calls`), by defined index.
+#[derive(Clone, Default)]
+pub struct CallCounts {
+    /// The direct calls, by caller and callee.
+    pub calls: BTreeMap<(u32, u32), CallCount>,
+    /// The functions that ran.
+    pub functions: BTreeMap<u32, FunctionCount>,
+}
+
+impl CallCounts {
+    /// Whether the runs of `caller` that do not make this call would lose more
+    /// to the larger prologue of `callee`, and the epilogue, than the others
+    /// gain. `prologues` has their sizes with what they inline.
+    fn grows_frame(
+        &self,
+        caller: u32,
+        callee: u32,
+        call: CallCount,
+        prologues: &BTreeMap<u32, u32>,
+    ) -> bool {
+        let prologue = |function| u64::from(prologues.get(&function).copied().unwrap_or(0));
+        let runs = self.functions.get(&caller).map_or(0, |count| count.runs);
+        let loss = (prologue(callee).saturating_sub(prologue(caller)) * 2)
+            .saturating_mul(runs.saturating_sub(call.count));
+        // A call takes some moves and jumps, and one that returns also the
+        // prologue and epilogue of the callee.
+        let returning = call.count - call.tail;
+        let gain = (call.count * 6).saturating_add(returning.saturating_mul(prologue(callee) * 2));
+        loss > gain
+    }
 }
 
 /// Calls that a profile found frequent enough to inline callees that are too
@@ -59,28 +117,43 @@ impl HotCalls {
     /// The largest callee that any call may inline.
     const LARGEST_CALLEE: u64 = 1000;
 
-    /// Decide from the number of calls between functions, given by defined
-    /// index. A callee may be as large as its share of all calls is worth.
-    pub fn new(mut calls: Vec<(u32, u32, u64)>) -> Self {
-        calls.sort_unstable();
-        calls.dedup_by(|next, call| {
-            let same = (next.0, next.1) == (call.0, call.1);
-            if same {
-                call.2 = call.2.saturating_add(next.2);
+    /// The size of a callee that would be worth inlining if all calls went to
+    /// it. One with a ten-thousandth of the calls may then have 200 values.
+    const WORTH: u128 = 2_000_000;
+
+    /// Decide from the number of calls between functions. A callee may be as
+    /// large as its share of all calls is worth.
+    pub fn new(counts: &CallCounts) -> Self {
+        let total: u128 = counts.calls.values().map(|call| u128::from(call.count)).sum();
+        let mut calls: Vec<_> = counts
+            .calls
+            .iter()
+            .filter_map(|(&(caller, callee), &call)| {
+                let size = u128::from(call.count) * Self::WORTH / total.max(1);
+                let size = size.min(Self::LARGEST_CALLEE.into()) as u32;
+                // Below this the ordinary limits decide.
+                (size >= 50 && caller != callee).then_some((caller, callee, call, size))
+            })
+            .collect();
+        // A function takes over the prologues of all that it inlines, which
+        // can in turn keep it from being inlined.
+        let mut prologues: BTreeMap<u32, u32> =
+            counts.functions.iter().map(|(&function, count)| (function, count.prologue)).collect();
+        for _ in 0..4 {
+            calls.retain(|&(caller, callee, call, _)| {
+                !counts.grows_frame(caller, callee, call, &prologues)
+            });
+            for &(caller, callee, ..) in &calls {
+                let size = prologues.get(&callee).copied().unwrap_or(0);
+                let own = prologues.entry(caller).or_default();
+                *own = size.max(*own);
             }
-            same
-        });
-        let total: u128 = calls.iter().map(|call| u128::from(call.2)).sum();
-        let worth = std::env::var("OFFSCRIPT_HOT_INLINE").ok().and_then(|v| v.parse().ok()).unwrap_or(2_000_000u128);
+        }
         let mut hot = HotCalls::default();
-        for (caller, callee, count) in calls {
-            let size = (u128::from(count) * worth / total.max(1)).min(Self::LARGEST_CALLEE.into()) as u32;
-            // Below this the ordinary limits decide.
-            if size >= 50 && caller != callee {
-                hot.calls.insert((caller, callee), (size, count));
-                let largest = hot.callees.entry(callee).or_default();
-                *largest = size.max(*largest);
-            }
+        for (caller, callee, call, size) in calls {
+            hot.calls.insert((caller, callee), (size, call.count));
+            let largest = hot.callees.entry(callee).or_default();
+            *largest = size.max(*largest);
         }
         hot
     }

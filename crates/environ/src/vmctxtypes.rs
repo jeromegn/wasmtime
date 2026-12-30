@@ -262,6 +262,14 @@ macro_rules! for_each_vmctx_type {
                         #[can_move]
                         own_type_ids[num_type_ids; ModuleInternedTypeIndex]: u32
                     }
+
+                    // Offscript: copies of the imported globals that are
+                    // immutable `i32`s (`Module::copies_global`).
+                    array {
+                        #[readonly]
+                        #[can_move]
+                        own_globals[num_own_globals; GlobalIndex]: u32
+                    }
                 }
             }
 

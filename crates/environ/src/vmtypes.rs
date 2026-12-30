@@ -155,9 +155,11 @@ macro_rules! for_each_vm_type {
                 #[readonly]
                 pub type_index: VMSharedTypeIndex,
 
-                /// Checked bounded non-collecting effect (zero for host functions).
+                /// Offscript: what is known of the function, as a combination of
+                /// `FUNCTION_NON_COLLECTING` and `FUNCTION_DIRECT_ONLY`. Zero for
+                /// host functions.
                 #[readonly]
-                pub non_collecting: u32,
+                pub facts: u32,
 
                 /// The VM state associated with this function.
                 ///
@@ -201,9 +203,11 @@ macro_rules! for_each_vm_type {
                 #[readonly]
                 #[can_move]
                 pub type_index: VMSharedTypeIndex,
-                /// Checked bounded non-collecting effect (zero for host functions).
+                /// Offscript: what is known of the function, as a combination of
+                /// `FUNCTION_NON_COLLECTING` and `FUNCTION_DIRECT_ONLY`. Zero for
+                /// host functions.
                 #[readonly]
-                pub non_collecting: u32,
+                pub facts: u32,
 
 
                 /// Same as `VMFuncRef::vmctx`.

@@ -69,10 +69,7 @@ use crate::{machinst::*, trace};
 
 /// Offscript: a block that runs at most once in this many runs of its function
 /// is cold (`BlockLoweringOrder::apply_profile`).
-fn rare_block_ratio() -> u64 {
-    static R: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *R.get_or_init(|| std::env::var("OFFSCRIPT_RARE_BLOCK").ok().and_then(|v| v.parse().ok()).unwrap_or(32))
-}
+const RARE_BLOCK_RATIO: u64 = 32;
 
 /// Mapping from CLIF BBs to VCode BBs.
 #[derive(Debug)]
@@ -97,6 +94,8 @@ pub struct BlockLoweringOrder {
     cold_blocks: FxHashSet<BlockIndex>,
     /// Lowered blocks that are indirect branch targets.
     indirect_branch_targets: FxHashSet<BlockIndex>,
+    /// Offscript: how often each block ran, if known (`apply_profile`).
+    weights: Option<Vec<u64>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -324,6 +323,7 @@ impl BlockLoweringOrder {
             blockindex_by_block,
             cold_blocks,
             indirect_branch_targets,
+            weights: None,
         };
 
         trace!("BlockLoweringOrder: {:#?}", result);
@@ -334,10 +334,9 @@ impl BlockLoweringOrder {
     /// instead of from the hints in the IR. Calls in them then keep the
     /// caller's registers, and the register allocator moves spills there.
     ///
-    /// Returns how often each block ran, or `None`, changing nothing, if the
-    /// profile belongs to a different graph or the function did not return
-    /// while it was measured.
-    pub fn apply_profile(&mut self, profile: &crate::BlockProfile) -> Option<Vec<u64>> {
+    /// Nothing changes if the profile belongs to a different graph or the
+    /// function did not return while it was measured.
+    pub fn apply_profile(&mut self, profile: &crate::BlockProfile) {
         let blocks = self.lowered_order.len();
         let entry = BlockIndex::new(0);
         let succs = |block| self.succ_indices(block).1;
@@ -345,20 +344,27 @@ impl BlockLoweringOrder {
             profile.fingerprint(),
             profile.counts(),
             succs,
-        )?;
+        );
+        let Some(weights) = weights else { return };
         let runs = weights[entry.index()];
         if runs == 0 {
-            return None;
+            return;
         }
         for (block, &weight) in weights.iter().enumerate().skip(1) {
             let block = BlockIndex::new(block);
-            if weight.saturating_mul(rare_block_ratio()) <= runs {
+            if weight.saturating_mul(RARE_BLOCK_RATIO) <= runs {
                 self.cold_blocks.insert(block);
             } else {
                 self.cold_blocks.remove(&block);
             }
         }
-        Some(weights)
+        self.weights = Some(weights);
+    }
+
+    /// Offscript: how often each lowered block ran, the entry first, if a
+    /// profile that applies was given.
+    pub fn weights(&self) -> Option<&[u64]> {
+        self.weights.as_deref()
     }
 
     /// Get the lowered order of blocks.

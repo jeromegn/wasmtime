@@ -484,6 +484,9 @@ pub struct VMOffsets<P> {
     pub num_runtime_data: u32,
     /// The number of shared type indices that each instance has a copy of.
     pub num_type_ids: u32,
+    /// The number of imported globals that each instance has room for a copy
+    /// of.
+    pub num_own_globals: u32,
     /// Whether or not the module has a start function.
     pub has_startup_func: bool,
 
@@ -503,6 +506,7 @@ pub struct VMOffsets<P> {
     runtime_data_bases: u32,
     runtime_data_lengths: u32,
     own_type_ids: u32,
+    own_globals: u32,
     size: u32,
 }
 
@@ -663,6 +667,9 @@ pub struct VMOffsetsFields<P> {
     pub num_runtime_data: u32,
     /// The number of shared type indices that each instance has a copy of.
     pub num_type_ids: u32,
+    /// The number of imported globals that each instance has room for a copy
+    /// of.
+    pub num_own_globals: u32,
     /// Whether or not the module has a start function.
     pub has_startup_func: bool,
 }
@@ -693,6 +700,7 @@ impl<P: PtrSize> VMOffsets<P> {
             num_escaped_funcs: cast_to_u32(module.num_escaped_funcs),
             num_runtime_data: cast_to_u32(module.runtime_data.len()),
             num_type_ids: module.num_type_ids,
+            num_own_globals: cast_to_u32(module.num_imported_globals),
             has_startup_func: !module.startup.is_none(),
         })
     }
@@ -727,6 +735,7 @@ impl<P: PtrSize> VMOffsets<P> {
                     num_escaped_funcs: _,
                     num_runtime_data: _,
                     num_type_ids: _,
+                    num_own_globals: _,
                     has_startup_func: _,
 
                     // used as the initial size below
@@ -756,6 +765,7 @@ impl<P: PtrSize> VMOffsets<P> {
         }
 
         calculate_sizes! {
+            own_globals: "copied globals",
             own_type_ids: "own type indices",
             runtime_data_lengths: "runtime data lengths",
             runtime_data_bases: "runtime data base pointers",
@@ -801,6 +811,7 @@ impl<P: PtrSize> From<VMOffsetsFields<P>> for VMOffsets<P> {
             num_escaped_funcs: fields.num_escaped_funcs,
             num_runtime_data: fields.num_runtime_data,
             num_type_ids: fields.num_type_ids,
+            num_own_globals: fields.num_own_globals,
             has_startup_func: fields.has_startup_func,
             imported_memories: 0,
             memories: 0,
@@ -817,6 +828,7 @@ impl<P: PtrSize> From<VMOffsetsFields<P>> for VMOffsets<P> {
             runtime_data_bases: 0,
             runtime_data_lengths: 0,
             own_type_ids: 0,
+            own_globals: 0,
             size: 0,
         };
         ret.compute_field_offsets();
@@ -941,6 +953,7 @@ mod tests {
                     num_escaped_funcs: 1,
                     num_runtime_data: 1,
                     num_type_ids: 1,
+                    num_own_globals: 1,
                     has_startup_func: true,
                 });
                 let ptr = u32::from(ptr);

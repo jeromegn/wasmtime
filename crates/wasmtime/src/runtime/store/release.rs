@@ -461,7 +461,9 @@ impl StoreOpaque {
                     && a.func_ref == b.func_ref
                     && a.non_collecting == b.non_collecting
                     && a.bounded_entry == b.bounded_entry
+                    && a.direct_only == b.direct_only
                     && a.bounded_stack == b.bounded_stack
+                    && a.one_instance == b.one_instance
             })
             // The host can call the same functions.
             && a.defined_func_indices().all(|index| {

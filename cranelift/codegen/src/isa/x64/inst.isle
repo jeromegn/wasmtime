@@ -548,12 +548,10 @@
 (rule 3 (to_amode flags addr offset)
       (if-let terms (segment_terms addr offset))
       (segment_amode flags terms))
-;; Offscript: the function's context, in the register that always holds it.
-(rule 4 (to_amode flags addr offset)
-      (if-let base (home_reg addr))
-      (Amode.ImmReg offset base flags))
-(decl pure partial home_reg (Value) Gpr)
-(extern constructor home_reg home_reg)
+;; Offscript: `put_in_gpr`, but for part of an address. That can name a
+;; register that always holds the value (`machinst::context_home`).
+(decl address_gpr (Value) Gpr)
+(extern constructor address_gpr address_gpr)
 (type SegmentTerms extern (enum))
 (decl pure partial segment_terms (Value Offset32) SegmentTerms)
 (extern constructor segment_terms segment_terms)
@@ -602,20 +600,20 @@
 (attr amode_imm_reg (veri chain))
 (decl amode_imm_reg (MemFlagsData Value Offset32) Amode)
 (rule amode_imm_reg_base 0 (amode_imm_reg flags base offset)
-        (Amode.ImmReg offset base flags))
+        (Amode.ImmReg offset (address_gpr base) flags))
 (rule amode_imm_reg_iadd 1 (amode_imm_reg flags (iadd _ x y) offset)
         (amode_imm_reg_reg_shift flags x y offset))
 
 (attr amode_imm_reg_reg_shift (veri chain))
 (decl amode_imm_reg_reg_shift (MemFlagsData Value Value Offset32) Amode)
 (rule amode_imm_reg_reg_shift_no_shift 0 (amode_imm_reg_reg_shift flags x y offset)
-        (Amode.ImmRegRegShift offset x y 0 flags)) ;; 0 == y<<0 == "no shift"
+        (Amode.ImmRegRegShift offset (address_gpr x) (address_gpr y) 0 flags)) ;; 0 == y<<0 == "no shift"
 (rule amode_imm_reg_reg_shift_shl_rhs 1 (amode_imm_reg_reg_shift flags x (ishl _ y (iconst _ (uimm8 shift))) offset)
         (if-let true (u32_lt_eq shift 3))
-        (Amode.ImmRegRegShift offset x y shift flags))
+        (Amode.ImmRegRegShift offset (address_gpr x) (address_gpr y) shift flags))
 (rule amode_imm_reg_reg_shift_shl_lhs 2 (amode_imm_reg_reg_shift flags (ishl _ y (iconst _ (uimm8 shift))) x offset)
         (if-let true (u32_lt_eq shift 3))
-        (Amode.ImmRegRegShift offset x y shift flags))
+        (Amode.ImmRegRegShift offset (address_gpr x) (address_gpr y) shift flags))
 
 ;; Offsetting an Amode. Used when we need to do consecutive
 ;; loads/stores to adjacent addresses.

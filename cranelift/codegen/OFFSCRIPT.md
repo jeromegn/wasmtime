@@ -120,3 +120,29 @@ Effect: instruction counts are unchanged, and only cycles move.
   (`wasmtime_environ::bounded_stack_functions`); it omits the check if its own
   frame stays below `BOUNDED_STACK_FRAME`. Inlining an unmarked callee clears
   the mark. The default of 0 keeps the exact check.
+
+- Registers for constants: `src/machinst/context_home.rs` (new),
+  `src/machinst/{abi,lower,vcode,compile,blockorder,buffer}.rs`,
+  `src/isa/x64/{abi.rs,inst.isle,inst/emit.rs,lower/isle.rs}`. Every call takes
+  the `VMContext` in the same registers and clobbers them. The allocator splits
+  that live range at each call and in a large function leaves it in a spill
+  slot, which most calls reload two or three times. A function that uses its
+  context a lot now reserves a callee-saved register for it, which the
+  allocator does not see. The constants that it reads from the context the most
+  (readonly, movable, non-trapping loads) get up to three more. Exception
+  handlers fill the registers again from the context's slot, as the unwinder
+  restores only the stack and frame pointers. A function that contains
+  `stack_switch` has none: the other stack returns with its own values in all
+  registers. With a profile, block counts instead of block numbers decide.
+  `OFFSCRIPT_CONTEXT_HOME=most_saved:most_unsaved:uses:calls:saved:unsaved`
+  replaces the limits, for tests (`4:4:1:1:1:1` uses registers wherever
+  possible); caches do not key on it.
+  Tests: `tests/context_calls.rs` of Wasmtime.
+
+- Segment base: `FunctionStencil::segment_base` (`ir::SegmentBase`),
+  `src/isa/x64/{inst.isle,lower/isle.rs}` (`segment_terms`, `segment_amode`).
+  The embedder names a readonly load whose result it also keeps in the `gs`
+  segment base while the function runs: Wasmtime's GC heap base. A memory
+  access whose address adds that pointer once to one or two other terms is
+  relative to `gs` instead. Any other use of the pointer, such as `lea`, which
+  ignores segments, still loads it. x64 only.

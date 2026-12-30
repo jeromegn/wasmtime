@@ -564,7 +564,7 @@ unsafe impl WasmTy for Func {
 
     #[inline]
     fn store(self, store: &mut AutoAssertNoGc<'_>, ptr: &mut MaybeUninit<ValRaw>) -> Result<()> {
-        let abi = self.vm_func_ref(store);
+        let abi = self.vm_reference(store);
         ptr.write(ValRaw::funcref(abi.cast::<c_void>().as_ptr()));
         Ok(())
     }
@@ -616,7 +616,7 @@ unsafe impl WasmTy for Option<Func> {
     #[inline]
     fn store(self, store: &mut AutoAssertNoGc<'_>, ptr: &mut MaybeUninit<ValRaw>) -> Result<()> {
         let raw = if let Some(f) = self {
-            f.vm_func_ref(store).as_ptr()
+            f.vm_reference(store).as_ptr()
         } else {
             ptr::null_mut()
         };

@@ -614,22 +614,26 @@ pub trait ABIMachineSpec {
         PRegSet::empty()
     }
 
-    /// Offscript: the callee-saved register that `machinst::context_home`
-    /// may reserve for a function's context, if any.
-    fn context_home_reg(_flags: &settings::Flags, _call_conv: isa::CallConv) -> Option<RealReg> {
-        None
+    /// Offscript: the callee-saved registers that `machinst::context_home`
+    /// may reserve for a function's constants, the context's first.
+    fn context_home_regs(_flags: &settings::Flags, _call_conv: isa::CallConv) -> &'static [Reg] {
+        &[]
     }
 
-    /// Offscript: `get_machine_env` without `context_home_reg`.
-    fn get_context_home_machine_env(
-        _flags: &settings::Flags,
-        _call_conv: isa::CallConv,
-    ) -> &MachineEnv {
+    /// Offscript: `get_machine_env` without the first `count` of
+    /// `context_home_regs`.
+    fn get_context_home_machine_env(_count: usize) -> &'static MachineEnv {
         unreachable!("no context home")
     }
 
-    /// Offscript: move the context to or from `context_home_reg`.
+    /// Offscript: move a constant to or from one of `context_home_regs`.
     fn gen_context_home_move(_to: Writable<Reg>, _from: Reg) -> Self::I {
+        unreachable!("no context home")
+    }
+
+    /// Offscript: load a constant into one of `context_home_regs`, relative to
+    /// the address in one of them.
+    fn gen_context_home_load(_to: Writable<Reg>, _base: Reg, _offset: i32, _ty: Type) -> Self::I {
         unreachable!("no context home")
     }
 
@@ -1266,8 +1270,8 @@ pub struct Callee<M: ABIMachineSpec> {
     stack_limit_slot: Option<(Reg, i32)>,
     /// Offscript: `FunctionStencil::bounded_stack`.
     bounded_stack: bool,
-    /// Offscript: `Callee::context_home`.
-    context_home: Option<RealReg>,
+    /// Offscript: `Callee::context_homes`.
+    context_homes: &'static [Reg],
 
     _mach: PhantomData<M>,
 }
@@ -1416,7 +1420,7 @@ impl<M: ABIMachineSpec> Callee<M> {
             stack_limit,
             stack_limit_slot,
             bounded_stack: f.bounded_stack,
-            context_home: None,
+            context_homes: &[],
             _mach: PhantomData,
         })
     }
@@ -1668,22 +1672,23 @@ impl<M: ABIMachineSpec> Callee<M> {
 
     /// Get the ABI-dependent MachineEnv for managing register allocation.
     pub fn machine_env(&self) -> &MachineEnv {
-        if self.context_home.is_some() {
-            return M::get_context_home_machine_env(&self.flags, self.call_conv);
+        if !self.context_homes.is_empty() {
+            return M::get_context_home_machine_env(self.context_homes.len());
         }
         M::get_machine_env(&self.flags, self.call_conv)
     }
 
-    /// Offscript: the register that holds the function's context throughout
-    /// (`machinst::context_home`).
-    pub fn context_home(&self) -> Option<RealReg> {
-        self.context_home
+    /// Offscript: the registers that hold the function's context and other
+    /// constants throughout (`machinst::context_home`).
+    pub fn context_homes(&self) -> &'static [Reg] {
+        self.context_homes
     }
 
-    /// Offscript: reserve the register for that, before lowering.
-    pub fn reserve_context_home(&mut self) -> Option<RealReg> {
-        self.context_home = M::context_home_reg(&self.flags, self.call_conv);
-        self.context_home
+    /// Offscript: reserve up to `count` registers for that, before lowering.
+    pub fn reserve_context_homes(&mut self, count: usize) -> &'static [Reg] {
+        let regs = M::context_home_regs(&self.flags, self.call_conv);
+        self.context_homes = &regs[..count.min(regs.len())];
+        self.context_homes
     }
 
     /// The offsets of all sized stack slots (not spill slots) for debuginfo purposes.

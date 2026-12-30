@@ -154,6 +154,9 @@ pub struct ModuleTranslation<'data> {
     /// Only filled in for modules compiled as part of a component.
     pub imported_func_vmctx_representative: SecondaryMap<FuncIndex, PackedOption<FuncIndex>>,
 
+    /// Offscript: the module has the promise `DIRECT_EXPORTS`.
+    pub direct_exports: bool,
+
     /// For each imported global, memory, or table, the single statically-known
     /// defined entity that always satisfies that import, if any.
     ///
@@ -343,6 +346,7 @@ impl<'data> ModuleTranslation<'data> {
             function_body_inputs: PrimaryMap::default(),
             known_imported_functions: SecondaryMap::default(),
             imported_func_vmctx_representative: SecondaryMap::default(),
+            direct_exports: false,
             known_imported_globals: SecondaryMap::default(),
             known_imported_memories: SecondaryMap::default(),
             known_imported_tables: SecondaryMap::default(),
@@ -1038,6 +1042,25 @@ and for re-adding support for interface types you can see this issue:
         Ok(())
     }
 
+    /// Offscript: note the function imports whose bits are set, and load the
+    /// context of each from the slot of the first (`ONE_INSTANCE_IMPORTS`).
+    fn one_instance_imports(&mut self, bits: &[u8]) {
+        let mut first = None;
+        for index in 0..self.result.module.num_imported_funcs {
+            if bits.get(index / 8).is_none_or(|bits| bits >> (index % 8) & 1 == 0) {
+                continue;
+            }
+            let index = FuncIndex::from_u32(index as u32);
+            self.result.module.functions[index].one_instance = true;
+            match first {
+                None => first = Some(index),
+                Some(first) => {
+                    self.result.imported_func_vmctx_representative[index] = Some(first).into();
+                }
+            }
+        }
+    }
+
     fn register_custom_section(&mut self, section: &CustomSectionReader<'data>) {
         match section.as_known() {
             KnownCustom::Name(name) => {
@@ -1065,6 +1088,12 @@ and for re-adding support for interface types you can see this issue:
                     Ok(()) => self.result.branch_hints = hints,
                     Err(e) => log::warn!("failed to parse branch-hint section {e:?}"),
                 }
+            }
+            _ if section.name() == crate::ONE_INSTANCE_IMPORTS => {
+                self.one_instance_imports(section.data());
+            }
+            _ if section.name() == crate::DIRECT_EXPORTS => {
+                self.result.direct_exports = true;
             }
             _ => {
                 let name = section.name().trim_end_matches(".dwo");
@@ -1163,6 +1192,8 @@ and for re-adding support for interface types you can see this issue:
                 // Imported functions can escape; in fact, they've already done
                 // so to get here.
                 self.flag_func_escaped(func_index);
+                // Until this module names it in anything but a call.
+                self.result.module.functions[func_index].direct_only = true;
                 func_index
             }),
             EntityType::Table(ty) => {
@@ -1182,6 +1213,7 @@ and for re-adding support for interface types you can see this issue:
 
     fn flag_func_escaped(&mut self, func: FuncIndex) {
         let ty = &mut self.result.module.functions[func];
+        ty.direct_only = false;
         // If this was already assigned a funcref index no need to re-assign it.
         if ty.is_escaping() {
             return;

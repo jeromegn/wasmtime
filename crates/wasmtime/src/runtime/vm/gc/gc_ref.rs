@@ -531,7 +531,7 @@ impl VMGcRef {
             }
 
             Val::FuncRef(f) => {
-                let f = f.map(|f| SendSyncPtr::new(f.vm_func_ref(store)));
+                let f = f.map(|f| SendSyncPtr::new(f.vm_reference(store)));
                 let gcstore = store.require_gc_store_mut()?;
                 let id = unsafe { gcstore.func_ref_table.intern(f) };
                 gcstore
@@ -624,7 +624,7 @@ impl VMGcRef {
             }
 
             Val::FuncRef(f) => {
-                let f = f.map(|f| SendSyncPtr::new(f.vm_func_ref(store)));
+                let f = f.map(|f| SendSyncPtr::new(f.vm_reference(store)));
                 let gcstore = store.require_gc_store_mut()?;
                 let id = unsafe { gcstore.func_ref_table.intern(f) };
                 gcstore

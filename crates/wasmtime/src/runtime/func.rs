@@ -1079,7 +1079,7 @@ impl Func {
     }
 
     pub(crate) fn to_raw_(&self, store: &mut StoreOpaque) -> *mut c_void {
-        self.vm_func_ref(store).as_ptr().cast()
+        self.vm_reference(store).as_ptr().cast()
     }
 
     /// Invokes this function with the `params` given, returning the results
@@ -1212,6 +1212,23 @@ impl Func {
     pub(crate) fn vm_func_ref(&self, store: &StoreOpaque) -> NonNull<VMFuncRef> {
         self.store.assert_belongs_to(store.id());
         self.unsafe_func_ref.as_non_null()
+    }
+
+    /// Offscript: the function as a value that Wasm can call indirectly.
+    ///
+    /// # Panics
+    ///
+    /// Panics if its module promised that nothing makes such a reference
+    /// (`wasmtime_environ::DIRECT_EXPORTS`).
+    pub(crate) fn vm_reference(&self, store: &StoreOpaque) -> NonNull<VMFuncRef> {
+        let reference = self.vm_func_ref(store);
+        // SAFETY: the store owns the reference and is borrowed.
+        let facts = unsafe { reference.as_ref().facts };
+        assert!(
+            facts & wasmtime_environ::FUNCTION_DIRECT_ONLY == 0,
+            "a reference to a function that may only be called directly"
+        );
+        reference
     }
 
     /// Offscript: find the defining core instance for a store-owned function.

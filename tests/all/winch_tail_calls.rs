@@ -92,7 +92,8 @@ fn tail_calls_skip_unreachable_loops(config: &mut Config) -> Result<()> {
                             end
                             call $interrupt
                             ;; This reachable loop must still check for interruption.
-                            (loop)
+                            ;; Offscript: when it repeats, which it does once.
+                            (loop (br_if 0 (local.tee 0 (i32.eqz (local.get 0)))))
                             i32.const 7))"#
                 ),
             )?;

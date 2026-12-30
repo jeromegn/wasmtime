@@ -89,6 +89,9 @@ pub enum ControlStackFrame {
     Loop {
         destination: Block,
         header: Block,
+        /// Offscript: where branches to the loop go. The header, or a block
+        /// before it that `finish_loop` fills with the loop's epoch check.
+        latch: Block,
         num_param_values: usize,
         num_return_values: usize,
         original_stack_size: usize,
@@ -136,7 +139,7 @@ impl ControlStackFrame {
     pub fn br_destination(&self) -> Block {
         match *self {
             Self::If { destination, .. } | Self::Block { destination, .. } => destination,
-            Self::Loop { header, .. } => header,
+            Self::Loop { latch, .. } => latch,
         }
     }
 
@@ -513,6 +516,7 @@ impl FuncTranslationStacks {
     pub(crate) fn push_loop(
         &mut self,
         header: Block,
+        latch: Block,
         following_code: Block,
         num_param_types: usize,
         num_result_types: usize,
@@ -521,6 +525,7 @@ impl FuncTranslationStacks {
         self.cast_facts.push_scope(super::cast_facts::FrameKind::Loop);
         self.control_stack.push(ControlStackFrame::Loop {
             header,
+            latch,
             destination: following_code,
             original_stack_size: self.stack.len() - num_param_types,
             num_param_values: num_param_types,

@@ -528,7 +528,14 @@ pub struct MachBufferFinalized {
     /// Offscript: how often the block around each range of relocations ran.
     /// Empty unless a profile asked for them, like `executed_relocs`.
     #[cfg_attr(feature = "enable-serde", serde(skip))]
-    pub(crate) reloc_weights: Vec<(Range<u32>, u64)>,
+    pub(crate) reloc_weights: Vec<(Range<u32>, u64, bool)>,
+    /// Offscript: how often the function ran, if
+    /// `BlockProfile::with_call_weights` asked for it.
+    #[cfg_attr(feature = "enable-serde", serde(skip))]
+    pub runs: u64,
+    /// The number of instructions in its prologue, set along with `runs`.
+    #[cfg_attr(feature = "enable-serde", serde(skip))]
+    pub prologue: u32,
     /// The raw data and finalization-invariant metadata attached to it.
     pub(crate) inner: Box<MachBufferInner>,
     /// The means by which to NOP out patchable call sites.
@@ -1939,6 +1946,8 @@ impl<I: VCodeInst> MachBuffer<I> {
             nop_units: I::gen_nop_units(),
             executed_relocs: Vec::new(),
             reloc_weights: Vec::new(),
+            runs: 0,
+            prologue: 0,
             #[cfg(feature = "incremental-cache")]
             emission: None,
         }
@@ -2258,14 +2267,18 @@ impl MachBufferFinalized {
             .flat_map(move |range| &self.relocs[range.start as usize..range.end as usize])
     }
 
-    /// Offscript: the relocations in blocks that ran and how often each did,
-    /// if `BlockProfile::with_call_weights` asked for them.
-    pub fn reloc_weights(&self) -> impl Iterator<Item = (&MachReloc, u64)> {
-        self.reloc_weights.iter().flat_map(move |(range, weight)| {
-            self.relocs[range.start as usize..range.end as usize]
-                .iter()
-                .map(move |reloc| (reloc, *weight))
-        })
+    /// Offscript: the relocations in blocks that ran, how often each did, and
+    /// whether it is the last one of a block that ends in a tail call, if
+    /// `BlockProfile::with_call_weights` asked for them.
+    pub fn reloc_weights(&self) -> impl Iterator<Item = (&MachReloc, u64, bool)> {
+        self.reloc_weights
+            .iter()
+            .flat_map(move |(range, weight, tail)| {
+                let relocs = &self.relocs[range.start as usize..range.end as usize];
+                relocs.iter().enumerate().map(move |(index, reloc)| {
+                    (reloc, *weight, *tail && index + 1 == relocs.len())
+                })
+            })
     }
 
     /// Get the list of trap records for this code.

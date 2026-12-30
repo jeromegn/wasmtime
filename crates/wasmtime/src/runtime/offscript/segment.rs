@@ -70,7 +70,12 @@ pub(crate) unsafe fn heap_created(base: usize, running: bool) {
 
 pub(crate) use base::supported;
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "std", not(miri)))]
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "std",
+    not(miri)
+))]
 mod base {
     use core::arch::asm;
     use core::cell::Cell;
@@ -203,7 +208,12 @@ mod base {
     }
 }
 
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64", feature = "std", not(miri))))]
+#[cfg(not(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "std",
+    not(miri)
+)))]
 mod base {
     pub(crate) fn supported() -> bool {
         false

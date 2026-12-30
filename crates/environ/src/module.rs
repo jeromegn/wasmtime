@@ -462,6 +462,15 @@ impl Module {
         GlobalIndex::new(self.num_imported_globals + defined_global.index())
     }
 
+    /// Offscript: whether each instance has a copy of the global in its own
+    /// context, because it is imported and always the same number.
+    pub fn copies_global(&self, global: GlobalIndex) -> bool {
+        let ty = &self.globals[global];
+        global.index() < self.num_imported_globals
+            && !ty.mutability
+            && ty.wasm_ty == WasmValType::I32
+    }
+
     /// Convert a `GlobalIndex` into a `DefinedGlobalIndex`. Returns None if the
     /// index is an imported global.
     #[inline]
@@ -607,7 +616,9 @@ impl Module {
                 func_ref: FuncRefIndex::reserved_value(),
                 non_collecting: false,
                 bounded_entry: false,
+                direct_only: false,
                 bounded_stack: false,
+                one_instance: false,
                 preserve_all: false,
             })
             .panic_on_oom()
@@ -800,14 +811,20 @@ impl TypeTrace for ModuleStartup {
 pub struct FunctionType {
     /// Proven bounded non-collecting definition, or a checked import requirement.
     pub non_collecting: bool,
-    /// Offscript: a defined function only Wasm calls, proven to run boundedly
-    /// between epoch checks without its entry check
-    /// (`bounded_entry_functions`).
+    /// Offscript: a defined function proven to run boundedly between epoch
+    /// checks without its entry check (`bounded_entry_functions`).
     pub bounded_entry: bool,
+    /// Offscript: for a defined function, that the proof needs that no indirect
+    /// call enters it (`DIRECT_EXPORTS`). For an import, that the module only
+    /// calls it, so that it can be such a function.
+    pub direct_only: bool,
     /// Offscript: a defined function whose stack use up to the next check is
     /// bounded, so it does not check the stack limit
     /// (`bounded_stack_functions`).
     pub bounded_stack: bool,
+    /// Offscript: an import that has the same context as all others with this
+    /// flag, which instantiation checks (`ONE_INSTANCE_IMPORTS`).
+    pub one_instance: bool,
     /// Offscript: an unescaped internal cold Wasm helper compiled with
     /// `CallConv::PreserveAll` so direct calls to it preserve caller registers.
     pub preserve_all: bool,

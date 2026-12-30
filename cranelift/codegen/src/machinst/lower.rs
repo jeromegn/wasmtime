@@ -261,9 +261,10 @@ pub struct Lower<'func, I: VCodeInst> {
     /// The register to use for GetPinnedReg, if any, on this architecture.
     pinned_reg: Option<Reg>,
 
-    /// Offscript: what a register that holds the function's context
-    /// throughout needs, and that register (`machinst::context_home`).
-    context_home: Option<(ContextHome, Reg)>,
+    /// Offscript: what registers that hold the function's context and other
+    /// constants throughout need, and those registers
+    /// (`machinst::context_home`).
+    context_home: Option<(ContextHome, &'static [Reg])>,
 
     /// Compilation flags.
     flags: Flags,
@@ -405,9 +406,11 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
         sigs: SigSet,
         flags: Flags,
     ) -> CodegenResult<Self> {
-        let context_home = super::context_home::plan(f).and_then(|plan| {
-            abi.reserve_context_home()
-                .map(|reg| (plan, Reg::from(reg)))
+        let context_home = super::context_home::plan(f, &block_order).and_then(|plan| {
+            let count = plan.loads.len() + 1;
+            let homes = abi.reserve_context_homes(count);
+            assert!(homes.is_empty() || homes.len() == count);
+            (!homes.is_empty()).then_some((plan, homes))
         });
         let constants = VCodeConstants::with_capacity(f.dfg.constants.len());
         let vcode = VCodeBuilder::new(
@@ -582,7 +585,7 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
                     self.emit(insn);
                 }
                 if self.home_reg(*param).is_some() {
-                    self.fill_context_home();
+                    self.fill_context_homes();
                 }
             }
             if let Some(insn) = self
@@ -1397,7 +1400,7 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
                 if let Some((plan, _)) = &self.context_home
                     && plan.handlers.contains(&bb)
                 {
-                    self.fill_context_home();
+                    self.fill_context_homes();
                     self.finish_ir_inst(Default::default());
                 }
                 self.emit_value_label_live_range_start_for_block_args(bb);
@@ -1719,6 +1722,14 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
             "get_input_for_val: val {} at cur_inst {:?} cur_scan_entry_color {:?}",
             val, self.cur_inst, self.cur_scan_entry_color,
         );
+        // Offscript: a register has the value already, so nothing should load
+        // it again.
+        if self.home_reg(val).is_some() {
+            return NonRegInput {
+                inst: InputSourceInst::None,
+                constant: None,
+            };
+        }
         let inst = match self.f.dfg.value_def(val) {
             // OK to merge source instruction if we have a source
             // instruction, and one of these two conditions hold:
@@ -1819,15 +1830,14 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
         if let Some(home) = self.home_reg(val) {
             let copy = self.alloc_tmp(self.f.dfg.value_type(val)).only_reg().unwrap();
             self.emit(I::ABIMachineSpec::gen_context_home_move(copy, home));
-            self.value_lowered_uses[val] += 1;
             return ValueRegs::one(copy.to_reg());
         }
 
         self.put_value_in_own_regs(val)
     }
 
-    /// Offscript: `put_value_in_regs`, but for the function's context where
-    /// the register allocator has it instead of a copy of `home_reg`.
+    /// Offscript: `put_value_in_regs`, but a value in `home_reg` is computed
+    /// where it is defined and left to the register allocator.
     pub fn put_value_in_own_regs(&mut self, val: Value) -> ValueRegs<Reg> {
         let regs = self.value_regs[val];
         trace!(" -> regs {:?}", regs);
@@ -1847,16 +1857,33 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
     pub fn home_reg(&self, val: Value) -> Option<Reg> {
         self.context_home
             .as_ref()
-            .and_then(|(plan, home)| (plan.context == val).then_some(*home))
+            .and_then(|(plan, homes)| Some(homes[plan.home(val)?]))
     }
 
     /// Offscript: move the context to its home from where the register
-    /// allocator has it.
-    fn fill_context_home(&mut self) {
-        let (plan, home) = self.context_home.as_ref().unwrap();
-        let home = Writable::from_reg(*home);
+    /// allocator has it, and load the other constants with one.
+    fn fill_context_homes(&mut self) {
+        let (plan, homes) = self.context_home.as_ref().unwrap();
+        let homes = *homes;
+        let loads = plan.loads.clone();
         let context = self.value_regs[plan.context].only_reg().unwrap();
+        let home = Writable::from_reg(homes[0]);
         self.emit(I::ABIMachineSpec::gen_context_home_move(home, context));
+        for (load, &home) in loads.iter().zip(&homes[1..]) {
+            let mut base = homes[0];
+            for (depth, &offset) in load.path.iter().enumerate() {
+                let ty = if depth + 1 == load.path.len() {
+                    load.ty
+                } else {
+                    crate::ir::types::I64
+                };
+                let to = Writable::from_reg(home);
+                self.emit(I::ABIMachineSpec::gen_context_home_load(
+                    to, base, offset, ty,
+                ));
+                base = home;
+            }
+        }
     }
 
     /// Get a new temp.

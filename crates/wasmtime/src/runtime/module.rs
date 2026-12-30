@@ -212,6 +212,16 @@ impl Module {
         wasmtime_environ::non_collecting_functions(wasm)
     }
 
+    /// Offscript: which of the `functions` functions in this binary's index
+    /// space it makes references to. Exports and declarations do not count.
+    ///
+    /// Only these can be referenced by another module if the binary promises
+    /// `offscript.direct-exports.v1` (`Config::offscript_light_entries`).
+    #[cfg(any(feature = "cranelift", feature = "winch"))]
+    pub fn offscript_referenced_functions(wasm: &[u8], functions: usize) -> Result<Vec<bool>> {
+        wasmtime_environ::referenced_functions(wasm, functions)
+    }
+
     /// Creates a new WebAssembly `Module` from the given in-memory `bytes`.
     ///
     /// The `bytes` provided must be in one of the following formats:

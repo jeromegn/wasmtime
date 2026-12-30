@@ -72,8 +72,13 @@ fn engine(reserved: u32) -> Engine {
 
 fn serialize_runtime(engine: &Engine) -> Vec<u8> {
     let mut builder = CodeBuilder::new(engine);
-    builder.wasm_binary_or_text(RUNTIME.as_bytes(), None).unwrap();
-    builder.offscript_assign_type_ids(true).compile_module_serialized().unwrap()
+    builder
+        .wasm_binary_or_text(RUNTIME.as_bytes(), None)
+        .unwrap();
+    builder
+        .offscript_assign_type_ids(true)
+        .compile_module_serialized()
+        .unwrap()
 }
 
 fn load(engine: &Engine, native: &[u8]) -> Result<Module> {
@@ -86,7 +91,10 @@ fn run(runtime: &Module, unit: &Module) -> i32 {
     let mut linker = Linker::new(unit.engine());
     linker.instance(&mut store, "runtime", runtime).unwrap();
     let unit = linker.instantiate(&mut store, unit).unwrap();
-    unit.get_typed_func::<(), i32>(&mut store, "run").unwrap().call(&mut store, ()).unwrap()
+    unit.get_typed_func::<(), i32>(&mut store, "run")
+        .unwrap()
+        .call(&mut store, ())
+        .unwrap()
 }
 
 /// Units use the runtime's constants, in the engine that compiled them and
@@ -101,8 +109,14 @@ fn units_share_the_constants_of_the_runtime() {
     assert_eq!(run(&runtime, &unit), ANSWER);
     let unit_native = unit.serialize().unwrap();
     // The unit does not depend on which engine compiled it.
-    assert_eq!(first.precompile_module(UNIT.as_bytes()).unwrap(), unit_native);
-    assert_ne!(engine(64).precompile_module(UNIT.as_bytes()).unwrap(), unit_native);
+    assert_eq!(
+        first.precompile_module(UNIT.as_bytes()).unwrap(),
+        unit_native
+    );
+    assert_ne!(
+        engine(64).precompile_module(UNIT.as_bytes()).unwrap(),
+        unit_native
+    );
 
     let second = engine(64);
     let unit = load(&second, &unit_native).unwrap();
@@ -123,7 +137,9 @@ fn held_indices_let_units_load_first() {
     let engine_of_build = engine(64);
     let plain = engine_of_build.precompile_module(UNIT.as_bytes()).unwrap();
     let mut builder = CodeBuilder::new(&engine_of_build);
-    builder.wasm_binary_or_text(RUNTIME.as_bytes(), None).unwrap();
+    builder
+        .wasm_binary_or_text(RUNTIME.as_bytes(), None)
+        .unwrap();
     assert!(!engine_of_build.offscript_has_type_ids());
     let held = builder.offscript_hold_type_ids().unwrap();
     assert!(engine_of_build.offscript_has_type_ids());
@@ -131,7 +147,10 @@ fn held_indices_let_units_load_first() {
     let unit_native = engine_of_build.precompile_module(UNIT.as_bytes()).unwrap();
     drop(held);
     assert!(!engine_of_build.offscript_has_type_ids());
-    assert_eq!(engine_of_build.precompile_module(UNIT.as_bytes()).unwrap(), plain);
+    assert_eq!(
+        engine_of_build.precompile_module(UNIT.as_bytes()).unwrap(),
+        plain
+    );
     assert_eq!(runtime_native, serialize_runtime(&engine(64)));
 
     let first = engine(64);
@@ -148,7 +167,10 @@ fn held_indices_let_units_load_first() {
 fn nothing_changes_without_reserved_indices() {
     let engine = engine(0);
     let native = serialize_runtime(&engine);
-    assert_eq!(native, engine.precompile_module(RUNTIME.as_bytes()).unwrap());
+    assert_eq!(
+        native,
+        engine.precompile_module(RUNTIME.as_bytes()).unwrap()
+    );
     let runtime = load(&engine, &native).unwrap();
     assert_eq!(run(&runtime, &Module::new(&engine, UNIT).unwrap()), ANSWER);
 }
@@ -173,11 +195,20 @@ fn an_engine_refuses_indices_it_cannot_give() {
     let taken = engine(64);
     let mut builder = CodeBuilder::new(&taken);
     builder
-        .wasm_binary_or_text(b"(module (type (struct (field i64))) (type (struct (field f32))))", None)
+        .wasm_binary_or_text(
+            b"(module (type (struct (field i64))) (type (struct (field f32))))",
+            None,
+        )
         .unwrap();
-    let other = builder.offscript_assign_type_ids(true).compile_module().unwrap();
+    let other = builder
+        .offscript_assign_type_ids(true)
+        .compile_module()
+        .unwrap();
     let error = load(&taken, &native).unwrap_err();
-    assert!(format!("{error:?}").contains("other type indices"), "{error:?}");
+    assert!(
+        format!("{error:?}").contains("other type indices"),
+        "{error:?}"
+    );
     // The attempt leaves nothing behind.
     drop(other);
     let runtime = load(&taken, &native).unwrap();
@@ -204,7 +235,9 @@ fn threads_compile_while_types_come_and_go() {
             scope.spawn(move || {
                 for round in 0..12 {
                     let mut builder = CodeBuilder::new(engine);
-                    builder.wasm_binary_or_text(RUNTIME.as_bytes(), None).unwrap();
+                    builder
+                        .wasm_binary_or_text(RUNTIME.as_bytes(), None)
+                        .unwrap();
                     builder.offscript_assign_type_ids((thread + round) % 2 == 0);
                     let runtime = builder.compile_module().unwrap();
                     let unit = Module::new(engine, UNIT).unwrap();
@@ -236,7 +269,9 @@ fn a_recording_has_the_indices_of_the_standard_engine() {
     let recording = recording.unwrap();
     let measured = load(&standard, &counting).unwrap();
     assert_eq!(run(&runtime, &measured), ANSWER);
-    let replayed = recording.compile_layout_serialized(&wasm, &measured, None).unwrap();
+    let replayed = recording
+        .compile_layout_serialized(&wasm, &measured, None)
+        .unwrap();
     assert!(recording.replay_counts().0 > 0);
     assert!(replayed == laid_out(&measured));
     assert_eq!(run(&runtime, &load(&standard, &replayed).unwrap()), ANSWER);
@@ -254,7 +289,9 @@ fn a_recording_has_the_indices_of_the_standard_engine() {
     let measured = load(&standard, &counting).unwrap();
     assert_eq!(run(&plain, &measured), ANSWER);
     let before = recording.replay_counts().0;
-    let compiled = recording.compile_layout_serialized(&wasm, &measured, None).unwrap();
+    let compiled = recording
+        .compile_layout_serialized(&wasm, &measured, None)
+        .unwrap();
     assert_eq!(recording.replay_counts().0, before);
     assert!(compiled == laid_out(&measured));
     assert_eq!(run(&plain, &load(&standard, &compiled).unwrap()), ANSWER);

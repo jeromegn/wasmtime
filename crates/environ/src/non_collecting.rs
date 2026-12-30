@@ -11,8 +11,18 @@ use wasmparser::{Operator as O, Parser, Payload, TypeRef};
 
 const MAX_WORK: usize = 1024;
 
+/// `VMFuncRef::facts`: a proven non-collecting function.
+pub const FUNCTION_NON_COLLECTING: u32 = 1;
+/// `VMFuncRef::facts`: a function no indirect call may enter (`DIRECT_EXPORTS`).
+pub const FUNCTION_DIRECT_ONLY: u32 = 2;
+
 /// Custom section: packed little-endian u32 function-import indices.
 pub const NON_COLLECTING_IMPORTS: &str = "offscript.non-collecting-imports.v1";
+
+/// A custom section with a bitmap of function imports, the first in the lowest
+/// bit, that must all be functions of one instance. Their calls then load its
+/// context from one place, and instantiation fails if it is not so.
+pub const ONE_INSTANCE_IMPORTS: &str = "offscript.one-instance-imports.v1";
 
 fn simple(op: &O<'_>) -> bool {
     // All MVP arithmetic, SIMD / relaxed-SIMD vector operations, loads/stores,
@@ -157,47 +167,139 @@ pub enum EntryRole {
     Import,
     /// Always checks on entry, such as the start function.
     Checked,
-    /// Exported or possibly referenced: the host, another module and any
-    /// indirect call can enter it.
+    /// Possibly referenced: the host, another module and any indirect call can
+    /// enter it.
     Escaping,
+    /// Exported and never referenced: only the host and direct calls of this
+    /// and other modules enter it.
+    Exported,
     /// Only direct calls of this module enter it.
     Internal,
 }
 
+/// The calls to targets a module does not know that a function can reach
+/// before a check, for [`bounded_entry_functions`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Reach {
+    None,
+    /// Indirect calls, which enter a referenced function.
+    Indirect,
+    /// Calls of imports as well. A host function can enter an exported one.
+    Import,
+}
+
 /// The most operators a call of an unchecked escaping function executes.
 const MAX_ESCAPING_WORK: usize = 2 * MAX_WORK;
+/// The same bound for an exported one.
+const MAX_EXPORTED_WORK: usize = 4 * MAX_WORK;
 /// The same bound for an unchecked function only its own module calls.
 const MAX_INTERNAL_WORK: usize = 16 * MAX_WORK;
+
+/// An empty custom section. The module promises that nothing but the host and
+/// direct calls of other modules enters an exported function that it does not
+/// reference itself. Instantiation fails if another module can reference one
+/// that depends on this, and the host panics when it makes a reference.
+pub const DIRECT_EXPORTS: &str = "offscript.direct-exports.v1";
+
+/// The functions `wasm` makes references to, indexed by module-wide function
+/// index. Exporting a function or declaring it in an element segment does not
+/// count.
+pub fn referenced_functions(wasm: &[u8], functions: usize) -> Result<Vec<bool>> {
+    struct References(Vec<bool>);
+    impl References {
+        fn add(&mut self, index: u32) -> Result<()> {
+            let Some(referenced) = self.0.get_mut(index as usize) else {
+                bail!("referenced function index out of bounds");
+            };
+            *referenced = true;
+            Ok(())
+        }
+        fn code(&mut self, mut ops: wasmparser::OperatorsReader<'_>) -> Result<()> {
+            while !ops.eof() {
+                if let O::RefFunc { function_index } = ops.read()? { self.add(function_index)?; }
+            }
+            Ok(())
+        }
+    }
+    let mut found = References(vec![false; functions]);
+    for payload in Parser::new(0).parse_all(wasm) {
+        match payload? {
+            Payload::TableSection(reader) => {
+                for table in reader {
+                    if let wasmparser::TableInit::Expr(init) = table?.init {
+                        found.code(init.get_operators_reader())?;
+                    }
+                }
+            }
+            Payload::GlobalSection(reader) => {
+                for global in reader { found.code(global?.init_expr.get_operators_reader())?; }
+            }
+            Payload::ElementSection(reader) => {
+                for element in reader {
+                    let element = element?;
+                    if matches!(element.kind, wasmparser::ElementKind::Declared) { continue; }
+                    match element.items {
+                        wasmparser::ElementItems::Functions(functions) => {
+                            for index in functions { found.add(index?)?; }
+                        }
+                        wasmparser::ElementItems::Expressions(_, items) => {
+                            for item in items { found.code(item?.get_operators_reader())?; }
+                        }
+                    }
+                }
+            }
+            Payload::CodeSectionEntry(body) => found.code(body.get_operators_reader()?)?,
+            _ => {}
+        }
+    }
+    Ok(found.0)
+}
+
+/// What [`bounded_entry_functions`] found for a function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Entry {
+    /// Checks the epoch, or does not need to for another reason.
+    Checked,
+    /// Runs boundedly without a check.
+    Unchecked,
+    /// The same as long as no indirect call enters it.
+    DirectOnly,
+}
 
 /// Infer defined functions that can omit their entry epoch check, indexed by
 /// module-wide function index.
 ///
-/// The entry check bounds the work between two checks when no loop is
-/// involved: without it, recursion through indirect calls or a tree of calls
-/// without loops ("zip bomb") could run for unbounded or exponential time. A
-/// function without loops and stack switches can omit its check when
+/// A branch back to a loop checks, so between two checks a function follows a
+/// path without such branches. The entry check bounds the work of calls:
+/// without it, recursion or a tree of calls ("zip bomb") could run for
+/// unbounded or exponential time between two checks. A function without stack
+/// switches can omit its check when
 ///
-/// * its own operators plus the bound of each callee stay within a limit. A
-///   direct callee that keeps its check adds nothing: entering it checks.
-///   One that omits it adds its own bound. A call whose target this module
-///   does not know (an import or an indirect call) adds `MAX_ESCAPING_WORK`,
-///   because the target can be an unchecked escaping function. Recursion
-///   fails at the call that closes the cycle, and
-/// * either it does not escape, or it cannot reach an unknown call without
-///   entering a function that checks.
+/// * the operators on its longest path, plus the bound of each callee on it,
+///   stay within a limit. A direct callee that keeps its check adds nothing:
+///   entering it checks. One that omits it adds its own bound. A call whose
+///   target this module does not know adds the bound of an unchecked function
+///   it can enter. Recursion fails at the call that closes the cycle, and
+/// * a cycle of calls that this module cannot see has a check elsewhere.
 ///
-/// The second rule breaks the cycles this module cannot see. Such a cycle
-/// leaves the module by an unknown call and comes back into an escaping
-/// function; that function either checks or returns without another unknown
-/// call. It holds between modules compiled with the same rule, and a host
-/// function that calls back into Wasm enters an escaping function as well.
+/// Such a cycle leaves the module by an unknown call. Function imports belong
+/// to instances made earlier, so a cycle of direct calls and imports alone
+/// needs a host function that calls back. Any other cycle has an indirect
+/// call, which enters a referenced function. It is therefore enough that
+///
+/// * a referenced (`Escaping`) function checks if it can reach any unknown call
+///   without entering a function that checks, and
+/// * an exported function checks if it can reach the call of an import like
+///   that, because the import can be a host function that calls it.
+///
+/// This holds between modules compiled with the same rules. An export counts
+/// as referenced unless its module promises otherwise (`DIRECT_EXPORTS`).
 ///
 /// Every path between two checks then runs a bounded number of operators per
 /// frame: a function that checks bounds its own operators between checks, and
-/// each of its calls adds at most `MAX_INTERNAL_WORK`. Bulk operations and
-/// anything else that checks after its own work are allowed; the function
-/// still defines the epoch state those checks use.
-pub fn bounded_entry_functions(wasm: &[u8], roles: &[EntryRole], unchecked: &[Option<u16>]) -> Result<Vec<bool>> {
+/// each of its calls adds at most `MAX_INTERNAL_WORK`. A bulk operation on many
+/// units checks after its work.
+pub fn bounded_entry_functions(wasm: &[u8], roles: &[EntryRole], unchecked: &[Option<u16>]) -> Result<Vec<Entry>> {
     let mut imports = 0;
     let mut bodies = Vec::new();
     for payload in Parser::new(0).parse_all(wasm) {
@@ -220,33 +322,38 @@ pub fn bounded_entry_functions(wasm: &[u8], roles: &[EntryRole], unchecked: &[Op
         /// Keeps its entry check: entering it checks.
         Checked,
         /// Does not check on entry, runs at most `work` operators, and can
-        /// reach a call to an unknown target before a check if `leaves`.
-        Bounded { work: usize, leaves: bool },
+        /// reach these unknown calls before a check.
+        Bounded { work: usize, reaches: Reach },
     }
     let mut state: Vec<State> = (0..total)
         .map(|index| match (unchecked[index], roles[index]) {
-            (Some(work), _) => State::Bounded { work: usize::from(work), leaves: false },
-            (None, EntryRole::Import) => State::Bounded { work: MAX_ESCAPING_WORK, leaves: true },
+            (Some(work), _) => State::Bounded { work: usize::from(work), reaches: Reach::None },
+            (None, EntryRole::Import) => State::Bounded { work: MAX_EXPORTED_WORK, reaches: Reach::Import },
             (None, EntryRole::Checked) => State::Checked,
-            (None, EntryRole::Escaping | EntryRole::Internal) => State::Unknown,
+            (None, EntryRole::Escaping | EntryRole::Exported | EntryRole::Internal) => State::Unknown,
         })
         .collect();
 
     struct Frame<'a> {
         index: usize,
         ops: wasmparser::OperatorsReader<'a>,
-        work: usize,
-        leaves: bool,
+        path: LongestPath,
+        reaches: Reach,
         pending: Option<usize>,
     }
-    impl Frame<'_> {
+    impl<'a> Frame<'a> {
+        fn new(index: usize, body: &wasmparser::FunctionBody<'a>) -> Result<Self> {
+            Ok(Frame { index, ops: body.get_operators_reader()?, path: LongestPath::new(), reaches: Reach::None, pending: None })
+        }
+
         /// Add work, and whether the function still qualifies.
-        fn add(&mut self, work: usize, leaves: bool, role: EntryRole) -> bool {
-            self.work += work;
-            self.leaves |= leaves;
+        fn add(&mut self, work: usize, reaches: Reach, role: EntryRole) -> bool {
+            self.path.add(work);
+            self.reaches = self.reaches.max(reaches);
             match role {
-                EntryRole::Internal => self.work <= MAX_INTERNAL_WORK,
-                _ => !self.leaves && self.work <= MAX_ESCAPING_WORK,
+                EntryRole::Internal => self.path.longest <= MAX_INTERNAL_WORK,
+                EntryRole::Exported => self.reaches < Reach::Import && self.path.longest <= MAX_EXPORTED_WORK,
+                _ => self.reaches == Reach::None && self.path.longest <= MAX_ESCAPING_WORK,
             }
         }
     }
@@ -255,7 +362,7 @@ pub fn bounded_entry_functions(wasm: &[u8], roles: &[EntryRole], unchecked: &[Op
     for root in imports..total {
         if !matches!(state[root], State::Unknown) { continue; }
         state[root] = State::Active;
-        stack.push(Frame { index: root, ops: bodies[root - imports].get_operators_reader()?, work: 0, leaves: false, pending: None });
+        stack.push(Frame::new(root, &bodies[root - imports])?);
         while let Some(frame) = stack.last_mut() {
             let index = frame.index;
             let role = roles[index];
@@ -263,21 +370,27 @@ pub fn bounded_entry_functions(wasm: &[u8], roles: &[EntryRole], unchecked: &[Op
             let mut callee = frame.pending.take();
             if callee.is_none() {
                 if frame.ops.eof() {
-                    state[index] = State::Bounded { work: frame.work, leaves: frame.leaves };
+                    state[index] = State::Bounded { work: frame.path.longest, reaches: frame.reaches };
                     stack.pop();
                     continue;
                 }
-                qualifies = frame.add(1, false, role);
-                match frame.ops.read()? {
+                qualifies = frame.add(1, Reach::None, role);
+                let op = frame.ops.read()?;
+                match op {
                     O::Call { function_index } | O::ReturnCall { function_index } => callee = Some(function_index as usize),
                     O::CallIndirect { .. } | O::ReturnCallIndirect { .. }
                     | O::CallRef { .. } | O::ReturnCallRef { .. } => {
-                        qualifies = frame.add(MAX_ESCAPING_WORK, true, role);
+                        qualifies = frame.add(MAX_ESCAPING_WORK, Reach::Indirect, role);
                     }
-                    O::Loop { .. }
-                    | O::ContNew { .. } | O::ContBind { .. } | O::Suspend { .. } | O::Resume { .. }
+                    O::ContNew { .. } | O::ContBind { .. } | O::Suspend { .. } | O::Resume { .. }
                     | O::ResumeThrow { .. } | O::ResumeThrowRef { .. } | O::Switch { .. } => qualifies = false,
                     _ => {}
+                }
+                // A tail call ends the path, but its work counts first.
+                if let O::ReturnCall { .. } = op {
+                    frame.path.tail = true;
+                } else {
+                    qualifies &= frame.path.step(&op);
                 }
             }
             if let Some(callee) = callee.filter(|_| qualifies) {
@@ -286,17 +399,19 @@ pub fn bounded_entry_functions(wasm: &[u8], roles: &[EntryRole], unchecked: &[Op
                     State::Unknown if stack.len() < MAX_WORK => {
                         stack.last_mut().unwrap().pending = Some(callee);
                         state[callee] = State::Active;
-                        stack.push(Frame { index: callee, ops: bodies[callee - imports].get_operators_reader()?, work: 0, leaves: false, pending: None });
+                        stack.push(Frame::new(callee, &bodies[callee - imports])?);
                         continue;
                     }
                     // Entering the callee checks.
                     State::Checked => {}
-                    State::Bounded { work, leaves } => {
-                        qualifies = stack.last_mut().unwrap().add(work, leaves, role);
+                    State::Bounded { work, reaches } => {
+                        qualifies = stack.last_mut().unwrap().add(work, reaches, role);
                     }
                     // Closes a recursive cycle, or the explicit stack is full.
                     State::Unknown | State::Active => qualifies = false,
                 }
+                let path = &mut stack.last_mut().unwrap().path;
+                if core::mem::take(&mut path.tail) { path.now = None; }
             }
             if !qualifies {
                 state[index] = State::Checked;
@@ -304,7 +419,127 @@ pub fn bounded_entry_functions(wasm: &[u8], roles: &[EntryRole], unchecked: &[Op
             }
         }
     }
-    Ok((0..total).map(|index| unchecked[index].is_none() && index >= imports && matches!(state[index], State::Bounded { .. })).collect())
+    Ok((0..total)
+        .map(|index| match state[index] {
+            State::Bounded { reaches, .. } if index >= imports && unchecked[index].is_none() => {
+                if roles[index] == EntryRole::Exported && reaches != Reach::None { Entry::DirectOnly } else { Entry::Unchecked }
+            }
+            _ => Entry::Checked,
+        })
+        .collect())
+}
+
+/// The most work on any path through a function that does not follow a branch
+/// back to a loop, which checks.
+///
+/// The body has not been validated yet, so its nesting can be wrong.
+struct LongestPath {
+    /// The most work before the current operator, unless it is unreachable.
+    now: Option<usize>,
+    /// The most so far on any path.
+    longest: usize,
+    /// The current operator is a tail call.
+    tail: bool,
+    /// The enclosing blocks, the function body first.
+    labels: Vec<Label>,
+}
+
+struct Label {
+    /// The most work on a path that branches to the end of the block.
+    end: Option<usize>,
+    /// The work before an `if` that has had no `else` yet.
+    condition: Option<usize>,
+    /// Branches go back to the start of a loop.
+    is_loop: bool,
+    /// The labels, counted from the outside, that a `try_table` branches to.
+    catches: Vec<usize>,
+}
+
+impl LongestPath {
+    fn new() -> Self {
+        let mut path = LongestPath { now: Some(0), longest: 0, tail: false, labels: Vec::new() };
+        path.enter(false);
+        path
+    }
+
+    fn add(&mut self, work: usize) {
+        if let Some(now) = &mut self.now {
+            *now += work;
+            self.longest = self.longest.max(*now);
+        }
+    }
+
+    fn enter(&mut self, is_loop: bool) {
+        self.labels.push(Label { end: None, condition: None, is_loop, catches: Vec::new() });
+    }
+
+    /// A branch out of `depth` blocks. False if there are not as many.
+    fn branch(&mut self, depth: u32) -> bool {
+        let Some(at) = self.labels.len().checked_sub(depth as usize + 1) else { return false; };
+        let label = &mut self.labels[at];
+        if !label.is_loop { label.end = label.end.max(self.now); }
+        true
+    }
+
+    /// Follow `op`. False if the function is invalid or not understood.
+    fn step(&mut self, op: &O<'_>) -> bool {
+        match op {
+            O::Block { .. } => self.enter(false),
+            O::Loop { .. } => self.enter(true),
+            O::If { .. } => {
+                self.enter(false);
+                self.labels.last_mut().unwrap().condition = self.now;
+            }
+            O::Else => {
+                let Some(label) = self.labels.last_mut() else { return false; };
+                label.end = label.end.max(self.now);
+                self.now = label.condition.take();
+            }
+            O::TryTable { try_table } => {
+                let mut catches = Vec::new();
+                for catch in &try_table.catches {
+                    let (wasmparser::Catch::One { label, .. } | wasmparser::Catch::OneRef { label, .. }
+                    | wasmparser::Catch::All { label } | wasmparser::Catch::AllRef { label }) = catch;
+                    let Some(at) = self.labels.len().checked_sub(*label as usize + 1) else { return false; };
+                    catches.push(at);
+                }
+                self.enter(false);
+                self.labels.last_mut().unwrap().catches = catches;
+            }
+            O::End => {
+                let Some(label) = self.labels.pop() else { return false; };
+                // Anything inside can throw.
+                for at in label.catches {
+                    let target = &mut self.labels[at];
+                    if !target.is_loop { target.end = target.end.max(Some(self.longest)); }
+                }
+                self.now = self.now.max(label.end).max(label.condition);
+            }
+            O::Br { relative_depth } => {
+                if !self.branch(*relative_depth) { return false; }
+                self.now = None;
+            }
+            O::BrIf { relative_depth } | O::BrOnNull { relative_depth } | O::BrOnNonNull { relative_depth }
+            | O::BrOnCast { relative_depth, .. } | O::BrOnCastFail { relative_depth, .. }
+            | O::BrOnCastDescEq { relative_depth, .. } | O::BrOnCastDescEqFail { relative_depth, .. } => {
+                return self.branch(*relative_depth);
+            }
+            O::BrTable { targets } => {
+                for target in targets.targets() {
+                    let Ok(target) = target else { return false; };
+                    if !self.branch(target) { return false; }
+                }
+                if !self.branch(targets.default()) { return false; }
+                self.now = None;
+            }
+            O::Return | O::Unreachable | O::Throw { .. } | O::ThrowRef
+            | O::ReturnCallIndirect { .. } | O::ReturnCallRef { .. } => self.now = None,
+            // Legacy exception handling.
+            O::Try { .. } | O::Catch { .. } | O::CatchAll | O::Rethrow { .. } | O::Delegate { .. } => return false,
+            _ => {}
+        }
+        true
+    }
 }
 
 /// The longest chain of nested unchecked frames above an escaping function.
@@ -384,7 +619,7 @@ pub fn bounded_stack_functions(wasm: &[u8], roles: &[EntryRole], known: &[bool])
             // A proven function calls nothing unknown.
             EntryRole::Import => State::Unchecked(Chain { tail_leaves: !known[index], ..UNKNOWN_TARGET }),
             EntryRole::Checked => State::Checked,
-            EntryRole::Escaping | EntryRole::Internal => State::Unknown,
+            EntryRole::Escaping | EntryRole::Exported | EntryRole::Internal => State::Unknown,
         })
         .collect();
     struct Frame<'a> {
@@ -471,7 +706,7 @@ pub fn bounded_stack_functions(wasm: &[u8], roles: &[EntryRole], known: &[bool])
 mod tests {
     use super::*;
 
-    /// Exported and indirectly called functions escape.
+    /// As with `Config::offscript_light_entries`.
     fn roles(wasm: &[u8]) -> Vec<EntryRole> {
         let mut imports = 0;
         let mut exported = Vec::new();
@@ -486,22 +721,16 @@ mod tests {
                 Payload::ExportSection(reader) => {
                     for export in reader { exported.push(export.unwrap().index as usize); }
                 }
-                Payload::ElementSection(reader) => {
-                    for element in reader {
-                        if let wasmparser::ElementItems::Functions(functions) = element.unwrap().items {
-                            exported.extend(functions.into_iter().map(|index| index.unwrap() as usize));
-                        }
-                    }
-                }
                 Payload::CodeSectionEntry(_) => defined += 1,
                 _ => {}
             }
         }
-        let total = imports + defined;
-        (0..total)
+        let referenced = referenced_functions(wasm, imports + defined).unwrap();
+        (0..imports + defined)
             .map(|index| match index {
                 index if index < imports => EntryRole::Import,
-                index if exported.contains(&index) => EntryRole::Escaping,
+                index if referenced[index] => EntryRole::Escaping,
+                index if exported.contains(&index) => EntryRole::Exported,
                 _ => EntryRole::Internal,
             })
             .collect()
@@ -509,6 +738,10 @@ mod tests {
 
     /// `bounded_entry_functions` without non-collecting functions.
     fn bounded(wat: &str) -> Vec<bool> {
+        entries(wat).into_iter().map(|entry| entry != Entry::Checked).collect()
+    }
+
+    fn entries(wat: &str) -> Vec<Entry> {
         let wasm = wat::parse_str(wat).unwrap();
         let roles = roles(&wasm);
         bounded_entry_functions(&wasm, &roles, &vec![None; roles.len()]).unwrap()
@@ -528,8 +761,8 @@ mod tests {
                 if (result i32) local.get 0 call $new struct.get $cell 0
                 else local.get 0 call $slow call $slow end)
             (func (export "run") (result i32) i32.const 1 call $hit))"#);
-        // $slow has a loop. The others, exported or not, run boundedly.
-        assert_eq!(facts, [true, false, true, true]);
+        // The loop in $slow checks each time it repeats.
+        assert_eq!(facts, [true; 4]);
     }
 
     #[test]
@@ -547,8 +780,9 @@ mod tests {
             (func (export "host") call $host)
             (func $referenced i32.const 0 call_indirect (type $v))
             (elem (i32.const 0) func $referenced))"#);
-        // An import or an indirect call can reach an escaping function of
-        // this module, so only internal functions omit their check there.
+        // An import can enter an exported function of this module, and an
+        // indirect call a referenced one, so only internal functions omit
+        // their check whatever they call.
         assert_eq!(facts[..3], [false, true, true]);
         // Exactly one function of the cycle keeps its check.
         assert!(facts[3] ^ facts[4], "{facts:?}");
@@ -557,6 +791,78 @@ mod tests {
         // "even" either enters a checked function or a bounded one.
         assert!(facts[6]);
         assert_eq!(facts[7..], [false, false]);
+    }
+
+    #[test]
+    fn only_references_make_a_function_an_indirect_target() {
+        let facts = entries(r#"(module
+            (type $v (func))
+            (table 1 funcref)
+            (global funcref (ref.func $global))
+            (func $exported (export "exported") i32.const 0 call_indirect (type $v))
+            (func $declared (export "declared") i32.const 0 call_indirect (type $v))
+            (func $body (export "body") i32.const 0 call_indirect (type $v))
+            (func $segment (export "segment") i32.const 0 call_indirect (type $v))
+            (func $expression (export "expression") i32.const 0 call_indirect (type $v))
+            (func $global (export "global") i32.const 0 call_indirect (type $v))
+            (func $passive (export "passive") i32.const 0 call_indirect (type $v))
+            (func $leaf (export "leaf"))
+            (func (export "take") ref.func $body ref.func $leaf drop drop)
+            (elem declare func $declared $body)
+            (elem (i32.const 0) func $segment)
+            (elem funcref (ref.func $expression))
+            (elem func $passive))"#);
+        // Each of these makes an indirect call, which can enter every one that
+        // is referenced, so those check. Exporting is no reference.
+        use Entry::*;
+        assert_eq!(
+            facts,
+            [DirectOnly, DirectOnly, Checked, Checked, Checked, Checked, Checked, Unchecked, Unchecked]
+        );
+    }
+
+    /// The longest path of the last function of a module.
+    fn longest(body: &str) -> Option<usize> {
+        let wasm = wat::parse_str(format!("(module (tag $t) (func (param i32) {body}))")).unwrap();
+        let mut path = LongestPath::new();
+        for payload in Parser::new(0).parse_all(&wasm) {
+            if let Payload::CodeSectionEntry(body) = payload.unwrap() {
+                let mut ops = body.get_operators_reader().unwrap();
+                while !ops.eof() {
+                    path.add(1);
+                    if !path.step(&ops.read().unwrap()) { return None; }
+                }
+                assert!(path.labels.is_empty());
+            }
+        }
+        Some(path.longest)
+    }
+
+    #[test]
+    fn work_is_that_of_the_longest_path() {
+        // The function's `end` is an operator of its own.
+        assert_eq!(longest("nop nop"), Some(3));
+        // A path through the first arm ends the `if` at `else`.
+        assert_eq!(longest("local.get 0 if nop nop nop else nop end"), Some(7));
+        assert_eq!(longest("local.get 0 if nop else nop nop nop end"), Some(7));
+        assert_eq!(longest("local.get 0 if nop nop nop end nop"), Some(8));
+        assert_eq!(longest("local.get 0 if return end nop nop nop"), Some(6));
+        assert_eq!(longest("local.get 0 if nop nop nop nop nop nop return end nop"), Some(9));
+        // Code after an unconditional branch does not run.
+        assert_eq!(longest("block br 0 nop nop nop end nop"), Some(4));
+        assert_eq!(longest("block block local.get 0 br_table 0 1 end nop nop nop end nop"), Some(10));
+        assert_eq!(longest("block block local.get 0 br_table 1 1 end nop nop nop end nop"), Some(6));
+        // A path ends where it goes back to a loop, whose branch checks.
+        assert_eq!(longest("loop local.get 0 br_if 0 nop end nop"), Some(7));
+        assert_eq!(longest("loop nop nop nop br 0 end nop"), Some(5));
+        assert_eq!(longest("block loop nop local.get 0 br_if 1 nop nop nop br 0 end end nop"), Some(9));
+        // Everything in a `try_table` can throw.
+        assert_eq!(
+            longest("block try_table (catch $t 0) nop nop nop return end return end nop nop nop nop"),
+            Some(11)
+        );
+        assert_eq!(longest("throw $t nop nop nop nop"), Some(1));
+        assert_eq!(longest("unreachable if nop else nop end nop nop"), Some(1));
     }
 
     #[test]
@@ -576,7 +882,8 @@ mod tests {
         work[6] = 2;
         for level in (0..6).rev() {
             let callee = if facts[level + 1] { work[level + 1] } else { 0 };
-            work[level] = 12 + 10 * callee;
+            // Ten calls and `end`.
+            work[level] = 11 + 10 * callee;
             if facts[level] { assert!(work[level] <= MAX_INTERNAL_WORK, "{facts:?}"); }
         }
         assert!(facts.iter().any(|bounded| !bounded), "{facts:?}");

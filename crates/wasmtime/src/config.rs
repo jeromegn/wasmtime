@@ -2355,6 +2355,11 @@ impl Config {
     ///   (`wasmtime_environ::bounded_entry_functions`). The host can then call
     ///   such an export without noticing that the deadline passed; whatever
     ///   it calls that can run longer still checks.
+    ///   An exported function of a module with an (empty) custom section
+    ///   `offscript.direct-exports.v1` can omit it although it makes indirect
+    ///   calls, unless the module itself references it. Whoever imports such a
+    ///   function may only call it: instantiating a module that references one
+    ///   fails, and so does making a reference through the host's API.
     /// * A function with a frame below 1 KiB compares the stack pointer itself
     ///   with the limit.
     /// * A function whose own small frame and those of its callees up to their

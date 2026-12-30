@@ -1023,6 +1023,27 @@ impl Instance {
         }
     }
 
+    /// Offscript: fill in the vmctx's copies of imported globals.
+    ///
+    /// # Safety
+    ///
+    /// The vmctx must have its imports, of this instance's module, and no Wasm
+    /// may be running that reads the copies.
+    unsafe fn copy_globals(&self) {
+        let module = self.env_module();
+        for index in (0..module.num_imported_globals).map(GlobalIndex::new) {
+            if module.copies_global(index) {
+                // SAFETY: the import's definition is an initialized `i32` that
+                // never changes, and the layout has room for each copy.
+                unsafe {
+                    let value = *self.imported_global(index).from.as_non_null().as_ref().as_u32();
+                    self.vmctx_plus_offset_raw::<u32>(self.offsets().own_globals().at(index))
+                        .write(value);
+                }
+            }
+        }
+    }
+
     fn type_ids_array(&self) -> NonNull<VmPtr<VMSharedTypeIndex>> {
         unsafe { self.vmctx_plus_offset_raw(self.offsets().ptr.vmctx().type_ids()) }
     }
@@ -1173,10 +1194,18 @@ impl Instance {
             .unwrap(),
         ));
 
-        let non_collecting = match wasm_key {
+        let facts = match wasm_key {
             FuncKey::DefinedWasmFunction(_, index) => {
                 let module = self.env_module();
-                u32::from(module.functions[module.func_index(index)].non_collecting)
+                let function = &module.functions[module.func_index(index)];
+                let mut facts = 0;
+                if function.non_collecting {
+                    facts |= wasmtime_environ::FUNCTION_NON_COLLECTING;
+                }
+                if function.direct_only {
+                    facts |= wasmtime_environ::FUNCTION_DIRECT_ONLY;
+                }
+                facts
             }
             _ => 0,
         };
@@ -1194,7 +1223,7 @@ impl Instance {
                 wasm_call,
                 vmctx,
                 type_index,
-                non_collecting,
+                facts,
             });
         }
 
@@ -1456,6 +1485,7 @@ impl Instance {
                     .as_ptr(),
                 imports.globals.len(),
             );
+            instance.copy_globals();
             debug_assert_eq!(imports.tags.len(), module.num_imported_tags);
             ptr::copy_nonoverlapping(
                 imports.tags.as_ptr(),

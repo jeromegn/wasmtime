@@ -330,6 +330,14 @@ pub fn translate_operator(
         Operator::Loop { blockty } => {
             let (params, results) = blocktype_params_results(validator, *blockty)?;
             let loop_body = block_with_params(builder, params.clone(), environ)?;
+            let latch = if environ.checks_loop_latches() {
+                let latch = builder.create_block();
+                let params = environ.stacks.block_param_vars[loop_body].clone();
+                environ.stacks.block_param_vars.insert(latch, params);
+                latch
+            } else {
+                loop_body
+            };
             let next = block_with_params(builder, results.clone(), environ)?;
             let preheader = builder.current_block();
             let loop_invariants = offscript_snapshot_loop_invariants(builder, environ);
@@ -348,7 +356,7 @@ pub fn translate_operator(
             }
             environ
                 .stacks
-                .push_loop(loop_body, next, params.len(), results.len());
+                .push_loop(loop_body, latch, next, params.len(), results.len());
             for (local_index, pre_val, non_null_at_entry) in loop_invariants {
                 environ.stacks.cast_facts.record_loop_invariant(
                     loop_body,
@@ -592,15 +600,13 @@ pub fn translate_operator(
             // since we truncate the stack back to the original height
             // below.
 
+            // If it is a loop we also have to seal the body loop block
+            if let ControlStackFrame::Loop { header, latch, .. } = frame {
+                finish_loop(environ, builder, header, latch);
+            }
+
             builder.switch_to_block(next_block);
             builder.seal_block(next_block);
-
-            // If it is a loop we also have to seal the body loop block
-            if let ControlStackFrame::Loop { header, .. } = frame {
-                builder.seal_block(header);
-                let blocks = builder.func.dfg.num_blocks();
-                environ.stacks.array_lengths.end_loop(header, blocks);
-            }
 
             frame.restore_catch_handlers(&mut environ.stacks.handlers, builder);
 
@@ -3868,10 +3874,8 @@ fn translate_unreachable_operator(
 
             let reachable_anyway = match frame {
                 // If it is a loop we also have to seal the body loop block
-                ControlStackFrame::Loop { header, .. } => {
-                    builder.seal_block(header);
-                    let blocks = builder.func.dfg.num_blocks();
-                    environ.stacks.array_lengths.end_loop(header, blocks);
+                ControlStackFrame::Loop { header, latch, .. } => {
+                    finish_loop(environ, builder, header, latch);
                     // And loops can't have branches to the end.
                     false
                 }
@@ -5076,6 +5080,31 @@ fn canonicalise_v128_values<'a>(
         tmp_canonicalised.push(value);
     }
     tmp_canonicalised.as_slice()
+}
+
+/// Seal the header of a loop, whose branches have all been translated.
+///
+/// Offscript: with `checks_loop_latches`, the branches back to the loop go
+/// through `latch`, which checks the epoch. A loop then checks once for each
+/// repetition, and one whose body runs once does not check at all.
+fn finish_loop(
+    environ: &mut FuncEnvironment<'_>,
+    builder: &mut FunctionBuilder,
+    header: ir::Block,
+    latch: ir::Block,
+) {
+    if latch != header {
+        builder.seal_block(latch);
+        builder.switch_to_block(latch);
+        // The parameters of the loop are variables, which the latch passes on.
+        if !builder.is_unreachable() {
+            environ.translate_loop_latch(builder);
+            builder.ins().jump(header, &[]);
+        }
+    }
+    builder.seal_block(header);
+    let blocks = builder.func.dfg.num_blocks();
+    environ.stacks.array_lengths.end_loop(header, blocks);
 }
 
 /// Recover the Wasm stack parameters of `block` and push them onto the operand

@@ -294,13 +294,19 @@ pub(crate) fn emit(
 
         Inst::MovFromPReg { src, dst } => {
             let src: Reg = (*src).into();
-            debug_assert!([regs::rsp(), regs::rbp(), regs::pinned_reg()].contains(&src));
+            debug_assert!(
+                [regs::rsp(), regs::rbp(), regs::pinned_reg()].contains(&src)
+                    || crate::isa::x64::abi::CONTEXT_HOMES.contains(&src)
+            );
             asm::inst::movq_mr::new(*dst, Gpr::unwrap_new(src)).emit(sink, info, state);
         }
 
         Inst::MovToPReg { src, dst } => {
             let dst: Reg = (*dst).into();
-            debug_assert!([regs::rsp(), regs::rbp(), regs::pinned_reg()].contains(&dst));
+            debug_assert!(
+                [regs::rsp(), regs::rbp(), regs::pinned_reg()].contains(&dst)
+                    || crate::isa::x64::abi::CONTEXT_HOMES.contains(&dst)
+            );
             let dst = WritableGpr::from_writable_reg(Writable::from_reg(dst)).unwrap();
             asm::inst::movq_mr::new(dst, *src).emit(sink, info, state);
         }

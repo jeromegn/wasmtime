@@ -202,18 +202,19 @@ fn checks(module: &Module, name: &str, args: &[i32]) -> Result<u64> {
     Ok(outcome.checks)
 }
 
-/// A copied loop keeps the check at its header, with a deadline and a counter
-/// that are loaded even though the copy's entry check is gone.
+/// A copied loop keeps the check before it repeats, although the copy's entry
+/// check is gone.
 #[test]
 fn inlined_loops_are_interrupted() -> Result<()> {
     let wat = module(
         100_000,
         r#"
-        (func $count (param $n i32)
+        ;; Exported functions check on entry.
+        (func $count (export "count") (param $n i32)
             (loop $next
                 (call $step)
                 (br_if $next (local.tee $n (i32.sub (local.get $n) (i32.const 1))))))
-        (func $spin (param $tick i32)
+        (func $spin (export "spin") (param $tick i32)
             (loop $next
                 (call $step)
                 (if (i32.eq (global.get $steps) (local.get $tick)) (then (call $tick)))
@@ -226,10 +227,10 @@ fn inlined_loops_are_interrupted() -> Result<()> {
         &["count", "spin"],
         &["finite", "forever"],
         |form, module| {
-            // The caller, the callee, and each iteration.
+            // The caller, the callee, and each repetition.
             assert_eq!(
                 checks(module, "finite", &[10])?,
-                form.checks(12, 1),
+                form.checks(11, 1),
                 "{form:?}"
             );
 
@@ -237,11 +238,11 @@ fn inlined_loops_are_interrupted() -> Result<()> {
             stopped.interrupted();
             assert_eq!(
                 stopped.steps,
-                if form == Form::Plain { 2 } else { 3 },
+                if form == Form::Plain { 3 } else { 4 },
                 "{form:?}"
             );
 
-            // The very next header sees a tick from inside the loop.
+            // The very next check sees a tick from inside the loop.
             let ticked = call(module, "forever", &[3], Epoch::Tick)?;
             ticked.interrupted();
             assert_eq!((ticked.steps, ticked.checks), (3, 1), "{form:?}");
@@ -380,7 +381,7 @@ fn inlined_try_table_callees_are_interrupted() -> Result<()> {
         ;; Called indirectly to keep the allocation out of `$work`, which
         ;; must stay small enough to inline. Bounded: no check.
         (func $raise (type $throws) (throw $e (i32.const 7)))
-        (func $work (param $n i32)
+        (func $work (export "work") (param $n i32)
             (loop $next
                 (call $step)
                 (br_if $next (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
@@ -396,7 +397,7 @@ fn inlined_try_table_callees_are_interrupted() -> Result<()> {
                     (local.tee $rounds (i32.sub (local.get $rounds) (i32.const 1)))))
             (local.get $sum))
 
-        (func $spin (param $tick i32)
+        (func $spin (export "spin") (param $tick i32)
             (loop $next
                 (call $step)
                 (if (i32.eq (global.get $steps) (local.get $tick)) (then (call $tick)))
@@ -413,8 +414,9 @@ fn inlined_try_table_callees_are_interrupted() -> Result<()> {
         |form, module| {
             let caught = call(module, "catch", &[5, 4], Epoch::Count)?;
             assert_eq!(caught.result?, [28], "{form:?}");
-            // The export, then per round its header, `$work` and 5 iterations.
-            assert_eq!(caught.checks, form.checks(1 + 4 * 7, 4), "{form:?}");
+            // The export, then per round `$work` and 4 repetitions, and 3
+            // times before the next round.
+            assert_eq!(caught.checks, form.checks(1 + 4 * 5 + 3, 4), "{form:?}");
 
             // In a later round, after exceptions were caught.
             let stopped = call(module, "catch", &[5, 1000], Epoch::StopAt(100))?;
@@ -438,7 +440,7 @@ fn inlined_bulk_operations_check_afterwards() -> Result<()> {
         100_000,
         r#"
         (type $a (array (mut i32)))
-        (global $array (ref $a) (array.new_default $a (i32.const 64)))
+        (global $array (ref $a) (array.new_default $a (i32.const 2048)))
         ;; Exported, so not bounded. 7 is no `memset` pattern: an inline loop.
         (func $fill (export "fill") (param i32)
             (array.fill $a (global.get $array) (i32.const 0) (i32.const 7) (local.get 0)))
@@ -451,12 +453,16 @@ fn inlined_bulk_operations_check_afterwards() -> Result<()> {
             (call $step))"#,
     );
     each_form(&wat, &["fill"], &["run"], |form, module| {
-        let filled = call(module, "run", &[64], Epoch::Count)?;
+        let filled = call(module, "run", &[2048], Epoch::Count)?;
         assert_eq!(filled.result?, [7], "{form:?}");
         // The export, `$fill`, and the check after filling.
         assert_eq!(filled.checks, form.checks(3, 1), "{form:?}");
+        // No check after an operation on fewer than 1024 elements.
+        let filled = call(module, "run", &[1023], Epoch::Count)?;
+        assert_eq!(filled.result?, [7], "{form:?}");
+        assert_eq!(filled.checks, form.checks(2, 1), "{form:?}");
 
-        let ticked = call(module, "tick_run", &[64], Epoch::Tick)?;
+        let ticked = call(module, "tick_run", &[2048], Epoch::Tick)?;
         ticked.interrupted();
         assert_eq!((ticked.steps, ticked.checks), (0, 1), "{form:?}");
         Ok(())

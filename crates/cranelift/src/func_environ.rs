@@ -237,19 +237,6 @@ pub struct FuncEnvironment<'module_environment> {
     /// in `*const VMStoreContext`
     fuel_var: cranelift_frontend::Variable,
 
-    /// A cached epoch deadline value, when performing epoch-based
-    /// interruption. Loaded from `VMStoreContext` and reloaded after
-    /// any yield.
-    epoch_deadline_var: cranelift_frontend::Variable,
-
-    /// A cached pointer to the per-Engine epoch counter, when
-    /// performing epoch-based interruption. Initialized in the
-    /// function prologue. We prefer to use a variable here rather
-    /// than reload on each check because it's better to let the
-    /// regalloc keep it in a register if able; if not, it can always
-    /// spill, and this isn't any worse than reloading each time.
-    epoch_ptr_var: cranelift_frontend::Variable,
-
     /// Offscript: the epoch check at function entry. A copy inlined into a
     /// function that has its own leaves it out
     /// (`FunctionParameters::entry_poll`).
@@ -259,8 +246,8 @@ pub struct FuncEnvironment<'module_environment> {
     /// entry block of functions compiled without optimization (which has no
     /// GVN to merge the reloads). Fuel saves and reloads around every call,
     /// epoch checks and GC heap accesses each reloaded it from the vmctx:
-    /// about half the CLIF of a call-dense GC unit with fuel. As with
-    /// `epoch_ptr_var`, keeping it is no worse than reloading it.
+    /// about half the CLIF of a call-dense GC unit with fuel. The register
+    /// allocator can spill it, which is no worse than reloading it.
     vmstore_context_ptr: Option<ir::Value>,
 
     fuel_consumed: i64,
@@ -376,8 +363,6 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
             offsets,
             tunables,
             fuel_var: Variable::reserved_value(),
-            epoch_deadline_var: Variable::reserved_value(),
-            epoch_ptr_var: Variable::reserved_value(),
             entry_poll: None,
             vmstore_context_ptr: None,
 
@@ -882,15 +867,6 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
     }
 
     fn epoch_function_entry(&mut self, builder: &mut FunctionBuilder<'_>) {
-        debug_assert!(self.epoch_deadline_var.is_reserved_value());
-        self.epoch_deadline_var = builder.declare_var(ir::types::I64);
-        // Let epoch_check_full load the current deadline and call def_var
-
-        debug_assert!(self.epoch_ptr_var.is_reserved_value());
-        self.epoch_ptr_var = builder.declare_var(self.pointer_type());
-        let epoch_ptr = self.epoch_ptr(builder);
-        builder.def_var(self.epoch_ptr_var, epoch_ptr);
-
         // We must check for an epoch change when entering a
         // function. Why? Why aren't checks at loops sufficient to
         // bound runtime to O(|static program size|)?
@@ -908,9 +884,10 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
         // sufficient. Then, combined with checks at every backedge
         // (loop) the longest runtime between checks is bounded by the
         // straightline length of any function body.
-        let continuation_block = builder.create_block();
-        let cur_epoch_value = self.epoch_load_current(builder);
-        let branch = self.epoch_check_full(builder, cur_epoch_value, continuation_block);
+        //
+        // Offscript: `bounded_entry_functions` finds functions that keep such
+        // a bound without the check.
+        let (current, branch) = self.epoch_check(builder);
         let dfg = &builder.func.dfg;
         let ir::InstructionData::Brif { arg: compare, .. } = dfg.insts[branch] else {
             unreachable!()
@@ -922,28 +899,10 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
         self.entry_poll = Some(EntryPoll {
             branch,
             operands: [
-                dfg.value_def(cur_epoch_value).unwrap_inst(),
+                dfg.value_def(current).unwrap_inst(),
                 dfg.value_def(compare).unwrap_inst(),
             ],
         });
-    }
-
-    /// Offscript: the entry of a function that omits its entry check
-    /// (`bounded_entry_function`). A bulk operation in it still checks after
-    /// its work, so define the epoch state that check reads: the counter's
-    /// address (a read-only load that is removed when unused) and a deadline
-    /// of zero, which sends the first check to the full check that loads the
-    /// real deadline.
-    fn epoch_bounded_function_entry(&mut self, builder: &mut FunctionBuilder<'_>) {
-        debug_assert!(self.epoch_deadline_var.is_reserved_value());
-        self.epoch_deadline_var = builder.declare_var(ir::types::I64);
-        let zero = builder.ins().iconst(ir::types::I64, 0);
-        builder.def_var(self.epoch_deadline_var, zero);
-
-        debug_assert!(self.epoch_ptr_var.is_reserved_value());
-        self.epoch_ptr_var = builder.declare_var(self.pointer_type());
-        let epoch_ptr = self.epoch_ptr(builder);
-        builder.def_var(self.epoch_ptr_var, epoch_ptr);
     }
 
     fn hook_malloc_exit(&mut self, builder: &mut FunctionBuilder, retvals: &[ir::Value]) {
@@ -985,90 +944,53 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
         builder.ins().call(check_free, &[vmctx, ptr]);
     }
 
-    fn epoch_ptr(&mut self, builder: &mut FunctionBuilder<'_>) -> ir::Value {
+    /// Call the host if the epoch counter has reached the deadline. Returns the
+    /// counter's value and the branch on it.
+    ///
+    /// Offscript: both are read from memory each time. The two pointers are
+    /// read-only, so optimization shares them and moves them out of loops, and
+    /// the deadline is a memory operand of the comparison. Nothing else has to
+    /// stay in a register or a stack slot between checks.
+    fn epoch_check(&mut self, builder: &mut FunctionBuilder<'_>) -> (ir::Value, ir::Inst) {
         let vmctx = self.vmctx_val(&mut builder.cursor());
-        self.alias_regions
+        let counter = self
+            .alias_regions
             .vmctx()
             .epoch_ptr()
-            .load(&mut builder.cursor(), vmctx)
-    }
-
-    fn epoch_load_current(&mut self, builder: &mut FunctionBuilder<'_>) -> ir::Value {
-        let addr = builder.use_var(self.epoch_ptr_var);
-        self.alias_regions
+            .load(&mut builder.cursor(), vmctx);
+        let store = self.get_vmstore_context_ptr(builder);
+        let current = self
+            .alias_regions
             .vmctx()
             .epoch_counter()
-            .load(&mut builder.cursor(), addr)
-    }
-
-    fn epoch_check(&mut self, builder: &mut FunctionBuilder<'_>) {
-        let continuation_block = builder.create_block();
-
-        // Load new epoch and check against the cached deadline.
-        let cur_epoch_value = self.epoch_load_current(builder);
-        self.epoch_check_cached(builder, cur_epoch_value, continuation_block);
-
-        // At this point we've noticed that the epoch has exceeded our
-        // cached deadline. However the real deadline may have been
-        // updated (within another yield) during some function that we
-        // called in the meantime, so reload the cache and check again.
-        self.epoch_check_full(builder, cur_epoch_value, continuation_block);
-    }
-
-    fn epoch_check_cached(
-        &mut self,
-        builder: &mut FunctionBuilder,
-        cur_epoch_value: ir::Value,
-        continuation_block: ir::Block,
-    ) -> ir::Inst {
-        let new_epoch_block = builder.create_block();
-        builder.set_cold_block(new_epoch_block);
-
-        let epoch_deadline = builder.use_var(self.epoch_deadline_var);
-        let cmp = builder.ins().icmp(
-            IntCC::UnsignedGreaterThanOrEqual,
-            cur_epoch_value,
-            epoch_deadline,
-        );
-        let branch = builder
-            .ins()
-            .brif(cmp, new_epoch_block, &[], continuation_block, &[]);
-        builder.seal_block(new_epoch_block);
-
-        builder.switch_to_block(new_epoch_block);
-        branch
-    }
-
-    fn epoch_check_full(
-        &mut self,
-        builder: &mut FunctionBuilder,
-        cur_epoch_value: ir::Value,
-        continuation_block: ir::Block,
-    ) -> ir::Inst {
-        // We keep the deadline cached in a register to speed the checks
-        // in the common case (between epoch ticks) but we want to do a
-        // precise check here by reloading the cache first.
-        let vmstore_ctx = self.get_vmstore_context_ptr(builder);
+            .load(&mut builder.cursor(), counter);
         let deadline = self
             .alias_regions
             .vm_store_context()
             .epoch_deadline()
-            .load(&mut builder.cursor(), vmstore_ctx);
-        builder.def_var(self.epoch_deadline_var, deadline);
-        let branch = self.epoch_check_cached(builder, cur_epoch_value, continuation_block);
+            .load(&mut builder.cursor(), store);
 
+        let new_epoch_block = builder.create_block();
+        builder.set_cold_block(new_epoch_block);
+        let continuation_block = builder.create_block();
+        let passed = builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, current, deadline);
+        let branch = builder
+            .ins()
+            .brif(passed, new_epoch_block, &[], continuation_block, &[]);
+        builder.seal_block(new_epoch_block);
+
+        // Returns the new deadline, which the next check reads from the store.
+        builder.switch_to_block(new_epoch_block);
         let new_epoch = self.builtin_functions.new_epoch(builder.func);
         let vmctx = self.vmctx_val(&mut builder.cursor());
-        // new_epoch() returns the new deadline, so we don't have to
-        // reload it.
-        let call = builder.ins().call(new_epoch, &[vmctx]);
-        let new_deadline = *builder.func.dfg.inst_results(call).first().unwrap();
-        builder.def_var(self.epoch_deadline_var, new_deadline);
+        builder.ins().call(new_epoch, &[vmctx]);
         builder.ins().jump(continuation_block, &[]);
         builder.seal_block(continuation_block);
 
         builder.switch_to_block(continuation_block);
-        branch
+        (current, branch)
     }
 
     /// Get the Memory for the given index.
@@ -4358,6 +4280,15 @@ impl FuncEnvironment<'_> {
                     Ok(builder.ins().vconst(ir::types::I8X16, handle))
                 }
             },
+            // Offscript: from the instance's own copy.
+            None if self.module.copies_global(global_index) => {
+                let vmctx = self.vmctx_val(&mut builder.cursor());
+                Ok(self
+                    .alias_regions
+                    .vmctx()
+                    .own_globals(global_index)
+                    .load(&mut builder.cursor(), vmctx))
+            }
             None => {
                 let global_ty = self.module.globals[global_index];
                 let wasm_ty = global_ty.wasm_ty;
@@ -6637,6 +6568,34 @@ impl FuncEnvironment<'_> {
         // the same thing.
         self.translate_loop_header(builder);
 
+        // Offscript: an operation on few units counts as one operator.
+        if self.tunables.epoch_interruption {
+            match units {
+                DeferredBulkUnits::Const(units) => {
+                    if units >= MIN_CHECKED_BULK_UNITS {
+                        self.epoch_check(builder);
+                    }
+                }
+                DeferredBulkUnits::Runtime(units) => {
+                    let many = builder.ins().icmp_imm_u(
+                        IntCC::UnsignedGreaterThanOrEqual,
+                        units,
+                        MIN_CHECKED_BULK_UNITS,
+                    );
+                    let check = builder.create_block();
+                    let next = builder.create_block();
+                    builder.set_cold_block(check);
+                    builder.ins().brif(many, check, &[], next, &[]);
+                    builder.seal_block(check);
+                    builder.switch_to_block(check);
+                    self.epoch_check(builder);
+                    builder.ins().jump(next, &[]);
+                    builder.seal_block(next);
+                    builder.switch_to_block(next);
+                }
+            }
+        }
+
         Ok(())
     }
 
@@ -6646,12 +6605,17 @@ impl FuncEnvironment<'_> {
         if self.tunables.consume_fuel {
             self.fuel_check(builder);
         }
+    }
 
-        // If we are performing epoch-based interruption, check to see
-        // if the epoch counter has changed.
-        if self.tunables.epoch_interruption {
-            self.epoch_check(builder);
-        }
+    /// Offscript: whether branches back to a loop go through a block of their
+    /// own (`translate_loop_latch`).
+    pub fn checks_loop_latches(&self) -> bool {
+        self.tunables.epoch_interruption
+    }
+
+    /// Check for epoch-based interruption before a loop repeats.
+    pub fn translate_loop_latch(&mut self, builder: &mut FunctionBuilder) {
+        self.epoch_check(builder);
     }
 
     pub fn before_translate_operator(
@@ -6728,9 +6692,7 @@ impl FuncEnvironment<'_> {
         // nor effects that invoke host code. Omitting their entry check makes
         // the proof hold with epochs too. All unbounded paths retain checks.
         if self.tunables.epoch_interruption && !self.non_collecting_function {
-            if self.bounded_entry_function {
-                self.epoch_bounded_function_entry(builder);
-            } else {
+            if !self.bounded_entry_function {
                 self.epoch_function_entry(builder);
             }
         }
@@ -7934,6 +7896,11 @@ struct DeferredBulkOp {
     /// The per-unit fuel cost.
     cost_per_unit: u8,
 }
+
+/// Offscript: the fewest units of a bulk operation that is followed by an epoch
+/// check. An operation on less takes a fraction of a microsecond, so
+/// `bounded_entry_functions` can count it as one operator.
+const MIN_CHECKED_BULK_UNITS: i64 = 1024;
 
 enum DeferredBulkUnits {
     /// A statically-known unit count, already clamped to `i64`.

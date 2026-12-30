@@ -272,7 +272,7 @@ impl Global {
                 Val::V128(i) => definition.set_u128((*i).into()),
                 Val::FuncRef(f) => {
                     *definition.as_func_ref_mut() =
-                        f.map_or(ptr::null_mut(), |f| f.vm_func_ref(&store).as_ptr().cast());
+                        f.map_or(ptr::null_mut(), |f| f.vm_reference(&store).as_ptr().cast());
                 }
                 Val::ExternRef(e) => {
                     let new = match e {

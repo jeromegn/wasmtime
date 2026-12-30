@@ -7,7 +7,7 @@ use cranelift_codegen::{
     isa::unwind::CfaUnwindInfo, isa::unwind::UnwindInfo,
 };
 use wasmtime_environ::{
-    FilePos, FrameStateSlotBuilder, InstructionAddressMap, ModulePC, PrimaryMap, TrapInformation,
+    FilePos, FrameStateSlotBuilder, FunctionCount, InstructionAddressMap, ModulePC, PrimaryMap, TrapInformation,
     Tunables,
 };
 
@@ -213,13 +213,23 @@ impl CompiledFunction {
             .map(|r| mach_reloc_to_reloc(r, &self.name_map))
     }
 
-    /// Offscript: the relocations in blocks that ran and how often each did,
-    /// for a block profile that asks for them.
-    pub fn weighted_relocations(&self) -> impl Iterator<Item = (Relocation, u64)> + '_ {
+    /// Offscript: the relocations in blocks that ran, how often each did, and
+    /// whether it is the target of a tail call, for a block profile that asks
+    /// for them.
+    pub fn weighted_relocations(&self) -> impl Iterator<Item = (Relocation, u64, bool)> + '_ {
         self.buffer
             .reloc_weights()
-            .filter(|(r, _)| !is_block_counter(r))
-            .map(|(r, weight)| (mach_reloc_to_reloc(r, &self.name_map), weight))
+            .filter(|(r, ..)| !is_block_counter(r))
+            .map(|(r, weight, tail)| (mach_reloc_to_reloc(r, &self.name_map), weight, tail))
+    }
+
+    /// Offscript: how often the function ran, for a block profile that asks
+    /// for it, and the size of its prologue.
+    pub fn counts(&self) -> FunctionCount {
+        FunctionCount {
+            runs: self.buffer.runs,
+            prologue: self.buffer.prologue,
+        }
     }
 
     /// Returns an iterator to the function's relocation information.

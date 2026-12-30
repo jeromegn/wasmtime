@@ -25,12 +25,11 @@ pub fn compile<B: LowerBackend + TargetIsa>(
     // Compute lowered block order.
     let mut block_order = BlockLoweringOrder::new(f, domtree, ctrl_plane);
     // Offscript: with a profile that guides code generation, what is cold.
-    let block_weights = f
-        .params
-        .block_profile
-        .as_ref()
-        .filter(|profile| profile.guides_codegen())
-        .and_then(|profile| block_order.apply_profile(profile));
+    if let Some(profile) = f.params.block_profile.as_ref()
+        && profile.guides_codegen()
+    {
+        block_order.apply_profile(profile);
+    }
 
     // Build the lowering context.
     let lower =
@@ -95,7 +94,7 @@ pub fn compile<B: LowerBackend + TargetIsa>(
                 vcode.abi.machine_env(),
                 saved,
                 vcode.abi.has_stackslots(),
-                block_weights.as_deref(),
+                vcode.block_weights(),
                 regalloc_ctx,
                 &options,
             );

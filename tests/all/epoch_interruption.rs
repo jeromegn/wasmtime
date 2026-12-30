@@ -153,10 +153,9 @@ async fn epoch_yield_immediate(config: &mut Config) -> Result<()> {
 
 #[wasmtime_test]
 async fn epoch_yield_only_once(config: &mut Config) -> Result<()> {
-    // We should yield from the subfunction, and then when we return
-    // to the outer function and hit another loop header, we should
-    // not yield again (the double-check block will reload the correct
-    // epoch).
+    // We should yield once after the subfunction bumped the epoch, and then
+    // not again each time the loop in the outer function repeats (the check
+    // loads the new deadline). Offscript: a loop only checks when it repeats.
     assert_eq!(
         Some((1, 0)),
         run_and_count_yields_or_trap(
@@ -169,7 +168,7 @@ async fn epoch_yield_only_once(config: &mut Config) -> Result<()> {
                   (call $subfunc)
                   (local.set $i (i32.const 0))
                   (loop $l
-                    (br_if $l (i32.eq (i32.const 10)
+                    (br_if $l (i32.ne (i32.const 10)
                                       (local.tee $i (i32.add (i32.const 1) (local.get $i)))))))
                 (func $subfunc
                   (call $bump)))

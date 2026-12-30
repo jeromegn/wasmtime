@@ -1005,17 +1005,22 @@ impl ABIMachineSpec for X64ABIMachineSpec {
         regs
     }
 
-    fn context_home_reg(flags: &settings::Flags, call_conv: isa::CallConv) -> Option<RealReg> {
-        (call_conv == isa::CallConv::Tail && !flags.enable_pinned_reg())
-            .then(|| regs::pinned_reg().to_real_reg().unwrap())
+    fn context_home_regs(flags: &settings::Flags, call_conv: isa::CallConv) -> &'static [Reg] {
+        if call_conv == isa::CallConv::Tail && !flags.enable_pinned_reg() {
+            &CONTEXT_HOMES
+        } else {
+            &[]
+        }
     }
 
-    fn get_context_home_machine_env(
-        _flags: &settings::Flags,
-        _call_conv: isa::CallConv,
-    ) -> &MachineEnv {
-        static MACHINE_ENV: MachineEnv = create_reg_env_systemv(true);
-        &MACHINE_ENV
+    fn get_context_home_machine_env(count: usize) -> &'static MachineEnv {
+        static MACHINE_ENVS: [MachineEnv; CONTEXT_HOMES.len()] = [
+            create_reg_env_without_homes(1),
+            create_reg_env_without_homes(2),
+            create_reg_env_without_homes(3),
+            create_reg_env_without_homes(4),
+        ];
+        &MACHINE_ENVS[count - 1]
     }
 
     fn gen_context_home_move(to: Writable<Reg>, from: Reg) -> Inst {
@@ -1031,6 +1036,10 @@ impl ABIMachineSpec for X64ABIMachineSpec {
                 dst: to.map(Gpr::unwrap_new),
             }
         }
+    }
+
+    fn gen_context_home_load(to: Writable<Reg>, base: Reg, offset: i32, ty: Type) -> Inst {
+        Inst::load(ty, Amode::imm_reg(offset, base), to, ExtKind::ZeroExtend)
     }
 
     fn get_regs_clobbered_by_call(
@@ -1442,6 +1451,26 @@ const fn all_clobbers() -> PRegSet {
         .with(regs::fpr_preg(XMM13))
         .with(regs::fpr_preg(XMM14))
         .with(regs::fpr_preg(XMM15))
+}
+
+/// Offscript: `ABIMachineSpec::context_home_regs`. `r14` comes before the
+/// others because an address based on it is the shortest.
+pub(crate) const CONTEXT_HOMES: [Reg; 4] = [regs::r15(), regs::r14(), regs::r13(), regs::r12()];
+
+const fn create_reg_env_without_homes(count: usize) -> MachineEnv {
+    let mut env = create_reg_env_systemv(true);
+    let mut left = PRegSet::empty().with(gpr_preg(regs::rbx()));
+    let mut index = CONTEXT_HOMES.len();
+    while index > count {
+        index -= 1;
+        left = left.with(gpr_preg(CONTEXT_HOMES[index]));
+    }
+    env.non_preferred_regs_by_class[0] = left;
+    env
+}
+
+const fn gpr_preg(r: Reg) -> PReg {
+    r.to_real_reg().unwrap().preg()
 }
 
 const fn create_reg_env_systemv(enable_pinned_reg: bool) -> MachineEnv {
