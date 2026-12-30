@@ -255,6 +255,12 @@ pub struct Module {
     /// an `func_ref` index (and is the maximum func_ref index).
     pub num_escaped_funcs: usize,
 
+    /// Offscript: how many shared type indices each instance has a copy of in
+    /// its `VMContext`, by `ModuleInternedTypeIndex`. Then a cast compares a
+    /// type with memory at a constant offset, instead of keeping a pointer to
+    /// the module's array in a register. Only modules with GC types have them.
+    pub num_type_ids: u32,
+
     /// Types of functions, imported and local.
     pub functions: TryPrimaryMap<FuncIndex, FunctionType>,
 
@@ -323,6 +329,7 @@ impl Module {
             needs_gc_heap: Default::default(),
             unikernel_fixed_linear_memory: Default::default(),
             num_escaped_funcs: Default::default(),
+            num_type_ids: Default::default(),
             functions: Default::default(),
             tables: Default::default(),
             memories: Default::default(),
@@ -671,6 +678,7 @@ impl TypeTrace for Module {
             num_imported_globals: _,
             num_imported_tags: _,
             num_escaped_funcs: _,
+            num_type_ids: _,
             needs_gc_heap: _,
             unikernel_fixed_linear_memory: _,
             functions,
@@ -724,6 +732,7 @@ impl TypeTrace for Module {
             num_imported_globals: _,
             num_imported_tags: _,
             num_escaped_funcs: _,
+            num_type_ids: _,
             needs_gc_heap: _,
             unikernel_fixed_linear_memory: _,
             functions,

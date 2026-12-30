@@ -482,6 +482,8 @@ pub struct VMOffsets<P> {
     pub num_escaped_funcs: u32,
     /// The number of runtime data segments in the module.
     pub num_runtime_data: u32,
+    /// The number of shared type indices that each instance has a copy of.
+    pub num_type_ids: u32,
     /// Whether or not the module has a start function.
     pub has_startup_func: bool,
 
@@ -500,6 +502,7 @@ pub struct VMOffsets<P> {
     startup_func_ref: u32,
     runtime_data_bases: u32,
     runtime_data_lengths: u32,
+    own_type_ids: u32,
     size: u32,
 }
 
@@ -658,6 +661,8 @@ pub struct VMOffsetsFields<P> {
     pub num_escaped_funcs: u32,
     /// The number of runtime data segments in the module.
     pub num_runtime_data: u32,
+    /// The number of shared type indices that each instance has a copy of.
+    pub num_type_ids: u32,
     /// Whether or not the module has a start function.
     pub has_startup_func: bool,
 }
@@ -687,6 +692,7 @@ impl<P: PtrSize> VMOffsets<P> {
             num_defined_tags: cast_to_u32(module.tags.len() - module.num_imported_tags),
             num_escaped_funcs: cast_to_u32(module.num_escaped_funcs),
             num_runtime_data: cast_to_u32(module.runtime_data.len()),
+            num_type_ids: module.num_type_ids,
             has_startup_func: !module.startup.is_none(),
         })
     }
@@ -720,6 +726,7 @@ impl<P: PtrSize> VMOffsets<P> {
                     num_owned_memories: _,
                     num_escaped_funcs: _,
                     num_runtime_data: _,
+                    num_type_ids: _,
                     has_startup_func: _,
 
                     // used as the initial size below
@@ -749,6 +756,7 @@ impl<P: PtrSize> VMOffsets<P> {
         }
 
         calculate_sizes! {
+            own_type_ids: "own type indices",
             runtime_data_lengths: "runtime data lengths",
             runtime_data_bases: "runtime data base pointers",
             startup_func_ref: "startup funcref",
@@ -792,6 +800,7 @@ impl<P: PtrSize> From<VMOffsetsFields<P>> for VMOffsets<P> {
             num_defined_tags: fields.num_defined_tags,
             num_escaped_funcs: fields.num_escaped_funcs,
             num_runtime_data: fields.num_runtime_data,
+            num_type_ids: fields.num_type_ids,
             has_startup_func: fields.has_startup_func,
             imported_memories: 0,
             memories: 0,
@@ -807,6 +816,7 @@ impl<P: PtrSize> From<VMOffsetsFields<P>> for VMOffsets<P> {
             startup_func_ref: 0,
             runtime_data_bases: 0,
             runtime_data_lengths: 0,
+            own_type_ids: 0,
             size: 0,
         };
         ret.compute_field_offsets();
@@ -930,6 +940,7 @@ mod tests {
                     num_defined_tags,
                     num_escaped_funcs: 1,
                     num_runtime_data: 1,
+                    num_type_ids: 1,
                     has_startup_func: true,
                 });
                 let ptr = u32::from(ptr);

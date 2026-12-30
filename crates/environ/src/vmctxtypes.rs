@@ -255,6 +255,13 @@ macro_rules! for_each_vmctx_type {
                     array {
                         runtime_data_lengths[num_runtime_data; RuntimeDataIndex]: u32
                     }
+
+                    // Offscript: a copy of the start of the `type_ids` array.
+                    array {
+                        #[readonly]
+                        #[can_move]
+                        own_type_ids[num_type_ids; ModuleInternedTypeIndex]: u32
+                    }
                 }
             }
 

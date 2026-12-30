@@ -609,6 +609,17 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
                     // Advance `type_index` to the start of the next rec group.
                     type_index += u32::try_from(len).unwrap();
                 }
+
+                // Offscript: an instance's copy of its type indices is only
+                // worth its memory to casts, and up to a size. The types of
+                // a component's modules are interned together.
+                const MAX_TYPE_IDS: usize = 4096;
+                let interned = self.types.wasm_types().count();
+                if interned <= MAX_TYPE_IDS
+                    && self.types.wasm_types().any(|(_, ty)| ty.is_struct() || ty.is_array())
+                {
+                    self.result.module.num_type_ids = u32::try_from(interned).unwrap();
+                }
             }
 
             Payload::ImportSection(imports) => {

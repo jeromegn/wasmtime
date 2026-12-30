@@ -1355,6 +1355,14 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
         interned_ty: ModuleInternedTypeIndex,
     ) -> ir::Value {
         let vmctx = self.vmctx_val(pos);
+        // Offscript: from the instance's own copy, if it has one.
+        if interned_ty.as_u32() < self.offsets.num_type_ids {
+            return self
+                .alias_regions
+                .vmctx()
+                .own_type_ids(interned_ty)
+                .load(pos, vmctx);
+        }
         // Load the base pointer of the array of `VMSharedTypeIndex`es.
         let shared_indices = self.alias_regions.vmctx().type_ids().load(pos, vmctx);
 

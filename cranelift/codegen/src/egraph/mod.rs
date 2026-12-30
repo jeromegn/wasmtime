@@ -256,6 +256,9 @@ where
             };
 
             self.available_block[result] = self.get_available_block(inst);
+            if self.is_context_word(inst) {
+                self.remat_values.insert(result);
+            }
             let opt_value = self.optimize_pure_enode(inst);
             log::trace!("optimizing inst {inst} orig result {result} gave {opt_value}");
 
@@ -292,6 +295,25 @@ where
             self.value_to_opt_value[result] = opt_value;
             opt_value
         }
+    }
+
+    /// Offscript: whether `inst` loads an i32 constant field of the VM
+    /// context. An instruction can use it from memory at no cost there, so it
+    /// should not occupy a register from one block to the next.
+    fn is_context_word(&self, inst: Inst) -> bool {
+        let InstructionData::Load {
+            opcode: crate::ir::Opcode::Load,
+            arg,
+            ..
+        } = self.func.dfg.insts[inst]
+        else {
+            return false;
+        };
+        self.func.dfg.value_type(self.func.dfg.first_result(inst)) == crate::ir::types::I32
+            && self
+                .func
+                .special_param(crate::ir::ArgumentPurpose::VMContext)
+                .is_some_and(|vmctx| self.func.dfg.resolve_aliases(arg) == vmctx)
     }
 
     /// Find the block where a pure instruction first becomes available,

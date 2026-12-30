@@ -521,6 +521,7 @@ impl Instance {
         unsafe {
             let types = NonNull::from(self.runtime_info.type_ids());
             self.type_ids_array().write(types.cast().into());
+            self.copy_type_ids();
         }
         // Data segments point into the old module's image. Keep the lengths:
         // `data.drop` stores a zero there. A null base is a segment that
@@ -1006,6 +1007,22 @@ impl Instance {
         Layout::from_size_align(size, align).unwrap()
     }
 
+    /// Offscript: fill in the vmctx's own copy of the shared type indices.
+    ///
+    /// # Safety
+    ///
+    /// The vmctx must be allocated for this instance's module, and no Wasm may
+    /// be running that reads the copy.
+    unsafe fn copy_type_ids(&self) {
+        let types = self.runtime_info.type_ids();
+        let count = usize::try_from(self.offsets().num_type_ids).unwrap();
+        // SAFETY: the layout has room for `count` of them.
+        unsafe {
+            self.vmctx_plus_offset_raw::<VMSharedTypeIndex>(self.offsets().own_type_ids().begin())
+                .copy_from_nonoverlapping(NonNull::from(&types[..count]).cast(), count);
+        }
+    }
+
     fn type_ids_array(&self) -> NonNull<VmPtr<VMSharedTypeIndex>> {
         unsafe { self.vmctx_plus_offset_raw(self.offsets().ptr.vmctx().type_ids()) }
     }
@@ -1384,6 +1401,7 @@ impl Instance {
         unsafe {
             let types = NonNull::from(instance.runtime_info.type_ids());
             instance.type_ids_array().write(types.cast().into());
+            instance.copy_type_ids();
         }
 
         // Initialize the built-in functions

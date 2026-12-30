@@ -71,7 +71,7 @@ impl HotCalls {
             same
         });
         let total: u128 = calls.iter().map(|call| u128::from(call.2)).sum();
-        let worth = std::env::var("OFFSCRIPT_HOT_INLINE").ok().and_then(|v| v.parse().ok()).unwrap_or(400_000u128);
+        let worth = std::env::var("OFFSCRIPT_HOT_INLINE").ok().and_then(|v| v.parse().ok()).unwrap_or(2_000_000u128);
         let mut hot = HotCalls::default();
         for (caller, callee, count) in calls {
             let size = (u128::from(count) * worth / total.max(1)).min(Self::LARGEST_CALLEE.into()) as u32;
