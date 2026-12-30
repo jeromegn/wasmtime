@@ -596,6 +596,21 @@ pub trait InliningCompiler: Sync + Send {
         false
     }
 
+    /// Offscript: the direct calls in blocks that ran and how often each did,
+    /// from code whose `BlockProfiles::calls` asks for them.
+    fn visit_weighted_calls(&self, _body: &CompiledFunctionBody, _visit: &mut dyn FnMut(FuncKey, u64)) {}
+
+    /// Offscript: like `inline`, for calls chosen by a profile after the
+    /// ordinary choices have been made. It also offers the calls that came
+    /// with callees inlined earlier.
+    fn inline_hot<'a>(
+        &self,
+        func: &mut CompiledFunctionBody,
+        get_callee: &'a mut dyn FnMut(FuncKey) -> Option<&'a CompiledFunctionBody>,
+    ) -> Result<()> {
+        self.inline(func, get_callee)
+    }
+
     /// The validated body can no longer be reached by the host or guest.
     /// A backend can emit a stub to preserve the function and symbol indices.
     fn omit_unused_body(&self, _body: &mut CompiledFunctionBody) {}

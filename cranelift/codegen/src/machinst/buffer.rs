@@ -525,6 +525,10 @@ pub struct MachBufferFinalized {
     /// be stored.
     #[cfg_attr(feature = "enable-serde", serde(skip))]
     pub(crate) executed_relocs: Vec<Range<u32>>,
+    /// Offscript: how often the block around each range of relocations ran.
+    /// Empty unless a profile asked for them, like `executed_relocs`.
+    #[cfg_attr(feature = "enable-serde", serde(skip))]
+    pub(crate) reloc_weights: Vec<(Range<u32>, u64)>,
     /// The raw data and finalization-invariant metadata attached to it.
     pub(crate) inner: Box<MachBufferInner>,
     /// The means by which to NOP out patchable call sites.
@@ -1934,6 +1938,7 @@ impl<I: VCodeInst> MachBuffer<I> {
             inner: self.inner,
             nop_units: I::gen_nop_units(),
             executed_relocs: Vec::new(),
+            reloc_weights: Vec::new(),
             #[cfg(feature = "incremental-cache")]
             emission: None,
         }
@@ -2251,6 +2256,16 @@ impl MachBufferFinalized {
         self.executed_relocs
             .iter()
             .flat_map(move |range| &self.relocs[range.start as usize..range.end as usize])
+    }
+
+    /// Offscript: the relocations in blocks that ran and how often each did,
+    /// if `BlockProfile::with_call_weights` asked for them.
+    pub fn reloc_weights(&self) -> impl Iterator<Item = (&MachReloc, u64)> {
+        self.reloc_weights.iter().flat_map(move |(range, weight)| {
+            self.relocs[range.start as usize..range.end as usize]
+                .iter()
+                .map(move |reloc| (reloc, *weight))
+        })
     }
 
     /// Get the list of trap records for this code.

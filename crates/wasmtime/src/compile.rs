@@ -32,7 +32,7 @@ use wasmtime_environ::{
     CompiledModuleInfo, Compiler, DefinedFuncIndex, EntityIndex, FilePos, FinishedObject, FuncIndex,
     FuncKey, FunctionBodyData, Inlining, InliningCompiler, ModuleEnvironment, ModuleTranslation,
     ModuleTypes, ModuleTypesBuilder, ObjectKind, PrimaryMap, StaticModuleIndex, Tunables,
-    graphs::{EntityGraph, Graph as _},
+    graphs::{EntityGraph, Graph, StronglyConnectedComponents},
 };
 #[cfg(feature = "component-model")]
 use wasmtime_environ::{WasmChecksum, component::Translator};
@@ -1306,7 +1306,10 @@ the use case.
         };
         let mut raw_outputs = if let Some(inlining_compiler) = compiler.inlining_compiler() {
             if code_limit.is_none() && engine.tunables().inlining != Inlining::No && !quick {
-                self.compile_with_inlining(engine, compiler, inlining_compiler, types)?
+                let outputs =
+                    self.compile_with_inlining(engine, compiler, inlining_compiler, types)?;
+                collect_calls(&outputs, inlining_compiler);
+                outputs
             } else {
                 // Inlining compiler but inlining is disabled: compile each
                 // input and immediately finish its output in parallel, skipping
@@ -1568,7 +1571,13 @@ the use case.
             let key = outputs[*f].as_ref().unwrap().key;
             is_inlining_function(key)
         });
-        let strata = stratify::Strata::<OutputIndex>::new(&inline_graph);
+        let acyclic = cut_rare_cycles(&outputs, &key_to_output, &inline_graph)?;
+        let strata = match &acyclic {
+            Some(graph) => stratify::Strata::<OutputIndex>::new(&graph.filter_nodes(|f| {
+                is_inlining_function(outputs[*f].as_ref().unwrap().key)
+            })),
+            None => stratify::Strata::<OutputIndex>::new(&inline_graph),
+        };
         let mut layer_outputs = vec![];
         let mut taken = vec![];
         for layer in strata.layers() {
@@ -1723,10 +1732,46 @@ the use case.
                         }
                     })?;
 
+                    // Offscript: then the calls that a profile found frequent.
+                    // Their callees can be larger, and so can their callers.
+                    let mut ceiling = INLINING_CALLEE_CEILING;
+                    if let FuncKey::DefinedWasmFunction(module, def) = caller_key
+                        && let Some(hot) = output
+                            .translation
+                            .and_then(|t| t.block_profiles.as_ref())
+                            .map(|profiles| &profiles.hot_calls)
+                    {
+                        ceiling = ceiling.max(hot.callee_limit(def));
+                        if hot.has_caller(def) {
+                            let mut caller_size = inlining_compiler.size(&output.function);
+                            inlining_compiler.inline_hot(&mut output.function, &mut |callee_key| {
+                                let limit = match callee_key {
+                                    FuncKey::DefinedWasmFunction(m, callee) if m == module => {
+                                        hot.limit(def, callee)?
+                                    }
+                                    _ => return None,
+                                };
+                                let index = key_to_output[&callee_key];
+                                if finished[index] || dropped[index] {
+                                    return None;
+                                }
+                                let callee = &outputs[index].as_ref()?.function;
+                                let size = inlining_compiler.size(callee);
+                                if size > limit
+                                    || caller_size.saturating_add(size) > HOT_INLINING_CALLER_CEILING
+                                {
+                                    return None;
+                                }
+                                caller_size += size;
+                                Some(callee)
+                            })?;
+                        }
+                    }
+
                     // Offscript: no later caller can inline a function
                     // larger than the callee ceiling, so finish it now
                     // rather than keeping its IR to the end.
-                    if inlining_compiler.size(&output.function) > INLINING_CALLEE_CEILING {
+                    if inlining_compiler.size(&output.function) > ceiling {
                         inlining_compiler.finish_compiling(
                             &mut output.function,
                             output.func_body.take(),
@@ -2024,6 +2069,98 @@ const INLINING_SMALL_CALLEE_CALLER_CEILING: u32 = 32_768;
 /// Otherwise an inner loop can exhaust the budget before we reach trivial
 /// entry/exit helpers. Bound the extra growth to one eighth of the ceiling.
 const INLINING_SMALL_CALLEE_HEADROOM: u32 = INLINING_SMALL_CALLEE_CALLER_CEILING / 8;
+
+/// Offscript: the largest function that inlining the calls a profile found
+/// frequent may make, in CLIF values.
+const HOT_INLINING_CALLER_CEILING: u32 = 12_000;
+
+/// Offscript: functions that can all reach each other are in one layer, where
+/// none is inlined into another. In a large runtime that is most of the
+/// frequent ones, because of a few rare paths. When a profile gives the
+/// frequent calls (`HotCalls`), leave out the others inside such a group, and
+/// then the least frequent ones that would still close a cycle.
+fn cut_rare_cycles<G>(
+    outputs: &PrimaryMap<OutputIndex, Option<CompileOutput<'_>>>,
+    key_to_output: &HashMap<FuncKey, OutputIndex>,
+    graph: &G,
+) -> Result<Option<EntityGraph<OutputIndex>>>
+where
+    G: Graph<OutputIndex>,
+{
+    let Some((module, hot)) = outputs.values().flatten().find_map(|output| {
+        let translation = output.translation?;
+        let hot = &translation.block_profiles.as_ref()?.hot_calls;
+        (!hot.is_empty()).then(|| (translation.module_index(), hot))
+    }) else {
+        return Ok(None);
+    };
+    let components = StronglyConnectedComponents::<OutputIndex>::new(graph);
+    let mut group = HashMap::new();
+    for (component, functions) in components.iter() {
+        for &function in functions {
+            group.insert(function, component);
+        }
+    }
+    let same_group = |a: OutputIndex, b: OutputIndex| {
+        group.get(&a).is_some_and(|a| group.get(&b) == Some(a))
+    };
+
+    let mut kept: HashMap<OutputIndex, Vec<OutputIndex>> = HashMap::new();
+    for (caller, callee) in hot.by_frequency() {
+        let index = |def| key_to_output.get(&FuncKey::DefinedWasmFunction(module, def));
+        let (Some(&caller), Some(&callee)) = (index(caller), index(callee)) else {
+            continue;
+        };
+        if caller == callee || !same_group(caller, callee) {
+            continue;
+        }
+        // Would this close a cycle with the more frequent ones?
+        let mut seen = HashSet::from([callee]);
+        let mut queue = vec![callee];
+        while let Some(at) = queue.pop() {
+            for &next in kept.get(&at).into_iter().flatten() {
+                if seen.insert(next) {
+                    queue.push(next);
+                }
+            }
+        }
+        if !seen.contains(&caller) {
+            kept.entry(caller).or_default().push(callee);
+        }
+    }
+    let graph = EntityGraph::new(graph.nodes(), |function, calls| {
+        calls.extend(graph.successors(function).filter(|callee| {
+            !same_group(function, *callee)
+                || kept.get(&function).is_some_and(|kept| kept.contains(callee))
+        }));
+        crate::error::Ok(())
+    })?;
+    Ok(Some(graph))
+}
+
+/// Offscript: hand out the calls that `BlockProfiles::calls` asks for.
+fn collect_calls(outputs: &[CompileOutput<'_>], inlining_compiler: &dyn InliningCompiler) {
+    for output in outputs {
+        let FuncKey::DefinedWasmFunction(module, caller) = output.key else {
+            continue;
+        };
+        let Some(calls) = output
+            .translation
+            .and_then(|t| t.block_profiles.as_ref())
+            .and_then(|profiles| profiles.calls.as_ref())
+        else {
+            continue;
+        };
+        let mut calls = calls.lock().unwrap();
+        inlining_compiler.visit_weighted_calls(&output.function, &mut |key, weight| {
+            if let FuncKey::DefinedWasmFunction(m, callee) = key
+                && m == module
+            {
+                calls.push((caller.as_u32(), callee.as_u32(), weight));
+            }
+        });
+    }
+}
 
 /// Offscript: a function awaiting translation in its inlining layer.
 struct Dropped;

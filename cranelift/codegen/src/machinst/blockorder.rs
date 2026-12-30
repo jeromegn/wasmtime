@@ -67,6 +67,13 @@ use crate::ir::{Block, Function, Inst, Opcode};
 use crate::{FxHashMap, FxHashSet};
 use crate::{machinst::*, trace};
 
+/// Offscript: a block that runs at most once in this many runs of its function
+/// is cold (`BlockLoweringOrder::apply_profile`).
+fn rare_block_ratio() -> u64 {
+    static R: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *R.get_or_init(|| std::env::var("OFFSCRIPT_RARE_BLOCK").ok().and_then(|v| v.parse().ok()).unwrap_or(32))
+}
+
 /// Mapping from CLIF BBs to VCode BBs.
 #[derive(Debug)]
 pub struct BlockLoweringOrder {
@@ -321,6 +328,37 @@ impl BlockLoweringOrder {
 
         trace!("BlockLoweringOrder: {:#?}", result);
         result
+    }
+
+    /// Offscript: decide which blocks are cold from how often they ran,
+    /// instead of from the hints in the IR. Calls in them then keep the
+    /// caller's registers, and the register allocator moves spills there.
+    ///
+    /// Returns how often each block ran, or `None`, changing nothing, if the
+    /// profile belongs to a different graph or the function did not return
+    /// while it was measured.
+    pub fn apply_profile(&mut self, profile: &crate::BlockProfile) -> Option<Vec<u64>> {
+        let blocks = self.lowered_order.len();
+        let entry = BlockIndex::new(0);
+        let succs = |block| self.succ_indices(block).1;
+        let weights = crate::BlockCounterPlan::new(entry, blocks, succs).expand(
+            profile.fingerprint(),
+            profile.counts(),
+            succs,
+        )?;
+        let runs = weights[entry.index()];
+        if runs == 0 {
+            return None;
+        }
+        for (block, &weight) in weights.iter().enumerate().skip(1) {
+            let block = BlockIndex::new(block);
+            if weight.saturating_mul(rare_block_ratio()) <= runs {
+                self.cold_blocks.insert(block);
+            } else {
+                self.cold_blocks.remove(&block);
+            }
+        }
+        Some(weights)
     }
 
     /// Get the lowered order of blocks.

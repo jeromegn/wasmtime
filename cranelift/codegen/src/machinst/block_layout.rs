@@ -3,6 +3,9 @@
 //! Only the order of emission changes. Instructions, registers, the frame and
 //! saves around cold calls are fixed by then, so a wrong or stale profile can
 //! cost speed but never changes what the code does.
+//!
+//! A profile `with_guided_codegen` also tells the register allocator which
+//! blocks are rare (`BlockLoweringOrder::apply_profile`).
 
 use crate::machinst::BlockIndex;
 use alloc::sync::Arc;
@@ -19,6 +22,8 @@ pub struct BlockProfile {
     counts: Arc<[u32]>,
     range: Range<usize>,
     executed_relocs: bool,
+    guided: bool,
+    call_weights: bool,
 }
 
 impl BlockProfile {
@@ -35,7 +40,32 @@ impl BlockProfile {
             counts,
             range,
             executed_relocs: false,
+            guided: false,
+            call_weights: false,
         }
+    }
+
+    /// Whether to collect `MachBufferFinalized::reloc_weights`, which is off
+    /// by default. It does not affect the code.
+    pub fn with_call_weights(mut self, collect: bool) -> Self {
+        self.call_weights = collect;
+        self
+    }
+
+    pub(crate) fn collects_call_weights(&self) -> bool {
+        self.call_weights
+    }
+
+    /// Whether to also allocate registers and place saves for the paths that
+    /// ran, which is off by default. The code then depends on the counts, so
+    /// it cannot be made from a recording of the counted compilation.
+    pub fn with_guided_codegen(mut self, guide: bool) -> Self {
+        self.guided = guide;
+        self
+    }
+
+    pub(crate) fn guides_codegen(&self) -> bool {
+        self.guided
     }
 
     /// Whether to collect `MachBufferFinalized::executed_relocs`, which is off

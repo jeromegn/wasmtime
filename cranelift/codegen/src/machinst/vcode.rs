@@ -1096,6 +1096,7 @@ impl<I: VCodeInst> VCode<I> {
             })
         });
         let mut weights = None;
+        let mut call_weights = None;
         if let (Some(profile), Some(plan)) = (block_profile, &block_plan) {
             let succs = |block| self.block_succs(block);
             let layout = plan
@@ -1107,7 +1108,11 @@ impl<I: VCodeInst> VCode<I> {
             match layout {
                 Some((order, counts)) => {
                     final_order = SmallVec::from_vec(order);
-                    weights = profile.collects_executed_relocs().then_some(counts);
+                    if profile.collects_call_weights() {
+                        call_weights = Some(counts);
+                    } else if profile.collects_executed_relocs() {
+                        weights = Some(counts);
+                    }
                 }
                 None => log::debug!("block profile does not apply; keeping the default order"),
             }
@@ -1156,6 +1161,7 @@ impl<I: VCodeInst> VCode<I> {
         }
 
         let mut executed_relocs = Vec::new();
+        let mut reloc_weights = Vec::new();
         for &block in final_order.iter() {
             let first_reloc = buffer.relocs.len();
             #[cfg(feature = "incremental-cache")]
@@ -1497,6 +1503,13 @@ impl<I: VCodeInst> VCode<I> {
                     first_reloc..buffer.relocs.len(),
                 );
             }
+            if let Some(weights) = &call_weights
+                && weights[block.index()] > 0
+                && first_reloc < buffer.relocs.len()
+            {
+                let range = first_reloc as u32..buffer.relocs.len() as u32;
+                reloc_weights.push((range, weights[block.index()]));
+            }
 
             // Insert padding, if configured, to stress the `MachBuffer`'s
             // relocation and island calculations.
@@ -1579,6 +1592,7 @@ impl<I: VCodeInst> VCode<I> {
 
         let mut buffer = buffer.finish(&self.constants, ctrl_plane);
         buffer.executed_relocs = executed_relocs;
+        buffer.reloc_weights = reloc_weights;
         #[cfg(feature = "incremental-cache")]
         let buffer = if let Some(recording) = recording {
             let mut buffer = buffer;

@@ -7,6 +7,12 @@
 //! whose calls all are in cold blocks (`CallInfo::cold_saves`) or tail calls
 //! rarely needs one: this allocates it again without them and keeps the
 //! cheaper result.
+//!
+//! When a profile guides the compilation, how often each block runs is known
+//! instead of guessed. Then every function that uses callee-saved registers
+//! is tried with fewer of them, whatever it calls: a value that lives across
+//! a call on one path can cost less in a spill slot than a register saved on
+//! all of them.
 
 use super::vcode::VCode;
 use super::{BlockIndex, CallType, VCodeInst};
@@ -17,6 +23,9 @@ use regalloc2::{Edit, Function as _, MachineEnv, OperandKind, Output, PReg, PReg
 /// Larger functions run long enough that saving registers does not matter,
 /// and take long to allocate.
 const MAX_INSTS: usize = 2048;
+/// The limit when a profile guides the compilation, which happens once for a
+/// distribution and only for the functions that ran.
+const MAX_GUIDED_INSTS: usize = 16384;
 /// A call that keeps the caller's registers clobbers at most its arguments.
 const MAX_ARGUMENT_CLOBBERS: u32 = 8;
 
@@ -151,36 +160,63 @@ fn cost<I: VCodeInst>(
     cost
 }
 
-/// Allocate `vcode`'s registers again without the callee-saved ones if
-/// `output` uses some, and keep that if it is cheaper.
+/// Block frequencies from how often each block ran.
+fn measured(weights: &[u64], entry: usize) -> Vec<u64> {
+    let runs = u128::from(weights[entry].max(1));
+    weights
+        .iter()
+        .map(|&weight| (u128::from(weight) * u128::from(ENTRY) / runs).min(1 << 40) as u64)
+        .collect()
+}
+
+/// Allocate `vcode`'s registers again without callee-saved ones if `output`
+/// uses some, and keep that if it is cheaper. `weights` is how often each
+/// block ran, if known.
 pub fn improve<I: VCodeInst>(
     vcode: &VCode<I>,
     env: &MachineEnv,
     saved: PRegSet,
     has_slots: bool,
+    weights: Option<&[u64]>,
     ctx: &mut regalloc2::Ctx,
     options: &regalloc2::RegallocOptions,
 ) {
-    if !enabled() || vcode.num_insts() > MAX_INSTS {
+    let limit = if weights.is_some() { MAX_GUIDED_INSTS } else { MAX_INSTS };
+    if !enabled() || vcode.num_insts() > limit {
         return;
     }
     let used = callee_saved(vcode, &ctx.output, saved);
-    if used == PRegSet::empty() || !calls_keep_registers(vcode) {
+    if used == PRegSet::empty() || (weights.is_none() && !calls_keep_registers(vcode)) {
         return;
     }
-    let mut env = env.clone();
-    let int = RegClass::Int as usize;
-    for preg in saved {
-        env.preferred_regs_by_class[int].remove(preg);
-        env.non_preferred_regs_by_class[int].remove(preg);
-    }
-    let first = core::mem::take(&mut ctx.output);
-    let better = regalloc2::run_with_ctx(vcode, &env, options, ctx).is_ok() && {
-        let frequency = frequencies(vcode);
-        cost(vcode, &ctx.output, &frequency, 0, has_slots)
-            < cost(vcode, &first, &frequency, used.len(), has_slots)
+    let frequency = match weights {
+        Some(weights) => measured(weights, vcode.entry_block().index()),
+        None => frequencies(vcode),
     };
-    if !better {
-        ctx.output = first;
+    let mut best = core::mem::take(&mut ctx.output);
+    let mut least = cost(vcode, &best, &frequency, used.len(), has_slots);
+    // How many callee-saved registers to leave the allocator.
+    let choices = if weights.is_some() { used.len() } else { 1 };
+    for keep in 0..choices {
+        let mut env = env.clone();
+        let int = RegClass::Int as usize;
+        for preg in saved.into_iter().skip(keep as usize) {
+            env.preferred_regs_by_class[int].remove(preg);
+            env.non_preferred_regs_by_class[int].remove(preg);
+        }
+        if regalloc2::run_with_ctx(vcode, &env, options, ctx).is_err() {
+            continue;
+        }
+        let used = if keep == 0 {
+            0
+        } else {
+            callee_saved(vcode, &ctx.output, saved).len()
+        };
+        let cost = cost(vcode, &ctx.output, &frequency, used, has_slots);
+        if cost < least {
+            least = cost;
+            core::mem::swap(&mut best, &mut ctx.output);
+        }
     }
+    ctx.output = best;
 }

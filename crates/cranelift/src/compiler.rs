@@ -1533,9 +1533,12 @@ fn block_profile(
     translation: &ModuleTranslation<'_>,
     function: DefinedFuncIndex,
 ) -> Option<BlockProfile> {
-    let (fingerprint, counts, range) = translation.block_profiles.as_ref()?.get(function)?;
+    let profiles = translation.block_profiles.as_ref()?;
+    let (fingerprint, counts, range) = profiles.get(function)?;
     Some(
         BlockProfile::new(fingerprint, counts.clone(), range)
+            .with_guided_codegen(profiles.guide_codegen && profiles.reuse.is_none())
+            .with_call_weights(profiles.calls.is_some() && profiles.reuse.is_none())
             .with_executed_relocs(translation.offscript_import_stubs),
     )
 }
@@ -1610,6 +1613,123 @@ fn loop_first_order(
     }
     levels.reverse();
     Some(levels)
+}
+
+impl Compiler {
+    /// `InliningCompiler::inline`, or `inline_hot` without `loops_first`.
+    fn inline_calls<'a>(
+        &self,
+        func_body: &mut CompiledFunctionBody,
+        get_callee: &'a mut dyn FnMut(FuncKey) -> Option<&'a CompiledFunctionBody>,
+        loops_first: bool,
+    ) -> Result<()> {
+        let _timer = Timer::new(self.profile_cache, &stats::INLINE_NS);
+        debug_assert!(!func_body.code.is::<CompiledFunction>());
+        debug_assert!(func_body.code.is::<Option<Box<CompilerContext>>>());
+        let code = func_body
+            .code
+            .downcast_mut::<Option<Box<CompilerContext>>>()
+            .unwrap();
+        let cx = code.as_mut().unwrap();
+
+        // Offscript: the caller's size budget is spent in the order its
+        // calls are offered. In layout order a large function gave it to the
+        // helpers at its start and kept the calls of its innermost loops.
+        // Offer the deepest loops first (docs/loop-first-inlining.md).
+        let needs_gc_heap = func_body.needs_gc_heap;
+        let mut inlined_any = false;
+        let order = loops_first
+            .then(|| loop_first_order(&mut cx.codegen_context, self.tunables.inlining_sum_size_threshold))
+            .flatten();
+        match order {
+            None => {
+                cx.codegen_context
+                    .inline(Inliner(get_callee, None, &mut inlined_any))?;
+            }
+            Some(levels) => {
+                for level in &levels {
+                    cx.codegen_context
+                        .inline(Inliner(&mut *get_callee, Some(level), &mut inlined_any))?;
+                }
+            }
+        }
+        #[cfg(feature = "gc")]
+        if inlined_any {
+            if needs_gc_heap {
+                crate::func_environ::gc::post_inline_gc_optimize(
+                    &self.tunables,
+                    self.isa.pointer_bytes(),
+                    self.isa.pointer_type(),
+                    &mut cx.codegen_context.func,
+                );
+            } else {
+                crate::func_environ::gc::post_inline_call_optimize(
+                    self.isa.pointer_bytes(),
+                    &mut cx.codegen_context.func,
+                );
+            }
+        }
+        return Ok(());
+
+        struct Inliner<'a, 'b>(
+            &'b mut (dyn FnMut(FuncKey) -> Option<&'a CompiledFunctionBody> + 'a),
+            // The call instructions this walk may inline; a call an earlier
+            // walk copied in from a callee is in none of them.
+            Option<&'b std::collections::HashSet<ir::Inst>>,
+            &'b mut bool,
+        );
+
+        impl cranelift_codegen::inline::Inline for Inliner<'_, '_> {
+            fn inline(
+                &mut self,
+                caller: &ir::Function,
+                call_inst: ir::Inst,
+                _call_opcode: ir::Opcode,
+                callee: ir::FuncRef,
+                _call_args: &[ir::Value],
+            ) -> InlineCommand<'_> {
+                if self.1.is_some_and(|only| !only.contains(&call_inst)) {
+                    return InlineCommand::KeepCall;
+                }
+                let callee = &caller.dfg.ext_funcs[callee].name;
+                let callee = match callee {
+                    ir::ExternalName::User(callee) => *callee,
+                    ir::ExternalName::TestCase(_)
+                    | ir::ExternalName::LibCall(_)
+                    | ir::ExternalName::KnownSymbol(_) => return InlineCommand::KeepCall,
+                };
+                let callee = &caller.params.user_named_funcs()[callee];
+                let callee = FuncKey::from_raw_parts(callee.namespace, callee.index);
+                if callee.offscript_import_slot().is_some() {
+                    return InlineCommand::KeepCall;
+                }
+                match callee {
+                    FuncKey::DefinedWasmFunction(..) => {}
+                    FuncKey::UnsafeIntrinsic(..) => {}
+                    _ => return InlineCommand::KeepCall,
+                }
+                match (self.0)(callee) {
+                    None => InlineCommand::KeepCall,
+                    Some(func_body) => {
+                        debug_assert!(!func_body.code.is::<CompiledFunction>());
+                        debug_assert!(func_body.code.is::<Option<Box<CompilerContext>>>());
+                        let cx = func_body
+                            .code
+                            .downcast_ref::<Option<Box<CompilerContext>>>()
+                            .unwrap();
+                        *self.2 = true;
+                        InlineCommand::Inline {
+                            callee: Cow::Borrowed(&cx.as_ref().unwrap().codegen_context.func),
+                            // We've already visited the callee for inlining
+                            // due to our bottom-up approach, no need to
+                            // visit it again.
+                            visit_callee: false,
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl InliningCompiler for Compiler {
@@ -1715,107 +1835,21 @@ impl InliningCompiler for Compiler {
         func_body: &mut CompiledFunctionBody,
         get_callee: &'a mut dyn FnMut(FuncKey) -> Option<&'a CompiledFunctionBody>,
     ) -> Result<()> {
-        let _timer = Timer::new(self.profile_cache, &stats::INLINE_NS);
-        debug_assert!(!func_body.code.is::<CompiledFunction>());
-        debug_assert!(func_body.code.is::<Option<Box<CompilerContext>>>());
-        let code = func_body
-            .code
-            .downcast_mut::<Option<Box<CompilerContext>>>()
-            .unwrap();
-        let cx = code.as_mut().unwrap();
+        self.inline_calls(func_body, get_callee, true)
+    }
 
-        // Offscript: the caller's size budget is spent in the order its
-        // calls are offered. In layout order a large function gave it to the
-        // helpers at its start and kept the calls of its innermost loops.
-        // Offer the deepest loops first (docs/loop-first-inlining.md).
-        let needs_gc_heap = func_body.needs_gc_heap;
-        let mut inlined_any = false;
-        match loop_first_order(&mut cx.codegen_context, self.tunables.inlining_sum_size_threshold) {
-            None => {
-                cx.codegen_context
-                    .inline(Inliner(get_callee, None, &mut inlined_any))?;
-            }
-            Some(levels) => {
-                for level in &levels {
-                    cx.codegen_context
-                        .inline(Inliner(&mut *get_callee, Some(level), &mut inlined_any))?;
-                }
-            }
-        }
-        #[cfg(feature = "gc")]
-        if inlined_any {
-            if needs_gc_heap {
-                crate::func_environ::gc::post_inline_gc_optimize(
-                    &self.tunables,
-                    self.isa.pointer_bytes(),
-                    self.isa.pointer_type(),
-                    &mut cx.codegen_context.func,
-                );
-            } else {
-                crate::func_environ::gc::post_inline_call_optimize(
-                    self.isa.pointer_bytes(),
-                    &mut cx.codegen_context.func,
-                );
-            }
-        }
-        return Ok(());
+    fn inline_hot<'a>(
+        &self,
+        func_body: &mut CompiledFunctionBody,
+        get_callee: &'a mut dyn FnMut(FuncKey) -> Option<&'a CompiledFunctionBody>,
+    ) -> Result<()> {
+        self.inline_calls(func_body, get_callee, false)
+    }
 
-        struct Inliner<'a, 'b>(
-            &'b mut (dyn FnMut(FuncKey) -> Option<&'a CompiledFunctionBody> + 'a),
-            // The call instructions this walk may inline; a call an earlier
-            // walk copied in from a callee is in none of them.
-            Option<&'b std::collections::HashSet<ir::Inst>>,
-            &'b mut bool,
-        );
-
-        impl cranelift_codegen::inline::Inline for Inliner<'_, '_> {
-            fn inline(
-                &mut self,
-                caller: &ir::Function,
-                call_inst: ir::Inst,
-                _call_opcode: ir::Opcode,
-                callee: ir::FuncRef,
-                _call_args: &[ir::Value],
-            ) -> InlineCommand<'_> {
-                if self.1.is_some_and(|only| !only.contains(&call_inst)) {
-                    return InlineCommand::KeepCall;
-                }
-                let callee = &caller.dfg.ext_funcs[callee].name;
-                let callee = match callee {
-                    ir::ExternalName::User(callee) => *callee,
-                    ir::ExternalName::TestCase(_)
-                    | ir::ExternalName::LibCall(_)
-                    | ir::ExternalName::KnownSymbol(_) => return InlineCommand::KeepCall,
-                };
-                let callee = &caller.params.user_named_funcs()[callee];
-                let callee = FuncKey::from_raw_parts(callee.namespace, callee.index);
-                if callee.offscript_import_slot().is_some() {
-                    return InlineCommand::KeepCall;
-                }
-                match callee {
-                    FuncKey::DefinedWasmFunction(..) => {}
-                    FuncKey::UnsafeIntrinsic(..) => {}
-                    _ => return InlineCommand::KeepCall,
-                }
-                match (self.0)(callee) {
-                    None => InlineCommand::KeepCall,
-                    Some(func_body) => {
-                        debug_assert!(!func_body.code.is::<CompiledFunction>());
-                        debug_assert!(func_body.code.is::<Option<Box<CompilerContext>>>());
-                        let cx = func_body
-                            .code
-                            .downcast_ref::<Option<Box<CompilerContext>>>()
-                            .unwrap();
-                        *self.2 = true;
-                        InlineCommand::Inline {
-                            callee: Cow::Borrowed(&cx.as_ref().unwrap().codegen_context.func),
-                            // We've already visited the callee for inlining
-                            // due to our bottom-up approach, no need to
-                            // visit it again.
-                            visit_callee: false,
-                        }
-                    }
-                }
+    fn visit_weighted_calls(&self, body: &CompiledFunctionBody, visit: &mut dyn FnMut(FuncKey, u64)) {
+        if let Some(code) = body.code.downcast_ref::<CompiledFunction>() {
+            for (relocation, weight) in code.weighted_relocations() {
+                visit(relocation.reloc_target, weight);
             }
         }
     }

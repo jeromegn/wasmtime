@@ -213,6 +213,15 @@ impl CompiledFunction {
             .map(|r| mach_reloc_to_reloc(r, &self.name_map))
     }
 
+    /// Offscript: the relocations in blocks that ran and how often each did,
+    /// for a block profile that asks for them.
+    pub fn weighted_relocations(&self) -> impl Iterator<Item = (Relocation, u64)> + '_ {
+        self.buffer
+            .reloc_weights()
+            .filter(|(r, _)| !is_block_counter(r))
+            .map(|(r, weight)| (mach_reloc_to_reloc(r, &self.name_map), weight))
+    }
+
     /// Returns an iterator to the function's relocation information.
     pub fn relocations(&self) -> impl Iterator<Item = Relocation> + '_ {
         self.buffer

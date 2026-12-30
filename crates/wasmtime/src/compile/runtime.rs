@@ -6,7 +6,7 @@ use crate::{CodeBuilder, CodeMemory, Engine, Module};
 use object::write::WritableBuffer;
 use std::sync::Arc;
 use wasmtime_environ::{
-    BlockProfiles, DefinedFuncIndex, FinishedObject, FuncKey, ObjectBuilder,
+    BlockProfiles, DefinedFuncIndex, FinishedObject, FuncKey, HotCalls, ObjectBuilder,
 };
 
 impl<'a> CodeBuilder<'a> {
@@ -70,6 +70,73 @@ impl<'a> CodeBuilder<'a> {
         });
         self.block_profiles = Some(Arc::new(BlockProfiles::new(functions)));
         Ok(self)
+    }
+
+    /// Let the counts of the layout set before also guide register allocation.
+    /// Rare paths then pay for the registers they need instead of the frequent
+    /// ones. The code depends on the counts, unlike the layout alone, so this
+    /// is for compilations that happen once, such as a distribution's shared
+    /// runtime.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no layout has been set.
+    pub fn offscript_guide_codegen(&mut self) -> &mut Self {
+        let profiles = self.block_profiles.as_mut().expect("a block layout");
+        Arc::get_mut(profiles)
+            .expect("a layout of its own")
+            .guide_codegen = true;
+        self
+    }
+
+    /// Place `functions`, by defined index, before the others that ran.
+    /// Set this after the layout, if it combines counts that do not compare.
+    pub fn offscript_leading_functions(
+        &mut self,
+        functions: std::collections::BTreeSet<u32>,
+    ) -> &mut Self {
+        let profiles = self.block_profiles.as_mut().expect("a block layout");
+        Arc::get_mut(profiles).expect("a layout of its own").leading = Some(functions);
+        self
+    }
+
+    /// Also find out how often functions of the module called each other, from
+    /// the counts of the layout set before. Compile it, and then take them with
+    /// [`CodeBuilder::offscript_take_calls`]. The code is of no use.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no layout has been set.
+    pub fn offscript_collect_calls(&mut self) -> &mut Self {
+        let profiles = self.block_profiles.as_mut().expect("a block layout");
+        Arc::get_mut(profiles).expect("a layout of its own").calls = Some(Default::default());
+        self
+    }
+
+    /// The caller, the callee and the number of calls, by defined index, for
+    /// each direct call in the module that ran.
+    pub fn offscript_take_calls(&mut self) -> Vec<(u32, u32, u64)> {
+        self.block_profiles
+            .as_ref()
+            .and_then(|profiles| profiles.calls.as_ref())
+            .map(|calls| core::mem::take(&mut *calls.lock().unwrap()))
+            .unwrap_or_default()
+    }
+
+    /// Inline `calls` beyond the ordinary limits. Set this after the layout.
+    /// Counters only apply to a compilation with the same calls.
+    pub fn offscript_inline_hot_calls(&mut self, calls: &HotCalls) -> &mut Self {
+        let profiles = self.block_profiles.get_or_insert_with(|| {
+            Arc::new(BlockProfiles::new(core::iter::empty::<(
+                DefinedFuncIndex,
+                u64,
+                Vec<u32>,
+            )>()))
+        });
+        Arc::get_mut(profiles)
+            .expect("a layout of its own")
+            .hot_calls = calls.clone();
+        self
     }
 
     fn compile_cached<T, S>(

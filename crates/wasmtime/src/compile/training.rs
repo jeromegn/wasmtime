@@ -6,7 +6,7 @@ use crate::prelude::*;
 use crate::{CodeBuilder, Engine, EngineWeak, Module};
 use std::sync::Arc;
 use wasmtime_cranelift::BlockTemplates;
-use wasmtime_environ::{BlockProfiles, BlockReuse, DefinedFuncIndex};
+use wasmtime_environ::{BlockProfiles, BlockReuse, DefinedFuncIndex, HotCalls};
 
 /// A counter-enabled twin of one engine. It can share machine-code emission
 /// with the original engine because the two configurations differ only in
@@ -15,6 +15,7 @@ use wasmtime_environ::{BlockProfiles, BlockReuse, DefinedFuncIndex};
 pub struct OffscriptTrainer {
     standard: EngineWeak,
     counting: Engine,
+    hot_calls: Option<HotCalls>,
 }
 
 /// A temporary recording for one module. It contains no live counters or
@@ -49,7 +50,14 @@ impl OffscriptTrainer {
         Ok(Self {
             standard: standard.weak(),
             counting: Engine::new(&config)?,
+            hot_calls: None,
         })
+    }
+
+    /// Inline `calls` in the measured code, as the final compilation will
+    /// (`CodeBuilder::offscript_inline_hot_calls`). This disables recording.
+    pub fn inline_hot_calls(&mut self, calls: HotCalls) {
+        self.hot_calls = Some(calls);
     }
 
     /// The compiler used for the measured version.
@@ -89,6 +97,7 @@ impl OffscriptTrainer {
         builder.wasm_binary(wasm, None)?;
         let available = limit.saturating_sub(wasm.len() + size_of::<OffscriptRecording>());
         if available == 0
+            || self.hot_calls.is_some()
             || !matches!(
                 self.counting.target().architecture,
                 Architecture::X86_64 | Architecture::X86_64h | Architecture::Aarch64(_)
@@ -102,6 +111,9 @@ impl OffscriptTrainer {
                     u64,
                     Vec<u32>,
                 )>())));
+            }
+            if let Some(calls) = &self.hot_calls {
+                builder.offscript_inline_hot_calls(calls);
             }
             return Ok((finish(&builder)?, None));
         }
