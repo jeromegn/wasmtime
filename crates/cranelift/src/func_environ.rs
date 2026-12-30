@@ -1354,6 +1354,11 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
         pos: &mut FuncCursor,
         interned_ty: ModuleInternedTypeIndex,
     ) -> ir::Value {
+        // Offscript: a constant, if the engine promises the index.
+        let fixed = &self.module.fixed_type_ids;
+        if let Some(&id) = fixed.get(interned_ty.index()).filter(|&&id| id != 0) {
+            return pos.ins().iconst(I32, i64::from(id));
+        }
         let vmctx = self.vmctx_val(pos);
         // Offscript: from the instance's own copy, if it has one.
         if interned_ty.as_u32() < self.offsets.num_type_ids {

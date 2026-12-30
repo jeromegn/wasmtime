@@ -196,6 +196,7 @@ pub struct Config {
     pub(crate) wmemcheck: bool,
     pub(crate) host_entries_for_exports_only: bool,
     pub(crate) light_entries: bool,
+    pub(crate) reserved_type_ids: u32,
     pub(crate) accept_block_counters: bool,
     pub(crate) import_links: Option<(Arc<str>, usize)>,
     pub(crate) quick_compiler: Option<(OptLevel, RegallocAlgorithm)>,
@@ -314,6 +315,7 @@ impl Config {
             wmemcheck: false,
             host_entries_for_exports_only: false,
             light_entries: false,
+            reserved_type_ids: 0,
             accept_block_counters: false,
             import_links: None,
             quick_compiler: None,
@@ -2367,6 +2369,24 @@ impl Config {
     /// engine's compiler flags (`stack_limit_slack_log2`).
     pub fn offscript_light_entries(&mut self, enable: bool) -> &mut Self {
         self.light_entries = enable;
+        self
+    }
+
+    /// Offscript: set the first `count` shared type indices aside for modules
+    /// whose code has them as constants.
+    ///
+    /// Casts and allocations then need not load the index of a type.
+    /// [`CodeBuilder::offscript_assign_type_ids`](crate::CodeBuilder::offscript_assign_type_ids)
+    /// chooses the indices of a module's GC types. Any module that the engine
+    /// compiles while it has these types registered uses the same constants.
+    /// An engine can load such a module, now or from an earlier process, only
+    /// if it can give the types these indices: the module fails to load if
+    /// another one took them for different types, or if fewer are reserved.
+    ///
+    /// The range costs each engine up to about 80 bytes per index. The default
+    /// is 0, which turns constants off.
+    pub fn offscript_reserved_type_ids(&mut self, count: u32) -> &mut Self {
+        self.reserved_type_ids = count;
         self
     }
 

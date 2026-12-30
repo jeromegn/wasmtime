@@ -56,6 +56,10 @@ pub struct CodeBuilder<'a> {
     pub(super) code_limit: Option<(usize,usize)>,
     /// Offscript: see [`CodeBuilder::offscript_block_layout`].
     pub(super) block_profiles: Option<std::sync::Arc<wasmtime_environ::BlockProfiles>>,
+    /// Offscript: see [`CodeBuilder::offscript_assign_type_ids`].
+    pub(super) assign_type_ids: bool,
+    /// Offscript: the engine that will load the module, if it is not `engine`.
+    pub(super) type_ids_engine: Option<Engine>,
 
     /// A map from import name to the Wasm bytes of the associated compile-time
     /// builtin and its file path, if any.
@@ -94,6 +98,8 @@ impl<'a> CodeBuilder<'a> {
             owned_continuations: false,
             code_limit:None,
             block_profiles: None,
+            assign_type_ids: false,
+            type_ids_engine: None,
             #[cfg(feature = "compile-time-builtins")]
             compile_time_builtins: HashMap::default(),
         }
@@ -106,6 +112,21 @@ impl<'a> CodeBuilder<'a> {
     pub fn offscript_quick(&mut self, quick: bool) -> &mut Self {
         self.quick = quick;
         self
+    }
+
+    /// Offscript: give this module's GC types indices from the range that
+    /// [`Config::offscript_reserved_type_ids`](crate::Config::offscript_reserved_type_ids)
+    /// sets aside, and use them as constants. For the one module of an engine
+    /// whose types the others share. The default is `false`: only types that
+    /// have such an index already are constants.
+    pub fn offscript_assign_type_ids(&mut self, assign: bool) -> &mut Self {
+        self.assign_type_ids = assign;
+        self
+    }
+
+    pub(super) fn type_ids(&self) -> super::TypeIds<'_> {
+        let engine = self.type_ids_engine.as_ref().unwrap_or(self.engine);
+        super::TypeIds::new(engine, self.assign_type_ids)
     }
 
     /// Compile a private owned-continuation adapter. The ordinary engine keeps
@@ -882,6 +903,7 @@ impl<'a> CodeBuilder<'a> {
             self.code_limit,
             self.author_gc,
             self.block_profiles.clone(),
+            &self.type_ids(),
             #[cfg(feature = "stack-switching")]
             self.owned_continuations,
         )?;
@@ -938,6 +960,7 @@ impl std::hash::Hash for HashedEngineCompileEnv<'_> {
         config.wmemcheck.hash(hasher);
         config.host_entries_for_exports_only.hash(hasher);
         config.light_entries.hash(hasher);
+        config.reserved_type_ids.hash(hasher);
 
         // Catch accidental bugs of reusing across crate versions.
         config.module_version.hash(hasher);

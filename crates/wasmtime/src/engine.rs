@@ -227,7 +227,7 @@ impl Engine {
                 #[cfg(feature = "runtime")]
                 profiler: config.build_profiler()?,
                 #[cfg(feature = "runtime")]
-                signatures: TypeRegistry::new(),
+                signatures: TypeRegistry::new(config.reserved_type_ids)?,
                 #[cfg(feature = "runtime")]
                 import_links: try_new::<Arc<_>>(
                     crate::runtime::import_links::ImportLinkBudget::new(

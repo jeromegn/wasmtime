@@ -386,7 +386,10 @@ impl Compiler {
         {
             return None;
         }
-        Some((templates.clone().downcast().ok()?, record))
+        let templates: Arc<BlockTemplates> = templates.clone().downcast().ok()?;
+        templates
+            .has_type_ids(&translation.module.fixed_type_ids, record)
+            .then_some((templates, record))
     }
 
     /// Offscript: native code for a function from the module's templates.

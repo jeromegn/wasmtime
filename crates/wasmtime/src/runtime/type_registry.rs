@@ -118,14 +118,79 @@ impl Debug for TypeCollection {
     }
 }
 
+/// Offscript: keeps the types of a module registered with an engine, so that
+/// they keep their indices (`CodeBuilder::offscript_hold_type_ids`).
+#[cfg(any(feature = "cranelift", feature = "winch"))]
+#[must_use = "types may get other indices when this is dropped"]
+pub struct OffscriptTypeIds {
+    engine: Engine,
+    entries: TryVec<RecGroupEntry>,
+}
+
+#[cfg(any(feature = "cranelift", feature = "winch"))]
+impl Drop for OffscriptTypeIds {
+    fn drop(&mut self) {
+        let mut inner = self.engine.signatures().0.write();
+        for entry in core::mem::take(&mut self.entries) {
+            if entry.decref("OffscriptTypeIds") {
+                inner.unregister_entry(entry);
+            }
+        }
+    }
+}
+
 impl Engine {
+    /// Offscript: whether modules with types that have reserved indices are
+    /// loaded, or such types are held (`CodeBuilder::offscript_hold_type_ids`).
+    pub fn offscript_has_type_ids(&self) -> bool {
+        let inner = self.signatures().0.read();
+        let reserved = usize::try_from(inner.reserved).unwrap();
+        inner.types.iter().take(reserved).any(|(_, ty)| ty.is_some())
+    }
+
+    /// Offscript: which shared indices code can have as constants for the
+    /// types of a module that this engine will load
+    /// (`wasmtime_environ::Module::fixed_type_ids`). With `assign`, choose
+    /// reserved indices for GC types that are not registered. The indices
+    /// remain those of the types at least while the second result exists.
+    #[cfg(any(feature = "cranelift", feature = "winch"))]
+    pub(crate) fn offscript_type_ids(
+        &self,
+        types: &ModuleTypes,
+        assign: bool,
+    ) -> Result<(TryVec<u32>, Option<OffscriptTypeIds>), OutOfMemory> {
+        let mut ids = TryVec::new();
+        if self.config().reserved_type_ids == 0 {
+            return Ok((ids, None));
+        }
+        let policy = if assign { TypeIdPolicy::Assign } else { TypeIdPolicy::Any };
+        let gc_runtime = self.gc_runtime().map(|rt| &**rt);
+        // Registering them finds the types that others hold.
+        let mut inner = self.signatures().0.write();
+        let (entries, map) = inner.register_module_types(gc_runtime, types, false, policy)?;
+        let reserved = inner.reserved;
+        drop(inner);
+        let held = OffscriptTypeIds { engine: self.clone(), entries };
+        let fixed = |id: &VMSharedTypeIndex| (1..reserved).contains(&id.bits());
+        let len = map.values().rposition(fixed).map_or(0, |last| last + 1);
+        ids.reserve_exact(len)?;
+        for id in map.values().take(len) {
+            ids.push(if fixed(id) { id.bits() } else { 0 })?;
+        }
+        Ok((ids, (len != 0).then_some(held)))
+    }
+
     /// Registers the given types in this engine, re-canonicalizing them for
     /// runtime usage.
+    ///
+    /// Offscript: `fixed` has the indices that the types should get, if they
+    /// can (`wasmtime_environ::Module::fixed_type_ids`). The caller checks.
     #[must_use = "types are only registered as long as the `TypeCollection` is live"]
     pub(crate) fn register_and_canonicalize_types<'a, I>(
         &self,
         module_types: &mut ModuleTypes,
         env_modules: I,
+        fixed: &[u32],
     ) -> Result<TypeCollection, OutOfMemory>
     where
         I: IntoIterator<Item = &'a mut wasmtime_environ::Module>,
@@ -150,7 +215,12 @@ impl Engine {
         let (rec_groups, types) = registry
             .0
             .write()
-            .register_module_types(gc_runtime, module_types, module_types.offscript_author_gc)?;
+            .register_module_types(
+                gc_runtime,
+                module_types,
+                module_types.offscript_author_gc,
+                TypeIdPolicy::Prefer(fixed),
+            )?;
 
         // Wrap rec_groups in an Undo guard so that if any of the
         // following fallible operations fail before we construct the
@@ -709,6 +779,10 @@ impl RecGroupEntry {
 
 #[derive(Debug, Default)]
 struct TypeRegistryInner {
+    /// Offscript: how many of the first elements of `types` always exist, and
+    /// are only given out on request (`Config::offscript_reserved_type_ids`).
+    reserved: u32,
+
     // A hash map from a canonicalized-for-hash-consing rec group to its
     // `VMSharedTypeIndex`es.
     //
@@ -778,7 +852,33 @@ struct TypeRegistryInner {
     draining_drop_stack: bool,
 }
 
+/// Offscript: which shared indices new recursion groups of a module get.
+#[derive(Clone, Copy)]
+enum TypeIdPolicy<'a> {
+    /// Any but the reserved ones.
+    #[cfg(any(feature = "cranelift", feature = "winch"))]
+    Any,
+    /// GC types get reserved ones, while there are any.
+    #[cfg(any(feature = "cranelift", feature = "winch"))]
+    Assign,
+    /// By the module's index for the type, or zero. A group gets other indices
+    /// if these are taken, or if the group is registered already.
+    Prefer(&'a [u32]),
+}
+
 impl TypeRegistryInner {
+    /// Whether `len` reserved indices from `start` are unused.
+    fn is_free(&self, start: u32, len: usize) -> bool {
+        let start = start as usize;
+        start != 0
+            && start.checked_add(len).is_some_and(|end| end <= self.reserved as usize)
+            && (start..start + len).all(|id| {
+                SlabId::try_from_raw(u32::try_from(id).unwrap())
+                    .and_then(|id| self.types.get(id))
+                    .is_some_and(Option::is_none)
+            })
+    }
+
     #[inline(always)]
     fn rec_group_map(&self,author:bool)->&TryHashSet<RecGroupEntry,TypeHashState> {
         if author {self.author_gc_map.as_ref().expect("author map prepared before registration")}else{&self.hash_consing_map}
@@ -823,6 +923,7 @@ impl TypeRegistryInner {
         gc_runtime: Option<&dyn GcRuntime>,
         types: &ModuleTypes,
         author_gc: bool,
+        ids: TypeIdPolicy<'_>,
     ) -> Result<
         (
             TryVec<RecGroupEntry>,
@@ -845,6 +946,7 @@ impl TypeRegistryInner {
             gc_runtime,
             types,
             author_gc,
+            ids,
             &mut entries,
             &mut map,
         ) {
@@ -866,6 +968,7 @@ impl TypeRegistryInner {
         gc_runtime: Option<&dyn GcRuntime>,
         types: &ModuleTypes,
         author_gc: bool,
+        ids: TypeIdPolicy<'_>,
         entries: &mut TryVec<RecGroupEntry>,
         map: &mut TryPrimaryMap<ModuleInternedTypeIndex, VMSharedTypeIndex>,
     ) -> Result<(), OutOfMemory> {
@@ -875,9 +978,24 @@ impl TypeRegistryInner {
         for (_rec_group_index, module_group) in types.rec_groups() {
             let original_singleton = (iter_entity_range(module_group.clone()).len() == 1)
                 .then(|| &types[module_group.start]);
+            let len = iter_entity_range(module_group.clone()).len();
+            let gc = iter_entity_range(module_group.clone())
+                .any(|i| types[i].is_struct() || types[i].is_array());
+            let first_id = match ids {
+                #[cfg(any(feature = "cranelift", feature = "winch"))]
+                TypeIdPolicy::Any => None,
+                #[cfg(any(feature = "cranelift", feature = "winch"))]
+                TypeIdPolicy::Assign => gc
+                    .then(|| (1..self.reserved).find(|&id| self.is_free(id, len)))
+                    .flatten(),
+                TypeIdPolicy::Prefer(ids) => {
+                    ids.get(module_group.start.index()).copied().filter(|&id| self.is_free(id, len))
+                }
+            };
             let entry = self.register_rec_group(
                 gc_runtime,
-                author_gc && iter_entity_range(module_group.clone()).any(|i| matches!(types[i].composite_type.inner, wasmtime_environ::WasmCompositeInnerType::Struct(_) | wasmtime_environ::WasmCompositeInnerType::Array(_))),
+                author_gc && gc,
+                first_id,
                 map,
                 module_group.clone(),
                 original_singleton,
@@ -940,6 +1058,7 @@ impl TypeRegistryInner {
         &mut self,
         gc_runtime: Option<&dyn GcRuntime>,
         author_gc: bool,
+        first_id: Option<u32>,
         map: &TryPrimaryMap<ModuleInternedTypeIndex, VMSharedTypeIndex>,
         range: Range<ModuleInternedTypeIndex>,
         original_singleton: Option<&WasmSubType>,
@@ -1026,7 +1145,7 @@ impl TypeRegistryInner {
             // mutates the registry, just as on the previous eager-copy path.
             let non_canon_types = non_canon_types()?;
             debug_assert_eq!(non_canon_types.len(), iter_entity_range(range.clone()).len());
-            self.register_new_rec_group(gc_runtime, author_gc, map, range, hash_consing_key, non_canon_types)
+            self.register_new_rec_group(gc_runtime, author_gc, first_id, map, range, hash_consing_key, non_canon_types)
         }
     }
 
@@ -1035,6 +1154,7 @@ impl TypeRegistryInner {
         &mut self,
         gc_runtime: Option<&(dyn GcRuntime + 'static)>,
         author_gc: bool,
+        first_id: Option<u32>,
         map: &TryPrimaryMap<ModuleInternedTypeIndex, VMSharedTypeIndex>,
         range: Range<ModuleInternedTypeIndex>,
         hash_consing_key: WasmRecGroup,
@@ -1056,7 +1176,7 @@ impl TypeRegistryInner {
 
             // Assign a `VMSharedTypeIndex` to each type.
             let shared_type_indices =
-                self.assign_shared_type_indices(&non_canon_types, shared_type_indices);
+                self.assign_shared_type_indices(&non_canon_types, first_id, shared_type_indices);
 
             // Initialize the rec group entry, now that we have all its parts.
             RecGroupEntry::init(entry_inner, hash_consing_key, shared_type_indices, author_gc)
@@ -1161,7 +1281,11 @@ impl TypeRegistryInner {
         for &ty in &entry.0.shared_type_indices {
             let id = shared_type_index_to_slab_id(ty);
             debug_assert!(self.types.contains(id));
-            self.types.dealloc(id);
+            if ty.bits() < self.reserved {
+                self.types[id] = None;
+            } else {
+                self.types.dealloc(id);
+            }
         }
     }
 
@@ -1388,6 +1512,7 @@ impl TypeRegistryInner {
     fn assign_shared_type_indices(
         &mut self,
         non_canon_types: &[(ModuleInternedTypeIndex, WasmSubType)],
+        first_id: Option<u32>,
         mut shared_type_indices: TryVec<VMSharedTypeIndex>,
     ) -> Box<[VMSharedTypeIndex]> {
         debug_assert_eq!(non_canon_types.len(), shared_type_indices.capacity());
@@ -1396,9 +1521,14 @@ impl TypeRegistryInner {
             self.types.capacity() - self.types.len() >= non_canon_types.len(),
             "should have reserved capacity"
         );
-        for (module_index, ty) in non_canon_types.iter() {
-            let engine_index =
-                slab_id_to_shared_type_index(self.types.alloc(None).expect("have capacity"));
+        for ((module_index, ty), i) in non_canon_types.iter().zip(0..) {
+            let engine_index = match first_id {
+                // Offscript: a reserved element, which exists already.
+                Some(id) => VMSharedTypeIndex::new(id + i),
+                None => {
+                    slab_id_to_shared_type_index(self.types.alloc(None).expect("have capacity"))
+                }
+            };
             log::trace!("reserved {engine_index:?} for {module_index:?} = non-canonical {ty:?}");
             shared_type_indices
                 .push(engine_index)
@@ -1460,6 +1590,7 @@ impl TypeRegistryInner {
             types,
             type_to_rec_group,
             drop_stack,
+            reserved: _,
 
             // We only insert entries into these `SecondaryMap`s if/when we
             // encounter GC types (which is rare, even when GC types are
@@ -1590,7 +1721,7 @@ impl TypeRegistryInner {
         let range = ModuleInternedTypeIndex::from_bits(u32::MAX - 1)
             ..ModuleInternedTypeIndex::from_bits(u32::MAX);
 
-        self.register_rec_group(gc_runtime, false, &map, range.clone(), None, iter::once(ty.try_clone()), || {
+        self.register_rec_group(gc_runtime, false, None, &map, range.clone(), None, iter::once(ty.try_clone()), || {
             iter::once(Ok((range.start, ty))).try_collect()
         })
     }
@@ -1792,6 +1923,7 @@ impl Drop for TypeRegistryInner {
             type_to_trampoline,
             type_to_gc_layout,
             drop_stack,
+            reserved: _,
             draining_drop_stack: _,
         } = self;
         assert!(
@@ -1799,7 +1931,7 @@ impl Drop for TypeRegistryInner {
             "type registry not empty: hash consing map is not empty: {hash_consing_map:#?}"
         );
         assert!(
-            types.is_empty(),
+            types.iter().all(|(_, ty)| ty.is_none()),
             "type registry not empty: types slab is not empty: {types:#?}"
         );
         assert!(
@@ -1835,9 +1967,16 @@ impl Drop for TypeRegistryInner {
 pub struct TypeRegistry(RwLock<TypeRegistryInner>);
 
 impl TypeRegistry {
-    /// Creates a new shared type registry.
-    pub fn new() -> Self {
-        Self(RwLock::new(TypeRegistryInner::default()))
+    /// Creates a new shared type registry. Offscript: it gives the first
+    /// `reserved` indices only to types that ask for them.
+    pub fn new(reserved: u32) -> Result<Self, OutOfMemory> {
+        let mut inner = TypeRegistryInner::default();
+        inner.reserved = reserved;
+        inner.types.reserve(usize::try_from(reserved).unwrap())?;
+        for _ in 0..reserved {
+            inner.types.alloc(None)?;
+        }
+        Ok(Self(RwLock::new(inner)))
     }
 
     #[inline]

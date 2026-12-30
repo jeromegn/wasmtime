@@ -139,6 +139,36 @@ impl<'a> CodeBuilder<'a> {
         self
     }
 
+    /// Give this module's GC types indices now, as
+    /// [`CodeBuilder::offscript_assign_type_ids`] does for its compilation,
+    /// and keep them until the result is dropped. What the engine compiles in
+    /// the meantime can then load before, after or without this module.
+    pub fn offscript_hold_type_ids(&self) -> Result<Option<crate::OffscriptTypeIds>> {
+        let wasm = self.get_wasm()?;
+        // Later sections do not define types.
+        let mut end = wasm.len();
+        for payload in wasmparser::Parser::new(0).parse_all(&wasm) {
+            if let wasmparser::Payload::TypeSection(section) = payload? {
+                end = usize::try_from(section.range().end)?;
+                break;
+            }
+        }
+        let wasm = &wasm[..end];
+        let mut validator = wasmparser::Validator::new_with_features(self.engine.features());
+        let mut parser = wasmparser::Parser::new(0);
+        parser.set_features(*validator.features());
+        let mut types = wasmtime_environ::ModuleTypesBuilder::new(&validator);
+        wasmtime_environ::ModuleEnvironment::new(
+            self.engine.tunables(),
+            &mut validator,
+            &mut types,
+            wasmtime_environ::StaticModuleIndex::from_u32(0),
+        )
+        .translate(parser, wasm)?;
+        let engine = self.type_ids().engine;
+        Ok(engine.offscript_type_ids(types.module_types(), true)?.1)
+    }
+
     fn compile_cached<T, S>(
         &self,
         build_artifacts: fn(
@@ -261,7 +291,12 @@ impl<'a> CodeBuilder<'a> {
         );
         // Neither an explicit code limit nor a block profile forms part of
         // the normal module cache key. Both require a fresh compilation.
-        if self.code_limit.is_some() || self.block_profiles.is_some() {
+        // So do constant type indices, which hold until the module is loaded.
+        let fixed_type_ids = self.engine.config().reserved_type_ids != 0;
+        #[cfg(feature = "cache")]
+        let fixed_type_ids = fixed_type_ids && self.engine.cache().is_none();
+        if self.code_limit.is_some() || self.block_profiles.is_some() || fixed_type_ids {
+            let type_ids = self.type_ids();
             self.engine
                 .check_compatible_with_native_host()
                 .context("compilation settings are not compatible with the native host")?;
@@ -275,6 +310,7 @@ impl<'a> CodeBuilder<'a> {
                 self.code_limit,
                 self.author_gc,
                 self.block_profiles.clone(),
+                &type_ids,
                 #[cfg(feature = "stack-switching")]
                 self.owned_continuations,
             )?;
@@ -302,6 +338,7 @@ impl<'a> CodeBuilder<'a> {
                     None,
                     false,
                     None,
+                    &super::TypeIds::new(engine, false),
                     #[cfg(feature = "stack-switching")]
                     false,
                 )
@@ -318,6 +355,7 @@ impl<'a> CodeBuilder<'a> {
                     None,
                     false,
                     None,
+                    &super::TypeIds::new(engine, false),
                     #[cfg(feature = "stack-switching")]
                     false,
                 )

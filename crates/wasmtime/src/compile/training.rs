@@ -15,6 +15,7 @@ use wasmtime_environ::{BlockProfiles, BlockReuse, DefinedFuncIndex, HotCalls};
 pub struct OffscriptTrainer {
     standard: EngineWeak,
     counting: Engine,
+    assign_type_ids: bool,
     hot_calls: Option<HotCalls>,
 }
 
@@ -50,8 +51,16 @@ impl OffscriptTrainer {
         Ok(Self {
             standard: standard.weak(),
             counting: Engine::new(&config)?,
+            assign_type_ids: false,
             hot_calls: None,
         })
+    }
+
+    /// Choose type indices in the measured code, as the final compilation will
+    /// (`CodeBuilder::offscript_assign_type_ids`). Only the private engine can
+    /// then load that code.
+    pub fn assign_type_ids(&mut self) {
+        self.assign_type_ids = true;
     }
 
     /// Inline `calls` in the measured code, as the final compilation will
@@ -95,6 +104,10 @@ impl OffscriptTrainer {
         use target_lexicon::Architecture;
         let mut builder = CodeBuilder::new(&self.counting);
         builder.wasm_binary(wasm, None)?;
+        builder.offscript_assign_type_ids(self.assign_type_ids);
+        if !self.assign_type_ids {
+            builder.type_ids_engine = self.standard.upgrade();
+        }
         let available = limit.saturating_sub(wasm.len() + size_of::<OffscriptRecording>());
         if available == 0
             || self.hot_calls.is_some()

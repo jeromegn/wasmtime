@@ -12,7 +12,7 @@ use cranelift_codegen::{BlockEmission, BlockEmissionCache, BlockProfile, Compile
 use std::mem::{self, size_of, size_of_val};
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// The strong and weak counts of an `Arc`.
 const ARC_HEADER: usize = 2 * size_of::<usize>();
@@ -26,6 +26,8 @@ const EMPTY_BYTES: usize = size_of::<BlockTemplates>() + ARC_HEADER;
 /// no template, the limit is reached or a replay fails.
 pub struct BlockTemplates {
     limit: usize,
+    /// `Module::fixed_type_ids` of the recorded code.
+    type_ids: OnceLock<Box<[u32]>>,
     state: Mutex<State>,
     hits: AtomicUsize,
     misses: AtomicUsize,
@@ -65,6 +67,7 @@ impl BlockTemplates {
     pub fn new(limit: usize) -> Self {
         BlockTemplates {
             limit,
+            type_ids: OnceLock::new(),
             state: Mutex::new(State {
                 slots: Box::default(),
                 pending: Vec::new(),
@@ -93,6 +96,16 @@ impl BlockTemplates {
     /// all compilations. Verification counts as well.
     pub fn replay_counts(&self) -> (usize, usize) {
         (self.hits.load(Relaxed), self.misses.load(Relaxed))
+    }
+
+    /// Whether the templates have code with these type indices. The first
+    /// function that is recorded decides.
+    pub(crate) fn has_type_ids(&self, ids: &[u32], record: bool) -> bool {
+        let known = match record {
+            true => Some(self.type_ids.get_or_init(|| ids.into())),
+            false => self.type_ids.get(),
+        };
+        known.is_some_and(|known| **known == *ids)
     }
 
     /// Whether recording another function can still be of use.

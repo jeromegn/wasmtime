@@ -42,6 +42,8 @@ use wasmtime_environ::{FlagValue, ObjectKind, OperatorCostStrategy, Tunables, ob
 /// the other layout must not load, so it has its own version byte.
 /// Versions 10/11 let functions have another order in the text than their
 /// keys (`ELF_WASMTIME_TEXT_ORDER`), which earlier runtimes would misattribute.
+/// Versions 12/13 have shared type indices in `VMContext` and in the code
+/// itself (`Module::fixed_type_ids`).
 /// Versions 8/9 let compiled type tests read a reserved null header on the
 /// mark-compact and generational heaps. Earlier runtimes do not install it.
 /// Versions 6/7 add the isolated author GC domain and traced wrapper layout.
@@ -53,9 +55,9 @@ use wasmtime_environ::{FlagValue, ObjectKind, OperatorCostStrategy, Tunables, ob
 pub(crate) const VERSION: u8 = if wasmtime_environ::copying::HEADER_SIZE == 16
     && wasmtime_environ::copying::ALIGN == 16
 {
-    10
+    12
 } else {
-    11
+    13
 };
 #[cfg(not(feature = "gc-copying"))]
 pub(crate) const VERSION: u8 = 5;

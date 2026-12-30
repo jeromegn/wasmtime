@@ -496,6 +496,8 @@ mod compile;
 pub use compile::{CodeBuilder, CodeHint};
 #[cfg(all(feature = "cranelift", feature = "runtime"))]
 pub use compile::{OffscriptRecording, OffscriptTrainer};
+#[cfg(all(feature = "runtime", any(feature = "cranelift", feature = "winch")))]
+pub use runtime::type_registry::OffscriptTypeIds;
 #[cfg(all(feature = "cranelift", feature = "runtime"))]
 pub use wasmtime_environ::HotCalls as OffscriptHotCalls;
 

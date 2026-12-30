@@ -50,6 +50,29 @@ mod training;
 #[cfg(all(feature = "cranelift", feature = "runtime"))]
 pub use training::{OffscriptRecording, OffscriptTrainer};
 
+/// Offscript: where the constants for type indices come from
+/// (`Module::fixed_type_ids`).
+pub(crate) struct TypeIds<'a> {
+    /// The engine that will load the module.
+    pub engine: &'a Engine,
+    /// Whether to choose indices for types that have none yet.
+    pub assign: bool,
+    /// Keeps the indices until the module that has them is loaded.
+    #[cfg(feature = "runtime")]
+    pub held: core::cell::Cell<Option<crate::type_registry::OffscriptTypeIds>>,
+}
+
+impl<'a> TypeIds<'a> {
+    pub fn new(engine: &'a Engine, assign: bool) -> Self {
+        TypeIds {
+            engine,
+            assign,
+            #[cfg(feature = "runtime")]
+            held: Default::default(),
+        }
+    }
+}
+
 /// Converts an input binary-encoded WebAssembly module to compilation
 /// artifacts and type information.
 ///
@@ -71,6 +94,7 @@ pub(crate) fn build_module_artifacts<T: FinishedObject>(
     code_limit:Option<(usize,usize)>,
     author_gc: bool,
     block_profiles: Option<std::sync::Arc<wasmtime_environ::BlockProfiles>>,
+    type_ids: &TypeIds<'_>,
     #[cfg(feature = "stack-switching")]
     owned_continuations: bool,
 ) -> Result<(
@@ -211,6 +235,22 @@ pub(crate) fn build_module_artifacts<T: FinishedObject>(
         }
     }
     prepare_translation(engine, compiler, &mut translation, &mut types);
+    // The indices are those of the registry now, so nothing may keep the code
+    // for an engine that has others: the global cache can.
+    #[cfg(feature = "cache")]
+    let cached = engine.cache().is_some();
+    #[cfg(not(feature = "cache"))]
+    let cached = false;
+    #[cfg(feature = "runtime")]
+    if !author_gc && code_limit.is_none() && !cached {
+        let (ids, held) = type_ids
+            .engine
+            .offscript_type_ids(types.module_types(), type_ids.assign)?;
+        translation.module.fixed_type_ids = ids;
+        type_ids.held.set(held);
+    }
+    #[cfg(not(feature = "runtime"))]
+    let _ = (type_ids, cached);
     infer_preserve_all_functions(engine, compiler, &mut translation, &types)?;
     translation.pretranslation_inlining = code_limit.is_none() && !quick && tunables.inlining != Inlining::No;
     translation.block_profiles = block_profiles;

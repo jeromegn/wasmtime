@@ -706,8 +706,23 @@ impl Module {
         // Note that the unsafety here should be ok since the `trampolines`
         // field should only point to valid trampoline function pointers
         // within the text section.
-        let signatures = engine
-            .register_and_canonicalize_types(&mut types, core::iter::once(&mut info.module))?;
+        let fixed = core::mem::take(&mut info.module.fixed_type_ids);
+        let signatures = engine.register_and_canonicalize_types(
+            &mut types,
+            core::iter::once(&mut info.module),
+            &fixed,
+        )?;
+        // Offscript: the code has these indices as constants.
+        let given = signatures.as_module_map();
+        ensure!(
+            fixed.iter().enumerate().all(|(ty, &id)| {
+                id == 0
+                    || given
+                        .get(wasmtime_environ::ModuleInternedTypeIndex::from_bits(u32::try_from(ty).unwrap()))
+                        .is_some_and(|given| given.bits() == id)
+            }),
+            "module was compiled for other type indices than this engine can give it"
+        );
 
         // Package up all our data into an `EngineCode` and delegate to the final
         // step of module compilation.

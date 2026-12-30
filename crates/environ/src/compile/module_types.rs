@@ -70,6 +70,11 @@ impl ModuleTypesBuilder {
     /// Query the isolated author GC layout domain.
     pub fn offscript_author_gc_enabled(&self)->bool {self.types.offscript_author_gc}
 
+    /// The types interned so far.
+    pub fn module_types(&self) -> &ModuleTypes {
+        &self.types
+    }
+
     /// Construct a new `ModuleTypesBuilder` using the given validator.
     pub fn new(validator: &Validator) -> Self {
         Self {

@@ -261,6 +261,13 @@ pub struct Module {
     /// the module's array in a register. Only modules with GC types have them.
     pub num_type_ids: u32,
 
+    /// Offscript: the shared type indices that the code has as constants, by
+    /// `ModuleInternedTypeIndex`. Zero, or no element, is a type whose index
+    /// the code loads instead. An engine can load the module only if its type
+    /// registry gives the types these indices, which come from the range that
+    /// `Config::offscript_reserved_type_ids` sets aside.
+    pub fixed_type_ids: TryVec<u32>,
+
     /// Types of functions, imported and local.
     pub functions: TryPrimaryMap<FuncIndex, FunctionType>,
 
@@ -330,6 +337,7 @@ impl Module {
             unikernel_fixed_linear_memory: Default::default(),
             num_escaped_funcs: Default::default(),
             num_type_ids: Default::default(),
+            fixed_type_ids: Default::default(),
             functions: Default::default(),
             tables: Default::default(),
             memories: Default::default(),
@@ -679,6 +687,7 @@ impl TypeTrace for Module {
             num_imported_tags: _,
             num_escaped_funcs: _,
             num_type_ids: _,
+            fixed_type_ids: _,
             needs_gc_heap: _,
             unikernel_fixed_linear_memory: _,
             functions,
@@ -733,6 +742,7 @@ impl TypeTrace for Module {
             num_imported_tags: _,
             num_escaped_funcs: _,
             num_type_ids: _,
+            fixed_type_ids: _,
             needs_gc_heap: _,
             unikernel_fixed_linear_memory: _,
             functions,

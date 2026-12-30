@@ -41,6 +41,8 @@ fn traced_digest(value: &(impl Serialize + TypeTrace), types: &[Key]) -> Key {
 /// Immutable fingerprints, built once per translation and dropped with it. No
 /// source, code or compiler context is retained across module compilations.
 struct Metadata {
+    /// Of the type indices that are constants in the code.
+    fixed_type_ids: Key,
     types: Vec<Key>,
     functions: Vec<Key>,
     globals: Vec<Key>,
@@ -264,6 +266,7 @@ impl Metadata {
             .map(|(_, i)| digest(&(i, i.map(|i| &m.passive_elements[i]))))
             .collect();
         Some(Self {
+            fixed_type_ids: digest(&m.fixed_type_ids),
             types: m
                 .types
                 .values()
@@ -441,6 +444,7 @@ pub(crate) fn key(
     let mut h = Sha256::new();
     h.update(engine);
     h.update([types.offscript_author_gc_enabled() as u8]);
+    h.update(meta.fixed_type_ids);
     // ref.test may read the reserved null header only with a mapped heap.
     h.update([t.module.needs_gc_heap as u8]);
     h.update(t.module_index().as_u32().to_le_bytes());
