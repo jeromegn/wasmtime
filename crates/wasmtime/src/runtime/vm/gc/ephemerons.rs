@@ -59,6 +59,8 @@ pub(crate) struct Tables {
     settled: usize,
     /// The entries a minor collection has to look at; `None` means all.
     minor: Option<Vec<u32>>,
+    /// The last `minor`, for its storage.
+    selection: Vec<u32>,
     /// `resolve` ran, so that every surviving object is old.
     resolved: bool,
     needs_cleanup: bool,
@@ -88,6 +90,7 @@ impl Tables {
             entries: Vec::new(),
             settled: 0,
             minor: None,
+            selection: Vec::new(),
             resolved: false,
             needs_cleanup: false,
             all_activated: false,
@@ -189,7 +192,8 @@ impl Tables {
         read: impl Fn(u32) -> Result<u32>,
         mut dirty: impl FnMut(u32, u32) -> bool,
     ) -> Result<()> {
-        let mut selected = Vec::new();
+        let mut selected = core::mem::take(&mut self.selection);
+        selected.clear();
         let settled = self.settled.min(self.entries.len());
         for (index, entry) in self.entries.iter().enumerate() {
             let at = entry.backing;
@@ -266,8 +270,32 @@ impl Tables {
         // strong subgraph. The ordinary collector moves/marks the
         // unlocked values after this read-only walk.
         use crate::{hash_map::HashMap, hash_set::HashSet};
-        let mut waiting = HashMap::<u32, Vec<usize>>::default();
-        let mut pending = Vec::new();
+        use foldhash::fast::RandomState;
+
+        /// A value that is strong once its owner and its table's backing are.
+        struct Pending {
+            value: u32,
+            missing: u8,
+            /// The links (`wait`) that follow this entry's own in the lists of
+            /// its backing and of its owner, or zero.
+            next: [u32; 2],
+        }
+        /// Make `pending[index]` the first of those waiting for `at`. Links
+        /// name an entry and which of its two lists goes on from there.
+        fn wait(
+            waiting: &mut HashMap<u32, u32, RandomState>,
+            pending: &mut [Pending],
+            at: u32,
+            index: usize,
+            list: usize,
+        ) -> Result<()> {
+            let link = u32::try_from(index * 2 + list + 1)?;
+            pending[index].next[list] = waiting.insert(at, link).unwrap_or(0);
+            Ok(())
+        }
+        // The first link of each unresolved prerequisite.
+        let mut waiting = HashMap::<u32, u32, RandomState>::default();
+        let mut pending = Vec::<Pending>::new();
         for entry in self.selected().map(|i| &self.entries[i]) {
             let moved = location(entry.backing)?;
             let array = if moved != 0 { moved } else { entry.backing };
@@ -284,30 +312,35 @@ impl Tables {
                 if missing == 0 {
                     continue;
                 }
-                let idx = pending.len();
+                let index = pending.len();
+                pending.push(Pending {
+                    value,
+                    missing,
+                    next: [0; 2],
+                });
                 if moved == 0 {
-                    waiting.entry(entry.backing).or_default().push(idx);
+                    wait(&mut waiting, &mut pending, entry.backing, index, 0)?;
                 }
                 if owner_missing {
-                    waiting.entry(owner).or_default().push(idx);
+                    wait(&mut waiting, &mut pending, owner, index, 1)?;
                 }
-                pending.push((missing, value));
             }
         }
         let mut queue = values.clone();
-        let mut seen = HashSet::<u32>::default();
+        let mut seen = HashSet::<u32, RandomState>::default();
         while let Some(at) = queue.pop() {
             if !object(at) || location(at)? != 0 || !seen.insert(at) {
                 continue;
             }
-            if let Some(ready) = waiting.remove(&at) {
-                for i in ready {
-                    let (missing, value) = &mut pending[i];
-                    *missing -= 1;
-                    if *missing == 0 {
-                        values.push(*value);
-                        queue.push(*value);
-                    }
+            let mut link = waiting.get(&at).copied().unwrap_or(0);
+            while let Some(entry) = link.checked_sub(1) {
+                let entry = entry as usize;
+                let ready = &mut pending[entry / 2];
+                link = ready.next[entry % 2];
+                ready.missing -= 1;
+                if ready.missing == 0 {
+                    values.push(ready.value);
+                    queue.push(ready.value);
                 }
             }
             children(at, &mut queue)?;
@@ -374,6 +407,11 @@ impl Tables {
                 e.table |= 1;
                 self.needs_cleanup = true;
             }
+        }
+        // Keep the storage of a selection of ordinary size only.
+        self.selection = minor.unwrap_or_default();
+        if self.selection.capacity() > 4096 {
+            self.selection = Vec::new();
         }
         self.restart_marking();
         self.resolved = true;
