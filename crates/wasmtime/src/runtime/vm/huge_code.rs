@@ -122,6 +122,15 @@ pub(super) unsafe fn move_piece(at: usize, used: &[Range<usize>]) -> bool {
     copy.moved
 }
 
+/// Asks once for the 2 MiB of private memory at `at` to become one huge page,
+/// which changes neither their contents nor who may access them.
+pub(crate) fn collapse(at: *mut core::ffi::c_void) -> bool {
+    // SAFETY: this only changes how the kernel backs the range. It refuses
+    // ranges that are not mapped, and threads that use the memory meanwhile
+    // wait in a page fault.
+    unsafe { libc::madvise(at, HUGE_PAGE, COLLAPSE) == 0 }
+}
+
 /// A huge page that is not in use yet, inside the mapping it was cut from.
 struct Scratch {
     base: *mut core::ffi::c_void,
@@ -158,8 +167,7 @@ impl Scratch {
             if attempt > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
-            // SAFETY: keeps the contents, and nothing else uses the mapping.
-            if unsafe { libc::madvise(self.piece, HUGE_PAGE, COLLAPSE) } == 0 {
+            if collapse(self.piece) {
                 return true;
             }
             if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) {

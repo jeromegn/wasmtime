@@ -67,7 +67,9 @@ tail_tests! {
     large_tail_becomes_a_full => large_tail,
     reuse_dead_prefix_for_large_allocation => replace,
     disable_after_one_tail => disable,
-    reclaim_host_data_at_next_major => host_data,
+    reclaim_host_data_of_the_prefix => host_data,
+    reclaim_fresh_host_data => fresh_host_data,
+    host_references_wait_for_a_tail => sentinel_tail,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -212,6 +214,12 @@ impl Heap {
         assert!(after.minor > before.minor, "{before:?} -> {after:?}");
         assert_eq!((after.tail, after.full), (before.tail, before.full));
         Ok(())
+    }
+
+    /// The next collection, after little garbage.
+    fn minor_or_tail(&mut self) -> Result<()> {
+        self.call("garbage", &[64])?;
+        self.store.gc_minor()
     }
 
     /// Churn until the next tail or full collection.
@@ -596,6 +604,8 @@ fn disable() -> Result<()> {
     heap.tail()
 }
 
+/// Host data that only prefix objects referred to waits for a full collection,
+/// but not as long as other objects do.
 fn host_data() -> Result<()> {
     use std::sync::Arc;
     let mut heap = Heap::new()?;
@@ -607,9 +617,87 @@ fn host_data() -> Result<()> {
         assert_eq!(Arc::strong_count(&payload), 2);
     }
     let before = heap.counts();
+    for _ in 0..4 {
+        heap.tail()?;
+        assert_eq!(Arc::strong_count(&payload), 2);
+    }
     let after = heap.next_major()?;
-    assert_eq!(after.full, before.full + 1);
-    assert_eq!(after.tail, before.tail);
+    assert_eq!((after.tail, after.full), (before.tail + 4, before.full + 1));
     assert_eq!(Arc::strong_count(&payload), 1);
-    heap.tail()
+    // The prefix has none now, so the usual limit applies.
+    for _ in 0..5 {
+        heap.tail()?;
+    }
+    Ok(())
+}
+
+/// Tail collections free the host data of `externref`s that died since the
+/// last full one, wherever they are in the list, and keep the others.
+fn fresh_host_data() -> Result<()> {
+    use std::sync::Arc;
+    let mut heap = Heap::new()?;
+    let payloads: Vec<_> = (0..40usize).map(Arc::new).collect();
+    let mut kept = Vec::new();
+    let mut check = |heap: &mut Heap, kept: &[(usize, OwnedRooted<ExternRef>)]| -> Result<()> {
+        for (i, payload) in payloads.iter().enumerate() {
+            let alive = kept.iter().any(|(k, _)| *k == i);
+            assert_eq!(Arc::strong_count(payload), 1 + usize::from(alive), "{i}");
+        }
+        for (i, reference) in kept {
+            let mut scope = RootScope::new(&mut heap.store);
+            let reference = reference.to_rooted(&mut scope);
+            let data = reference.data(&scope)?.unwrap().downcast_ref::<Arc<usize>>();
+            assert_eq!(data.map(|data| **data), Some(*i));
+        }
+        Ok(())
+    };
+    // Some in the prefix.
+    let make = |heap: &mut Heap, range: std::ops::Range<usize>, kept: &mut Vec<_>| -> Result<()> {
+        for i in range {
+            let mut scope = RootScope::new(&mut heap.store);
+            let reference = ExternRef::new(&mut scope, payloads[i].clone())?;
+            if i % 3 == 0 {
+                kept.push((i, reference.to_owned_rooted(&mut scope)?));
+            }
+        }
+        Ok(())
+    };
+    make(&mut heap, 0..10, &mut kept)?;
+    heap.full()?;
+    check(&mut heap, &kept)?;
+    // Promoted ones, and some that are still in the nursery.
+    make(&mut heap, 10..20, &mut kept)?;
+    heap.minor()?;
+    make(&mut heap, 20..30, &mut kept)?;
+    heap.tail()?;
+    check(&mut heap, &kept)?;
+    // Some that the last collection moved die, and new ones are made.
+    kept.retain(|(i, _)| *i < 10 || i % 2 == 0);
+    make(&mut heap, 30..40, &mut kept)?;
+    heap.tail()?;
+    check(&mut heap, &kept)?;
+    heap.full()?;
+    check(&mut heap, &kept)?;
+    kept.clear();
+    heap.full()?;
+    check(&mut heap, &kept)
+}
+
+/// Promoted `externref`s make a tail collection run although the old space
+/// has room for many more nurseries.
+fn sentinel_tail() -> Result<()> {
+    let mut heap = Heap::new()?;
+    let before = heap.counts();
+    ExternRef::new(&mut RootScope::new(&mut heap.store), ())?;
+    for _ in 0..80 {
+        heap.minor_or_tail()?;
+        let after = heap.counts();
+        assert_eq!(after.full, before.full);
+        if after.tail != before.tail {
+            let (_, nursery, old, ..) = heap.store.gc_heap_quick_stats();
+            assert!(old - heap.prefix_end < 2 * nursery);
+            return Ok(());
+        }
+    }
+    panic!("no collection found the dead reference");
 }

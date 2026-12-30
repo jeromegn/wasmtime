@@ -33,6 +33,11 @@ pub use copying::*;
 // object layout and compiled code, so it comes with the same feature.
 #[cfg(feature = "gc-copying")]
 mod mark_compact;
+#[cfg(all(feature = "gc-copying", has_near_code))]
+mod huge_heap;
+#[cfg(all(feature = "gc-copying", not(has_near_code)))]
+#[path = "enabled/huge_heap_disabled.rs"]
+mod huge_heap;
 #[cfg(feature = "gc-copying")]
 pub use mark_compact::*;
 

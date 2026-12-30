@@ -42,6 +42,7 @@ use super::copying::{
     VMCopyingHeapDataCell, copying_ref, externref_to_copying,
 };
 use crate::runtime::vm::SendSyncPtr;
+use super::huge_heap::HugeHeap;
 use super::trace_infos::TraceInfos;
 use crate::runtime::vm::{
     ExternRefHostDataId, GarbageCollection, GcHeap, GcProgress, GcRootsIter, GcRuntime,
@@ -506,6 +507,9 @@ struct Prefix {
     end: u32,
     remembered: Vec<u64>,
     collections: u8,
+    /// The prefix has `externref`s: those that die are only found by a full
+    /// collection.
+    sentinels: bool,
     /// A failed allocation larger than our guaranteed retry space.
     large_pending: bool,
 }
@@ -513,10 +517,25 @@ struct Prefix {
 impl Prefix {
     const MIN_BYTES: u32 = 8 << 20;
     const MAX_COLLECTIONS: u8 = 16;
+    /// The limit while the prefix has `externref`s, whose host data may be
+    /// large. With the wait for a sentinel collection, a busy server frees the
+    /// data of dead ones after some seconds.
+    const MAX_COLLECTIONS_WITH_SENTINELS: u8 = 4;
 
-    fn reset(&mut self, end: u32) {
+    /// Whether another tail collection may precede the next full one.
+    fn may_stay(&self) -> bool {
+        let limit = if self.sentinels {
+            Self::MAX_COLLECTIONS_WITH_SENTINELS
+        } else {
+            Self::MAX_COLLECTIONS
+        };
+        self.end != 0 && !self.large_pending && self.collections < limit
+    }
+
+    fn reset(&mut self, end: u32, sentinels: bool) {
         self.end = end;
         self.collections = 0;
+        self.sentinels = sentinels;
         self.large_pending = false;
         let cards = (end as usize).div_ceil(CARD_SIZE as usize);
         let words = cards.div_ceil(64);
@@ -907,6 +926,10 @@ struct MarkCompactHeap {
     /// Count of how many no-gc scopes we are currently within.
     no_gc_count: u64,
 
+    /// Huge pages for a generational heap that has settled. In front of
+    /// `memory`, so that dropping the heap cancels the work in there first.
+    huge: HugeHeap,
+
     /// The storage for the GC heap itself.
     memory: Option<crate::vm::Memory>,
 
@@ -1141,6 +1164,7 @@ impl MarkCompactHeap {
             starts: Vec::new(),
             ool_offsets: Default::default(),
             sweep_policy: sweep_policy(),
+            huge: HugeHeap::default(),
             stats: Statistics::default(),
         })
     }
@@ -1632,6 +1656,14 @@ impl MarkCompactHeap {
             return false;
         }
         let room = n.start - n.old_end;
+        !n.full_requested && !n.prefix.large_pending
+            && n.crossing_valid && used <= room && !self.sentinels_due(n)
+    }
+
+    /// Whether promoted sentinels have waited long enough for a collection
+    /// that finds the dead ones.
+    fn sentinels_due(&self, n: &Nursery) -> bool {
+        let room = n.start - n.old_end;
         let nursery_bytes = (self.space_end() - n.start).max(1);
         let ample_headroom = self.capacity() >= LARGE_NURSERY_EXIT_MIN_CAPACITY
             && room > nursery_bytes.saturating_mul(SENTINEL_HEADROOM_NURSERIES);
@@ -1640,13 +1672,11 @@ impl MarkCompactHeap {
         } else {
             MIN_MINORS_BEFORE_SENTINEL_COLLECTION
         };
-        let sentinels_due = n.promoted_extern_refs > 0
+        n.promoted_extern_refs > 0
             && (n.minors_since_major >= sentinel_wait.max(n.major_live / nursery_bytes)
                 || n.promoted_extern_refs
                     >= MIN_PROMOTED_SENTINELS_BEFORE_COLLECTION
-                        .max(n.major_live / LIVE_BYTES_PER_PROMOTED_SENTINEL));
-        !n.full_requested && !n.prefix.large_pending
-            && n.crossing_valid && used <= room && !sentinels_due
+                        .max(n.major_live / LIVE_BYTES_PER_PROMOTED_SENTINEL))
     }
 
     /// A minor collection: copy the nursery objects reachable from the roots
@@ -1869,6 +1899,8 @@ impl MarkCompactHeap {
         log_pause(&self.sweep_policy, "minor", nanoseconds);
         s.minor_nanoseconds += nanoseconds;
         s.max_minor_nanoseconds = s.max_minor_nanoseconds.max(nanoseconds);
+        let base = self.vmmemory.as_ref().unwrap().base.as_ptr().addr();
+        self.huge.after_minor(base, promoted_end, young_start, capacity);
         log::trace!("End minor collection");
         Ok(())
     }
@@ -3060,6 +3092,7 @@ unsafe impl GcHeap for MarkCompactHeap {
             starts,
             ool_offsets,
             sweep_policy: _,
+            huge,
             stats: _,
         } = self;
 
@@ -3074,6 +3107,7 @@ unsafe impl GcHeap for MarkCompactHeap {
         *collect_due = false;
         *starts = Vec::new();
         ool_offsets.clear();
+        huge.cancel();
 
         memory.take().unwrap()
     }
@@ -3373,6 +3407,7 @@ unsafe impl GcHeap for MarkCompactHeap {
                 ("max_minor_collection_nanoseconds", s.max_minor_nanoseconds),
                 ("promoted_bytes", s.promoted_bytes),
                 ("cards_scanned", s.cards_scanned),
+                ("huge_pages", self.huge.pieces()),
             ]);
         }
         rows.extend([
@@ -3527,6 +3562,7 @@ unsafe impl GcHeap for MarkCompactHeap {
         if cfg!(gc_zeal) {
             return Ok(0);
         }
+        self.huge.cancel();
         let end = self.space_end() as usize;
         if let Some(h) = self.holes.as_deref() {
             // A swept heap: the free end of its top run.
@@ -3602,22 +3638,21 @@ unsafe impl GcHeap for MarkCompactHeap {
             && self.nursery.as_deref().is_some_and(|n| n.pretenure);
         let may_sweep = (!rebuild_crossing || estimate_retry) && !requested;
         // Only replace an automatic full collection caused by pressure
-        // from promotions. A forced full, a stopped or swept nursery, or
-        // any host sentinels must retain the ordinary full semantics.
+        // from promotions or by promoted sentinels, most of which die young.
+        // A forced full or a stopped or swept nursery must retain the
+        // ordinary full semantics.
         let tail = !requested
             && rebuild_crossing
             && self.holes.is_none()
             && self.marking.is_none()
-            && self.extern_ref_head.is_none()
             && self.nursery.as_deref().is_some_and(|n| {
-                n.prefix.end != 0
-                    && !n.prefix.large_pending
+                n.prefix.may_stay()
                     && n.crossing_valid
                     && !n.pretenure
-                    && n.prefix.collections < Prefix::MAX_COLLECTIONS
-                    && n.young_extern_refs.is_none()
                     && self.nursery_used() != 0
-                    && n.old_end - n.prefix.end >= (self.capacity() - n.start).saturating_mul(2)
+                    && (self.sentinels_due(n)
+                        || n.old_end - n.prefix.end
+                            >= (self.capacity() - n.start).saturating_mul(2))
             });
         Box::new(MarkCompactCollection {
             tail,
@@ -3649,6 +3684,7 @@ unsafe impl GcHeap for MarkCompactHeap {
     fn take_memory(&mut self) -> crate::vm::Memory {
         debug_assert!(self.is_attached());
         self.vmmemory.take();
+        self.huge.cancel();
         self.memory.take().unwrap()
     }
 
@@ -4588,6 +4624,7 @@ impl MarkCompactCollection<'_, '_> {
         let new_end = self.new_end.min(old_end);
         let capacity = self.heap.capacity();
         let skipped_retry = self.estimate_retry;
+        let sentinels = self.heap.extern_ref_head.is_some();
         if let Some(n) = self.heap.nursery.as_deref_mut() {
             // Everything live is now old, below `new_end`.
             n.old_end = new_end.max(ALIGN);
@@ -4596,7 +4633,7 @@ impl MarkCompactCollection<'_, '_> {
             } else {
                 n.major_live = live_for_growth(new_end, self.marking_allocated);
                 let keep = n.tail_collections && self.rebuild_crossing && new_end >= Prefix::MIN_BYTES;
-                n.prefix.reset(if keep { new_end } else { 0 });
+                n.prefix.reset(if keep { new_end } else { 0 }, sentinels);
             }
             n.minors_since_major = 0;
             n.promoted_extern_refs = 0;
@@ -4921,11 +4958,11 @@ mod tests {
 /// has none, the kernel's `defrag=madvise` setting (the usual one) makes
 /// each fault in an advised range stall in direct compaction, usually to
 /// fall back to 4 KiB pages anyway: that cost far more than it saved, so the
-/// advice is off by default (docs/startup-faults.md). Only the 2 MiB-aligned
-/// part of the range can be backed by huge pages; growth calls this again
-/// for the new range.
+/// advice is off by default, and `huge_heap.rs` asks once the heap has
+/// settled. Only the 2 MiB-aligned part of the range can be backed by huge
+/// pages; growth calls this again for the new range.
 fn offscript_advise_hugepages(base: *mut u8, len: usize) {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "std"))]
     {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ON.get_or_init(|| std::env::var("OFFSCRIPT_GC_HUGEPAGES").as_deref() == Ok("1")) {
@@ -4939,6 +4976,6 @@ fn offscript_advise_hugepages(base: *mut u8, len: usize) {
             libc::madvise(base.cast(), len, libc::MADV_HUGEPAGE);
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(all(target_os = "linux", feature = "std")))]
     let _ = (base, len);
 }
