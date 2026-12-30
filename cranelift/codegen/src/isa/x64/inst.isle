@@ -3985,9 +3985,10 @@
 (rule 1 (is_nonzero_cmp (uextend _ (icmp _ cc a b))) (emit_cmp cc a b))
 (rule 0 (is_nonzero_cmp val) (is_nonzero val))
 
-;; Offscript: `is_nonzero_cmp` for `brif`, which can also fold a load on the left
-;; of an integer compare, a narrow load on either side, or a load compared with
-;; an immediate. `X64Backend::can_sink_load_into_branch` lets a load sink here.
+;; Offscript: `is_nonzero_cmp` for `brif`, `trapz` and `trapnz`, which can also
+;; fold a load on the left of an integer compare, a narrow load on either side,
+;; or a load compared with or masked by an immediate.
+;; `X64Backend::can_sink_load_into_branch` lets a load sink into a `brif`.
 ;;
 ;; Each rule reads exactly the load's own width, and sinks at most one load.
 ;; If both operands are loads, only the later one is next to the branch, so
@@ -4040,6 +4041,27 @@
       (CondResult.CC (x64_cmpl_mi_sxb a b) cc))
 (rule 4 (emit_brif_cmp $I64 cc (sinkable_load_64 a) (simm32_from_value (is_simm8 b)))
       (CondResult.CC (x64_cmpq_mi_sxb a b) cc))
+
+;; The same with the immediate on the left, as in the bounds check of an array
+;; access with a constant index: swap the operands, and the condition.
+(rule 5 (emit_brif_cmp $I32 cc (simm32_from_value (is_imm32 a)) (sinkable_load_32 b))
+      (CondResult.CC (x64_cmpl_mi b a) (intcc_swap_args cc)))
+(rule 6 (emit_brif_cmp $I32 cc (simm32_from_value (is_simm8 a)) (sinkable_load_32 b))
+      (CondResult.CC (x64_cmpl_mi_sxb b a) (intcc_swap_args cc)))
+(rule 5 (emit_brif_cmp $I64 cc (simm32_from_value (is_simm32 a)) (sinkable_load_64 b))
+      (CondResult.CC (x64_cmpq_mi b a) (intcc_swap_args cc)))
+(rule 6 (emit_brif_cmp $I64 cc (simm32_from_value (is_simm8 a)) (sinkable_load_64 b))
+      (CondResult.CC (x64_cmpq_mi_sxb b a) (intcc_swap_args cc)))
+
+;; A load of which some bits are tested: `test $mask, mem`.
+(rule 7 (emit_brif_cmp $I32 (IntCC.NotEqual)
+                       (band _ (sinkable_load_32 a) (simm32_from_value (is_imm32 b)))
+                       (u64_from_iconst 0))
+      (CondResult.CC (x64_testl_mi a b) (CC.NZ)))
+(rule 7 (emit_brif_cmp $I32 (IntCC.Equal)
+                       (band _ (sinkable_load_32 a) (simm32_from_value (is_imm32 b)))
+                       (u64_from_iconst 0))
+      (CondResult.CC (x64_testl_mi a b) (CC.Z)))
 
 (decl is_nonzero_band (Type Value Value) CondResult)
 (rule 0 (is_nonzero_band ty a b) (CondResult.CC (x64_test ty a b) (CC.NZ)))

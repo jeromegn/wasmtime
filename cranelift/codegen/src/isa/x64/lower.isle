@@ -1936,7 +1936,7 @@
 ;;;; Rules for `trapz` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 (rule (lower (trapz val code))
-  (side_effect (trap_if_cond (cond_invert (is_nonzero_cmp val)) code)))
+  (side_effect (trap_if_cond (cond_invert (brif_cond val)) code)))
 
 (decl trap_if_cond (CondResult TrapCode) SideEffectNoResult)
 (rule (trap_if_cond (CondResult.CC producer cc) tc)
@@ -1949,7 +1949,7 @@
 ;;;; Rules for `trapnz` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 (rule (lower (trapnz val code))
-  (side_effect (trap_if_cond (is_nonzero_cmp val) code)))
+  (side_effect (trap_if_cond (brif_cond val) code)))
 
 ;;;; Rules for `uadd_overflow_trap` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 

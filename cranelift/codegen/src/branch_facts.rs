@@ -17,6 +17,10 @@
 //!   a condition known along that edge (a constant block argument, or a fact)
 //!   goes to that branch's target instead ("threading").
 //!
+//! A condition `a | b` is known when either half is known to hold or neither
+//! does; when one half is known not to hold, only the other is tested. A false
+//! `a | b` and a true `a & b` make facts of both halves.
+//!
 //! Facts name SSA values, which never change, so a fact holds wherever the
 //! walk carries it. A block with a predecessor that has not been walked yet
 //! (a loop header) starts with no facts.
@@ -68,6 +72,8 @@ type Facts = Rc<Vec<(Key, bool)>>;
 
 /// Facts kept per block; older ones are dropped beyond this.
 const MAX_FACTS: usize = 48;
+/// Levels of `|` and `&` that a condition is taken apart into.
+const MAX_HALVES: u32 = 3;
 /// Blocks an edge may be threaded past.
 const MAX_HOPS: usize = 8;
 /// Largest block an edge may be threaded past, in instructions.
@@ -230,11 +236,90 @@ impl<'a> Pass<'a> {
         }
     }
 
-    fn decide(&self, cond: Cond, facts: &[(Key, bool)]) -> Option<bool> {
-        match cond {
-            Cond::Const(value) => Some(value),
-            Cond::Key(key, when) => lookup(facts, key).map(|known| known == when),
+    /// The halves of `a | b` (`true`) or `a & b` (`false`).
+    fn halves(&self, value: Value) -> Option<(bool, Value, Value)> {
+        match self.func.dfg.insts[self.func.dfg.value_def(value).inst()?] {
+            InstructionData::Binary { opcode: Opcode::Bor, args: [a, b] } => Some((true, a, b)),
+            InstructionData::Binary { opcode: Opcode::Band, args: [a, b] } => Some((false, a, b)),
+            _ => None,
         }
+    }
+
+    fn decide(
+        &self,
+        cond: Cond,
+        subst: &[(Value, Value)],
+        facts: &[(Key, bool)],
+        depth: u32,
+    ) -> Option<bool> {
+        let (key, when) = match cond {
+            Cond::Const(value) => return Some(value),
+            Cond::Key(key, when) => (key, when),
+        };
+        if let Some(known) = lookup(facts, key) {
+            return Some(known == when);
+        }
+        let Key::NonZero(value) = key else {
+            return None;
+        };
+        if depth > MAX_HALVES {
+            return None;
+        }
+        let (either, a, b) = self.halves(value)?;
+        let half = |half| self.decide(self.canon(half, subst, 0), subst, facts, depth + 1);
+        let known = match (half(a), half(b)) {
+            // One half decides: a true one of `a | b`, a false one of `a & b`.
+            (Some(known), _) | (_, Some(known)) if known == either => known,
+            (Some(false), Some(false)) => false,
+            _ => return None,
+        };
+        Some(known == when)
+    }
+
+    /// Add what follows from `cond` being `outcome`.
+    fn learn(&self, facts: &mut Vec<(Key, bool)>, cond: Cond, outcome: bool, depth: u32) {
+        let Cond::Key(key, when) = cond else {
+            return;
+        };
+        let holds = when == outcome;
+        add_fact(facts, key, holds);
+        if let Key::NonZero(value) = key
+            && depth <= MAX_HALVES
+            && let Some((either, a, b)) = self.halves(value)
+            && either != holds
+        {
+            for half in [a, b] {
+                self.learn(facts, self.canon(half, &[], 0), holds, depth + 1);
+            }
+        }
+    }
+
+    /// The part of the condition `value` that `facts` leave open: `b` of
+    /// `a | b` if `a` is known not to hold.
+    fn open_part(&self, mut value: Value, facts: &[(Key, bool)]) -> Value {
+        for _ in 0..=MAX_HALVES {
+            let mut plain = self.func.dfg.resolve_aliases(value);
+            while let Some(inst) = self.func.dfg.value_def(plain).inst()
+                && let InstructionData::Unary { opcode: Opcode::Uextend, arg } =
+                    self.func.dfg.insts[inst]
+            {
+                plain = self.func.dfg.resolve_aliases(arg);
+            }
+            let Some((true, a, b)) = self.halves(plain) else {
+                break;
+            };
+            let fails = |half| {
+                self.decide(self.canon(half, &[], 0), &[], facts, 0) == Some(false)
+            };
+            value = if fails(a) {
+                b
+            } else if fails(b) {
+                a
+            } else {
+                break;
+            };
+        }
+        value
     }
 
     /// Follows `(block, args)` past blocks whose branch is decided by `facts`.
@@ -269,7 +354,7 @@ impl<'a> Pass<'a> {
             let call = match &self.func.dfg.insts[terminator] {
                 InstructionData::Jump { destination, .. } => *destination,
                 InstructionData::Brif { arg, blocks, .. } => {
-                    match self.decide(self.canon(*arg, &subst, 0), facts) {
+                    match self.decide(self.canon(*arg, &subst, 0), &subst, facts, 0) {
                         Some(true) => blocks[0],
                         Some(false) => blocks[1],
                         None => break,
@@ -431,18 +516,20 @@ impl<'a> Pass<'a> {
                 InstructionData::CondTrap { opcode: Opcode::Trapnz, arg, .. } => (arg, true),
                 _ => continue,
             };
-            let cond = self.canon(arg, &[], 0);
-            match self.decide(cond, &facts) {
+            let open = self.open_part(arg, &facts);
+            if open != arg
+                && let InstructionData::CondTrap { arg, .. } = &mut self.func.dfg.insts[inst]
+            {
+                *arg = open;
+            }
+            let cond = self.canon(open, &[], 0);
+            match self.decide(cond, &[], &facts, 0) {
                 Some(value) if value != traps_when => {
                     self.func.layout.remove_inst(inst);
                     self.changed = true;
                 }
                 Some(_) => {}
-                None => {
-                    if let Cond::Key(key, when) = cond {
-                        add_fact(&mut facts, key, when != traps_when);
-                    }
-                }
+                None => self.learn(&mut facts, cond, !traps_when, 0),
             }
         }
 
@@ -459,9 +546,7 @@ impl<'a> Pass<'a> {
                         targets.into_iter().zip(fork(facts)).enumerate()
                     {
                         self.incoming[next].expected += 1;
-                        if let Cond::Key(key, when) = cond {
-                            add_fact(&mut edge, key, when == (index == 0));
-                        }
+                        self.learn(&mut edge, cond, index == 0, 0);
                         let next_call = self.func.dfg.block_call(next, next_args.iter());
                         calls[index] = self.finish_edge(block, next_call, edge);
                     }
@@ -476,8 +561,9 @@ impl<'a> Pass<'a> {
                 }
             }
             InstructionData::Brif { arg, blocks, .. } => {
+                let arg = self.open_part(arg, &facts);
                 let cond = self.canon(arg, &[], 0);
-                match self.decide(cond, &facts) {
+                match self.decide(cond, &[], &facts, 0) {
                     Some(value) => {
                         let (taken, other) = if value { (blocks[0], blocks[1]) } else { (blocks[1], blocks[0]) };
                         let other = other.block(&self.func.dfg.value_lists);
@@ -490,9 +576,7 @@ impl<'a> Pass<'a> {
                     None => {
                         let mut calls = blocks;
                         for (index, mut edge) in fork(facts).into_iter().enumerate() {
-                            if let Cond::Key(key, when) = cond {
-                                add_fact(&mut edge, key, when == (index == 0));
-                            }
+                            self.learn(&mut edge, cond, index == 0, 0);
                             calls[index] = self.finish_edge(block, blocks[index], edge);
                         }
                         self.func.dfg.insts[terminator] =
