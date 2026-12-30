@@ -86,6 +86,7 @@ pub fn compile<B: LowerBackend + TargetIsa>(
                 err
             })
             .expect("register allocation");
+        super::move_cleanup::clean(&vcode, &mut regalloc_ctx.output);
 
         let saved = vcode.abi.callee_saved_int_regs();
         if saved != regalloc2::PRegSet::empty() {

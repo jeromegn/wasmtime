@@ -1,0 +1,139 @@
+test interpret
+test run
+set enable_llvm_abi_extensions
+set regalloc_checker=true
+target x86_64
+target aarch64
+
+;; The register allocator connects the pieces of a value's live range with
+;; moves, spills and reloads. Removing and postponing some of them must leave
+;; every operand with its value, on every path.
+
+function %mix(i64, i64) -> i64 tail {
+block0(v0: i64, v1: i64):
+    v901 = iconst.i64 31
+    v2 = imul v0, v901
+    v3 = iadd v2, v1
+    return v3
+}
+
+;; Values that live across a call on one path only: stored for it, and still in
+;; their registers on the other.
+function %one_path(i64, i64, i64, i64, i32) -> i64 tail {
+    fn0 = colocated %mix(i64, i64) -> i64 tail
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i32):
+    v902 = iconst.i64 3
+    v5 = imul v0, v902
+    v903 = iconst.i64 5
+    v6 = imul v1, v903
+    v904 = iconst.i64 7
+    v7 = imul v2, v904
+    v905 = iconst.i64 11
+    v8 = imul v3, v905
+    brif v4, block1, block2(v5)
+block1:
+    v9 = call fn0(v7, v8)
+    v10 = call fn0(v9, v6)
+    jump block2(v10)
+block2(v11: i64):
+    v12 = isub v11, v6
+    v13 = isub v7, v8
+    v14 = imul v12, v13
+    v15 = iadd v14, v5
+    v16 = bxor v15, v0
+    return v16
+}
+; run: %one_path(1, 2, 3, 4, 0) == 165
+; run: %one_path(1, 2, 3, 4, 1) == -495531
+
+;; A loop that swaps its values, with a call in one of its arms and more values
+;; than registers around it.
+function %swaps(i64, i64, i64) -> i64 tail {
+    fn0 = colocated %mix(i64, i64) -> i64 tail
+block0(v0: i64, v1: i64, v2: i64):
+    v906 = iconst.i64 1
+    v3 = iadd v0, v906
+    v907 = iconst.i64 2
+    v4 = iadd v0, v907
+    v908 = iconst.i64 3
+    v5 = iadd v0, v908
+    v909 = iconst.i64 4
+    v6 = iadd v0, v909
+    v910 = iconst.i64 5
+    v7 = iadd v0, v910
+    v911 = iconst.i64 6
+    v8 = iadd v0, v911
+    v912 = iconst.i64 7
+    v9 = iadd v0, v912
+    v913 = iconst.i64 8
+    v10 = iadd v0, v913
+    v914 = iconst.i64 9
+    v11 = iadd v0, v914
+    v915 = iconst.i64 10
+    v12 = iadd v0, v915
+    v916 = iconst.i64 11
+    v13 = iadd v0, v916
+    v917 = iconst.i64 12
+    v14 = iadd v0, v917
+    v15 = iconst.i64 0
+    jump block1(v2, v0, v1, v15)
+block1(v20: i64, v21: i64, v22: i64, v23: i64):
+    v918 = iconst.i64 3
+    v24 = band v20, v918
+    brif v24, block2, block3
+block2:
+    v25 = iadd v23, v21
+    jump block4(v25)
+block3:
+    v26 = call fn0(v21, v22)
+    v27 = bxor v26, v23
+    jump block4(v27)
+block4(v28: i64):
+    v919 = iconst.i64 -1
+    v29 = iadd v20, v919
+    brif v29, block1(v29, v22, v21, v28), block5
+block5:
+    v30 = iadd v3, v4
+    v31 = iadd v30, v5
+    v32 = iadd v31, v6
+    v33 = iadd v32, v7
+    v34 = iadd v33, v8
+    v35 = iadd v34, v9
+    v36 = iadd v35, v10
+    v37 = iadd v36, v11
+    v38 = iadd v37, v12
+    v39 = iadd v38, v13
+    v40 = iadd v39, v14
+    v41 = isub v40, v28
+    v42 = iadd v41, v21
+    return v42
+}
+; run: %swaps(1, 2, 1) == 90
+; run: %swaps(1, 2, 2) == 89
+; run: %swaps(1, 2, 9) == -38
+
+;; Integers, floats and a stored value that a loop reads again.
+function %loop_slots(i64, f64) -> f64 tail {
+    fn0 = colocated %mix(i64, i64) -> i64 tail
+block0(v0: i64, v1: f64):
+    v2 = f64const 0x1.0p0
+    v3 = fadd v1, v2
+    v920 = iconst.i64 40
+    v4 = iadd v0, v920
+    jump block1(v0, v1)
+block1(v5: i64, v6: f64):
+    v7 = call fn0(v5, v4)
+    v8 = fcvt_from_sint.f64 v7
+    v9 = fadd v6, v8
+    v10 = fmul v9, v3
+    v921 = iconst.i64 -1
+    v11 = iadd v5, v921
+    brif v11, block1(v11, v10), block2(v10)
+block2(v12: f64):
+    v13 = fsub v12, v1
+    v14 = fcvt_from_sint.f64 v4
+    v15 = fadd v13, v14
+    return v15
+}
+; run: %loop_slots(1, 0x1.0p0) == 0x1.74p7
+; run: %loop_slots(3, 0x1.0p1) == 0x1.346p12

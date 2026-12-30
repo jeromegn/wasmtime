@@ -15,8 +15,7 @@ block0(v0: i8x16):
 ; block0:
 ;   movdqa %xmm0, %xmm4
 ;   movdqu (%rip), %xmm0
-;   movdqa %xmm4, %xmm5
-;   pmaddubsw %xmm5, %xmm0
+;   pmaddubsw %xmm4, %xmm0
 ;   movq %rbp, %rsp
 ;   popq %rbp
 ;   retq
@@ -28,11 +27,12 @@ block0(v0: i8x16):
 ; block1: ; offset 0x4
 ;   movdqa %xmm0, %xmm4
 ;   movdqu 0x10(%rip), %xmm0
-;   movdqa %xmm4, %xmm5
-;   pmaddubsw %xmm5, %xmm0
+;   pmaddubsw %xmm4, %xmm0
 ;   movq %rbp, %rsp
 ;   popq %rbp
 ;   retq
+;   addb %al, (%rax)
+;   addb %al, (%rax)
 ;   addb %al, (%rax)
 ;   addl %eax, (%rcx)
 ;   addl %eax, (%rcx)

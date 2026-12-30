@@ -288,6 +288,7 @@ pub use vcode::*;
 pub mod compile;
 mod context_home;
 mod leaf_regs;
+mod move_cleanup;
 pub use compile::*;
 pub mod blockorder;
 pub use blockorder::*;

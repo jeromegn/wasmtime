@@ -14,10 +14,10 @@ block0(v0: i64):
 ;   movq %rsp, %rbp
 ; block0:
 ;   movq %rdi, %rcx
-;   movq %rcx, %rdx
-;   movq %rcx, %rsi
-;   call    *%rcx
-;   call    *%rcx
+;   movq %rdi, %rdx
+;   movq %rdi, %rsi
+;   call    *%rdi
+;   call    *%rdi
 ;   movq %rbp, %rsp
 ;   popq %rbp
 ;   retq
@@ -28,10 +28,10 @@ block0(v0: i64):
 ;   movq %rsp, %rbp
 ; block1: ; offset 0x4
 ;   movq %rdi, %rcx
-;   movq %rcx, %rdx
-;   movq %rcx, %rsi
-;   callq *%rcx
-;   callq *%rcx
+;   movq %rdi, %rdx
+;   movq %rdi, %rsi
+;   callq *%rdi
+;   callq *%rdi
 ;   movq %rbp, %rsp
 ;   popq %rbp
 ;   retq

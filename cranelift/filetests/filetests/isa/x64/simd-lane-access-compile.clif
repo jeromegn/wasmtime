@@ -330,8 +330,7 @@ block0(v0: f32):
 ;   movdqa %xmm0, %xmm5
 ;   uninit  %xmm0
 ;   xorps %xmm0, %xmm0
-;   movdqa %xmm5, %xmm7
-;   movss %xmm7, %xmm0
+;   movss %xmm5, %xmm0
 ;   movq %rbp, %rsp
 ;   popq %rbp
 ;   retq
@@ -343,8 +342,7 @@ block0(v0: f32):
 ; block1: ; offset 0x4
 ;   movdqa %xmm0, %xmm5
 ;   xorps %xmm0, %xmm0
-;   movdqa %xmm5, %xmm7
-;   movss %xmm7, %xmm0
+;   movss %xmm5, %xmm0
 ;   movq %rbp, %rsp
 ;   popq %rbp
 ;   retq

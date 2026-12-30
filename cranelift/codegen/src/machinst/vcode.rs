@@ -2127,6 +2127,11 @@ impl<I: VCodeInst> RegallocFunction for VCode<I> {
         // vregs (RealRegs) may occur more than once.
         true
     }
+
+    /// Offscript: spills, reloads and moves belong into cold blocks.
+    fn is_block_cold(&self, block: BlockIndex) -> bool {
+        self.block_order.is_cold(block)
+    }
 }
 
 impl<I: VCodeInst> Debug for VRegAllocator<I> {
