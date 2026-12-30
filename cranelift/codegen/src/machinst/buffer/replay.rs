@@ -117,6 +117,14 @@ enum Event {
     StartSrcLoc(RelSourceLoc),
     EndSrcLoc,
     EndBlock,
+    /// Creates a label. Followed by this many bytes of code, which end up out
+    /// of line.
+    DeferCode {
+        len: u32,
+        jump_at: u32,
+        kind: u8,
+        target: LabelRef,
+    },
 }
 
 /// A `MachExceptionHandler`.
@@ -396,6 +404,25 @@ impl Recorder {
     pub(super) fn defer_trap(&mut self, label: MachLabel, code: TrapCode) -> Option<()> {
         self.define_label(label)?;
         self.event(Event::DeferTrap(code))
+    }
+
+    pub(super) fn defer_code(
+        &mut self,
+        label: MachLabel,
+        bytes: &[u8],
+        jump_at: CodeOffset,
+        kind: Option<u8>,
+        target: MachLabel,
+    ) -> Option<()> {
+        let target = self.label(target)?;
+        self.define_label(label)?;
+        self.event(Event::DeferCode {
+            len: u32::try_from(bytes.len()).ok()?,
+            jump_at,
+            kind: kind?,
+            target,
+        })?;
+        self.put_bytes(bytes)
     }
 
     pub(super) fn bind_label(&mut self, label: MachLabel) -> Option<()> {
@@ -813,6 +840,17 @@ impl<I: VCodeInst> MachBuffer<I> {
                 self.start_srcloc(loc);
             }
             Event::EndSrcLoc => self.end_srcloc(),
+            Event::DeferCode {
+                len,
+                jump_at,
+                kind,
+                target,
+            } => {
+                let target = resolve(target, blocks, labels)?;
+                let kind = I::LabelUse::from_replay_tag(kind)?;
+                let bytes = events.bytes(len)?;
+                labels.push(self.defer_code(bytes, jump_at, kind, target));
+            }
             Event::EndBlock => return Some(false),
         }
         Some(true)
@@ -916,6 +954,12 @@ mod tests {
             // Only a branch, which the labels are redirected past.
             3 => jmp(buffer, block(4)),
             4 => {
+                // Out-of-line code that comes back.
+                let done = buffer.get_label();
+                let code = [0x90, 0x90, 0xe9, 0, 0, 0, 0];
+                let rare = buffer.defer_code(&code, 3, LabelUse::JmpRel32, done);
+                plain_jcc(buffer, 0, rare);
+                buffer.bind_label(done, ctrl_plane);
                 jcc(buffer, 2, block(1));
                 jmp(buffer, block(6));
             }

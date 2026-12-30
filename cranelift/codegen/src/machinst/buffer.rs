@@ -367,6 +367,8 @@ pub struct MachBuffer<I: VCodeInst> {
     pending_constants_size: CodeOffset,
     /// Traps that must be emitted at some point.
     pending_traps: SmallVec<[MachLabelTrap; 16]>,
+    /// Offscript: rarely executed parts of instructions, for the next island.
+    pending_code: Vec<MachLabelCode<I>>,
     /// Fixups that haven't yet been flushed into `fixup_records` below and may
     /// be related to branches that are chomped. These all get added to
     /// `fixup_records` during island emission.
@@ -634,6 +636,7 @@ impl<I: VCodeInst> MachBuffer<I> {
             pending_constants: SmallVec::new(),
             pending_constants_size: 0,
             pending_traps: SmallVec::new(),
+            pending_code: Vec::new(),
             pending_fixup_records: SmallVec::new(),
             pending_fixup_deadline: u32::MAX,
             fixup_records: Default::default(),
@@ -1562,6 +1565,38 @@ impl<I: VCodeInst> MachBuffer<I> {
         // preserves all semantics.
     }
 
+    /// Offscript: emit `bytes` where deferred traps go, so that the
+    /// instruction which needs them only rarely falls through when it does not.
+    /// They end with a jump to `target`, whose label use of this `kind` is at
+    /// `jump_at`, and refer to nothing else. Returns the label to branch to.
+    ///
+    /// They must neither trap nor call: no metadata describes them.
+    pub fn defer_code(
+        &mut self,
+        bytes: &[u8],
+        jump_at: CodeOffset,
+        kind: I::LabelUse,
+        target: MachLabel,
+    ) -> MachLabel {
+        let label = self.new_label();
+        record!(self, |recorder, _| recorder.defer_code(
+            label,
+            bytes,
+            jump_at,
+            kind.replay_tag(),
+            target
+        ));
+        self.pending_code.push(MachLabelCode {
+            label,
+            bytes: bytes.into(),
+            jump_at,
+            kind,
+            target,
+            loc: self.cur_srcloc.map(|(_start, loc)| loc),
+        });
+        label
+    }
+
     /// Emit a trap at some point in the future with the specified code and
     /// stack map.
     ///
@@ -1628,7 +1663,8 @@ impl<I: VCodeInst> MachBuffer<I> {
         let island_worst_case_size = max_veneer_count
             .saturating_mul(I::LabelUse::worst_case_veneer_size())
             + self.pending_constants_size
-            + (self.pending_traps.len() * I::TRAP_OPCODE.len()) as u32;
+            + (self.pending_traps.len() * I::TRAP_OPCODE.len()) as u32
+            + self.pending_code.iter().map(|code| code.bytes.len() as u32).sum::<u32>();
         self.cur_offset()
             .saturating_add(distance)
             .saturating_add(island_worst_case_size)
@@ -1735,6 +1771,20 @@ impl<I: VCodeInst> MachBuffer<I> {
         // Note that traps are placed first since this typically happens at the
         // end of the function and for disassemblers we try to keep all the code
         // contiguously together.
+        for code in mem::take(&mut self.pending_code) {
+            if let Some(loc) = code.loc {
+                self.start_srcloc(loc);
+            }
+            self.align_to(I::LabelUse::ALIGN);
+            self.bind_label(code.label, ctrl_plane);
+            let at = self.cur_offset() + code.jump_at;
+            self.put_data(&code.bytes);
+            self.use_label_at_offset(at, code.target, code.kind);
+            if code.loc.is_some() {
+                self.end_srcloc();
+            }
+        }
+
         trace!("emitting pending traps: {:?}", self.pending_traps);
         for MachLabelTrap { label, code, loc } in mem::take(&mut self.pending_traps) {
             // If this trap has source information associated with it then
@@ -1898,6 +1948,7 @@ impl<I: VCodeInst> MachBuffer<I> {
     ) {
         while !self.pending_constants.is_empty()
             || !self.pending_traps.is_empty()
+            || !self.pending_code.is_empty()
             || !self.fixup_records.is_empty()
             || !self.pending_fixup_records.is_empty()
         {
@@ -2416,6 +2467,20 @@ struct MachLabelTrap {
     /// The code associated with this trap.
     code: TrapCode,
     /// An optional source location to assign for this trap.
+    loc: Option<RelSourceLoc>,
+}
+
+/// Offscript: a rarely executed part of an instruction, emitted like a deferred
+/// trap. Its only label use is the jump back.
+#[derive(Debug)]
+struct MachLabelCode<I: VCodeInst> {
+    /// Refers to the first byte.
+    label: MachLabel,
+    bytes: Box<[u8]>,
+    /// Where in `bytes` the use of `target` is.
+    jump_at: CodeOffset,
+    kind: I::LabelUse,
+    target: MachLabel,
     loc: Option<RelSourceLoc>,
 }
 

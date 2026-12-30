@@ -108,6 +108,27 @@ Effect: instruction counts are unchanged, and only cycles move.
   The cheaper result by estimated block frequency is kept. Off with
   `OFFSCRIPT_LEAF_REGS=0`, and in functions without `stack_limit_slack_log2`.
 
+  With a profile, block counts decide instead, and every function that uses
+  such registers is tried with fewer of them. A guided function is also tried
+  with other orders of the caller-saved registers (those that hot instructions
+  name last) and with rarely run blocks marked as cold for the allocator.
+
+- Moves of the register allocator: `src/machinst/move_cleanup.rs` (new),
+  `src/machinst/compile.rs`. A pass over the finished allocation reads values
+  from the register that already has them, drops moves that nothing reads, and
+  moves those that only some successors of a block need into these. It needs
+  no other register and executes no more moves on any path. The register
+  allocation checker (`regalloc_checker`) accepts its results. Off with
+  `OFFSCRIPT_MOVE_CLEANUP=0`; caches do not key on it.
+  Test: `filetests/runtests/offscript-move-cleanup.clif`.
+
+- Saturating conversions: `MachBuffer::defer_code` in `src/machinst/buffer.rs`
+  and `buffer/replay.rs`, `saturate` in `src/isa/x64/inst/emit.rs`. The part
+  of a float-to-signed conversion that handles NaN and overflow is emitted
+  with the deferred traps, so that a conversion in range takes no branch.
+  Tests: `filetests/isa/x64/fcvt.clif`, `filetests/runtests/conversion.clif`,
+  and the block orders in `buffer/replay.rs`.
+
 - Light entry sequences: the `stack_limit_slack_log2` setting,
   `FunctionStencil::bounded_stack`, `src/machinst/abi.rs`,
   `src/isa/x64/abi.rs`, `src/inline.rs`. With a slack of 2^n bytes below the

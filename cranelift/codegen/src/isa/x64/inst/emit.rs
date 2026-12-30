@@ -37,6 +37,77 @@ fn one_way_jmp(sink: &mut MachBuffer<Inst>, cc: CC, label: MachLabel) {
     debug_assert_eq!(sink.cur_offset(), cond_disp_off + 4);
 }
 
+/// Offscript: what a saturating `CvtFloatToSintSeq` does when the truncation of
+/// `src` overflowed and left INT_MIN in `dst`. Returns code that ends with a
+/// jump back, and where to patch its target.
+fn saturate(
+    src_size: OperandSize,
+    dst_size: OperandSize,
+    src: Reg,
+    dst: Writable<Reg>,
+    tmp_xmm: Writable<Reg>,
+    info: &EmitInfo,
+    state: &mut EmitState,
+) -> (Vec<u8>, CodeOffset) {
+    // Emits the following sequence:
+    //
+    // ;; check for NaN
+    // cmpss/cmpsd %src, %src
+    // jnp not_nan
+    // xor %dst, %dst
+    // jmp back
+    //
+    // ;; positive inputs get saturated to INT_MAX; negative ones to INT_MIN, which is
+    // ;; already in %dst.
+    // not_nan:
+    // xorpd %tmp_xmm, %tmp_xmm
+    // cmpss/cmpsd %src, %tmp_xmm
+    // jnb back
+    // mov/movaps $INT_MAX, %dst
+    //
+    // back:
+    // jmp ...
+    let mut code = MachBuffer::<Inst>::new();
+    let sink = &mut code;
+    let compare = |left: Reg, right: Reg| -> AsmInst {
+        match src_size {
+            OperandSize::Size64 => asm::inst::ucomisd_a::new(left, right).into(),
+            OperandSize::Size32 => asm::inst::ucomiss_a::new(left, right).into(),
+            _ => unreachable!(),
+        }
+    };
+    let not_nan = sink.get_label();
+    let back = sink.get_label();
+
+    compare(src, src).emit(sink, info, state);
+    one_way_jmp(sink, CC::NP, not_nan);
+    let zero: AsmInst = match dst_size {
+        OperandSize::Size32 => asm::inst::xorl_rm::new(dst, dst).into(),
+        OperandSize::Size64 => asm::inst::xorq_rm::new(dst, dst).into(),
+        _ => unreachable!(),
+    };
+    zero.emit(sink, info, state);
+    one_way_jmp(sink, CC::Z, back); // always, after the `xor`
+
+    sink.bind_label(not_nan, state.ctrl_plane_mut());
+    asm::inst::xorpd_a::new(tmp_xmm, tmp_xmm.to_reg()).emit(sink, info, state);
+    compare(tmp_xmm.to_reg(), src).emit(sink, info, state);
+    one_way_jmp(sink, CC::NB, back);
+    let max = match dst_size {
+        OperandSize::Size64 => 0x7fffffffffffffff,
+        _ => 0x7fffffff,
+    };
+    Inst::imm(dst_size, max, dst).emit(sink, info, state);
+    sink.bind_label(back, state.ctrl_plane_mut());
+
+    let code = code.finish(&Default::default(), state.ctrl_plane_mut());
+    let mut bytes = code.data().to_vec();
+    bytes.push(0xe9); // jmp rel32
+    let jump_at = bytes.len() as CodeOffset;
+    bytes.extend([0; 4]);
+    (bytes, jump_at)
+}
+
 /// Like `one_way_jmp` above emitting a conditional jump, but also using
 /// `MachBuffer::add_cond_branch`.
 fn cond_jmp(sink: &mut MachBuffer<Inst>, cc: CC, label: MachLabel) {
@@ -1015,21 +1086,7 @@ pub(crate) fn emit(
             // cmp %dst, 1
             // jno done
             //
-            // Then, for saturating conversions:
-            //
-            // ;; check for NaN
-            // cmpss/cmpsd %src, %src
-            // jnp not_nan
-            // xor %dst, %dst
-            //
-            // ;; positive inputs get saturated to INT_MAX; negative ones to INT_MIN, which is
-            // ;; already in %dst.
-            // xorpd %tmp_xmm, %tmp_xmm
-            // cmpss/cmpsd %src, %tmp_xmm
-            // jnb done
-            // mov/movaps $INT_MAX, %dst
-            //
-            // done:
+            // or, for saturating conversions, `jo` to what `saturate` returns.
             //
             // Then, for non-saturating conversions:
             //
@@ -1073,6 +1130,20 @@ pub(crate) fn emit(
 
             let done = sink.get_label();
 
+            // Offscript: the input rarely overflows, so what then replaces the
+            // result goes out of line, and other inputs fall through.
+            if *is_saturating {
+                cvtt_op(dst, src).emit(sink, info, state);
+                Inst::cmp_mi_sxb(*dst_size, Gpr::unwrap_new(dst.to_reg()), 1)
+                    .emit(sink, info, state);
+                let (bytes, jump_at) =
+                    saturate(*src_size, *dst_size, src, dst, tmp_xmm, info, state);
+                let overflow = sink.defer_code(&bytes, jump_at, LabelUse::JmpRel32, done);
+                one_way_jmp(sink, CC::O, overflow);
+                sink.bind_label(done, state.ctrl_plane_mut());
+                return;
+            }
+
             // The truncation.
             cvtt_op(dst, src).emit(sink, info, state);
 
@@ -1085,116 +1156,74 @@ pub(crate) fn emit(
             // Check for NaN.
             cmp_op.emit(sink, info, state);
 
-            if *is_saturating {
-                let not_nan = sink.get_label();
-                one_way_jmp(sink, CC::NP, not_nan); // go to not_nan if not a NaN
+            let inst = Inst::trap_if(CC::P, TrapCode::BAD_CONVERSION_TO_INTEGER);
+            inst.emit(sink, info, state);
 
-                // For NaN, emit 0.
-                let inst: AsmInst = match *dst_size {
-                    OperandSize::Size32 => asm::inst::xorl_rm::new(dst, dst).into(),
-                    OperandSize::Size64 => asm::inst::xorq_rm::new(dst, dst).into(),
-                    _ => unreachable!(),
-                };
-                inst.emit(sink, info, state);
+            // Check if INT_MIN was the correct result: determine the smallest floating point
+            // number that would convert to INT_MIN, put it in a temporary register, and compare
+            // against the src register.
+            // If the src register is less (or in some cases, less-or-equal) than the threshold,
+            // trap!
 
-                let inst = Inst::jmp_known(done);
-                inst.emit(sink, info, state);
-
-                sink.bind_label(not_nan, state.ctrl_plane_mut());
-
-                // If the input was positive, saturate to INT_MAX.
-
-                // Zero out tmp_xmm.
-                asm::inst::xorpd_a::new(tmp_xmm, tmp_xmm.to_reg()).emit(sink, info, state);
-
-                let inst: AsmInst = match src_size {
-                    Size64 => asm::inst::ucomisd_a::new(tmp_xmm.to_reg(), src).into(),
-                    Size32 => asm::inst::ucomiss_a::new(tmp_xmm.to_reg(), src).into(),
-                    _ => unreachable!(),
-                };
-                inst.emit(sink, info, state);
-
-                // Jump if >= to done.
-                one_way_jmp(sink, CC::NB, done);
-
-                // Otherwise, put INT_MAX.
-                if *dst_size == OperandSize::Size64 {
-                    let inst = Inst::imm(OperandSize::Size64, 0x7fffffffffffffff, dst);
-                    inst.emit(sink, info, state);
-                } else {
-                    let inst = Inst::imm(OperandSize::Size32, 0x7fffffff, dst);
+            let mut no_overflow_cc = CC::NB; // >=
+            let output_bits = dst_size.to_bits();
+            match *src_size {
+                OperandSize::Size32 => {
+                    let cst = (-Ieee32::pow2(output_bits - 1)).bits();
+                    let inst = Inst::imm(OperandSize::Size32, cst as u64, tmp_gpr);
                     inst.emit(sink, info, state);
                 }
-            } else {
-                let inst = Inst::trap_if(CC::P, TrapCode::BAD_CONVERSION_TO_INTEGER);
-                inst.emit(sink, info, state);
-
-                // Check if INT_MIN was the correct result: determine the smallest floating point
-                // number that would convert to INT_MIN, put it in a temporary register, and compare
-                // against the src register.
-                // If the src register is less (or in some cases, less-or-equal) than the threshold,
-                // trap!
-
-                let mut no_overflow_cc = CC::NB; // >=
-                let output_bits = dst_size.to_bits();
-                match *src_size {
-                    OperandSize::Size32 => {
-                        let cst = (-Ieee32::pow2(output_bits - 1)).bits();
-                        let inst = Inst::imm(OperandSize::Size32, cst as u64, tmp_gpr);
-                        inst.emit(sink, info, state);
-                    }
-                    OperandSize::Size64 => {
-                        // An f64 can represent `i32::MIN - 1` exactly with precision to spare,
-                        // so there are values less than -2^(N-1) that convert correctly to INT_MIN.
-                        let cst = if output_bits < 64 {
-                            no_overflow_cc = CC::NBE; // >
-                            Ieee64::fcvt_to_sint_negative_overflow(output_bits)
-                        } else {
-                            -Ieee64::pow2(output_bits - 1)
-                        };
-                        let inst = Inst::imm(OperandSize::Size64, cst.bits(), tmp_gpr);
-                        inst.emit(sink, info, state);
-                    }
-                    _ => unreachable!(),
+                OperandSize::Size64 => {
+                    // An f64 can represent `i32::MIN - 1` exactly with precision to spare,
+                    // so there are values less than -2^(N-1) that convert correctly to INT_MIN.
+                    let cst = if output_bits < 64 {
+                        no_overflow_cc = CC::NBE; // >
+                        Ieee64::fcvt_to_sint_negative_overflow(output_bits)
+                    } else {
+                        -Ieee64::pow2(output_bits - 1)
+                    };
+                    let inst = Inst::imm(OperandSize::Size64, cst.bits(), tmp_gpr);
+                    inst.emit(sink, info, state);
                 }
-
-                let inst: AsmInst = {
-                    let tmp_xmm: WritableXmm = tmp_xmm.map(|r| Xmm::new(r).unwrap());
-                    match src_size {
-                        Size32 => asm::inst::movd_a::new(tmp_xmm, tmp_gpr).into(),
-                        Size64 => asm::inst::movq_a::new(tmp_xmm, tmp_gpr).into(),
-                        _ => unreachable!(),
-                    }
-                };
-                inst.emit(sink, info, state);
-
-                let inst: AsmInst = match src_size {
-                    Size64 => asm::inst::ucomisd_a::new(src, tmp_xmm.to_reg()).into(),
-                    Size32 => asm::inst::ucomiss_a::new(src, tmp_xmm.to_reg()).into(),
-                    _ => unreachable!(),
-                };
-                inst.emit(sink, info, state);
-
-                // no trap if src >= or > threshold
-                let inst = Inst::trap_if(no_overflow_cc.invert(), TrapCode::INTEGER_OVERFLOW);
-                inst.emit(sink, info, state);
-
-                // If positive, it was a real overflow.
-
-                // Zero out the tmp_xmm register.
-                asm::inst::xorpd_a::new(tmp_xmm, tmp_xmm.to_reg()).emit(sink, info, state);
-
-                let inst: AsmInst = match src_size {
-                    Size64 => asm::inst::ucomisd_a::new(tmp_xmm.to_reg(), src).into(),
-                    Size32 => asm::inst::ucomiss_a::new(tmp_xmm.to_reg(), src).into(),
-                    _ => unreachable!(),
-                };
-                inst.emit(sink, info, state);
-
-                // no trap if 0 >= src
-                let inst = Inst::trap_if(CC::B, TrapCode::INTEGER_OVERFLOW);
-                inst.emit(sink, info, state);
+                _ => unreachable!(),
             }
+
+            let inst: AsmInst = {
+                let tmp_xmm: WritableXmm = tmp_xmm.map(|r| Xmm::new(r).unwrap());
+                match src_size {
+                    Size32 => asm::inst::movd_a::new(tmp_xmm, tmp_gpr).into(),
+                    Size64 => asm::inst::movq_a::new(tmp_xmm, tmp_gpr).into(),
+                    _ => unreachable!(),
+                }
+            };
+            inst.emit(sink, info, state);
+
+            let inst: AsmInst = match src_size {
+                Size64 => asm::inst::ucomisd_a::new(src, tmp_xmm.to_reg()).into(),
+                Size32 => asm::inst::ucomiss_a::new(src, tmp_xmm.to_reg()).into(),
+                _ => unreachable!(),
+            };
+            inst.emit(sink, info, state);
+
+            // no trap if src >= or > threshold
+            let inst = Inst::trap_if(no_overflow_cc.invert(), TrapCode::INTEGER_OVERFLOW);
+            inst.emit(sink, info, state);
+
+            // If positive, it was a real overflow.
+
+            // Zero out the tmp_xmm register.
+            asm::inst::xorpd_a::new(tmp_xmm, tmp_xmm.to_reg()).emit(sink, info, state);
+
+            let inst: AsmInst = match src_size {
+                Size64 => asm::inst::ucomisd_a::new(tmp_xmm.to_reg(), src).into(),
+                Size32 => asm::inst::ucomiss_a::new(tmp_xmm.to_reg(), src).into(),
+                _ => unreachable!(),
+            };
+            inst.emit(sink, info, state);
+
+            // no trap if 0 >= src
+            let inst = Inst::trap_if(CC::B, TrapCode::INTEGER_OVERFLOW);
+            inst.emit(sink, info, state);
 
             sink.bind_label(done, state.ctrl_plane_mut());
         }
