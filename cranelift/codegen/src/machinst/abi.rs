@@ -614,6 +614,25 @@ pub trait ABIMachineSpec {
         PRegSet::empty()
     }
 
+    /// Offscript: the callee-saved register that `machinst::context_home`
+    /// may reserve for a function's context, if any.
+    fn context_home_reg(_flags: &settings::Flags, _call_conv: isa::CallConv) -> Option<RealReg> {
+        None
+    }
+
+    /// Offscript: `get_machine_env` without `context_home_reg`.
+    fn get_context_home_machine_env(
+        _flags: &settings::Flags,
+        _call_conv: isa::CallConv,
+    ) -> &MachineEnv {
+        unreachable!("no context home")
+    }
+
+    /// Offscript: move the context to or from `context_home_reg`.
+    fn gen_context_home_move(_to: Writable<Reg>, _from: Reg) -> Self::I {
+        unreachable!("no context home")
+    }
+
     /// Get all caller-save registers, that is, registers that we expect
     /// not to be saved across a call to a callee with the given ABI.
     fn get_regs_clobbered_by_call(
@@ -1247,6 +1266,8 @@ pub struct Callee<M: ABIMachineSpec> {
     stack_limit_slot: Option<(Reg, i32)>,
     /// Offscript: `FunctionStencil::bounded_stack`.
     bounded_stack: bool,
+    /// Offscript: `Callee::context_home`.
+    context_home: Option<RealReg>,
 
     _mach: PhantomData<M>,
 }
@@ -1395,6 +1416,7 @@ impl<M: ABIMachineSpec> Callee<M> {
             stack_limit,
             stack_limit_slot,
             bounded_stack: f.bounded_stack,
+            context_home: None,
             _mach: PhantomData,
         })
     }
@@ -1646,7 +1668,22 @@ impl<M: ABIMachineSpec> Callee<M> {
 
     /// Get the ABI-dependent MachineEnv for managing register allocation.
     pub fn machine_env(&self) -> &MachineEnv {
+        if self.context_home.is_some() {
+            return M::get_context_home_machine_env(&self.flags, self.call_conv);
+        }
         M::get_machine_env(&self.flags, self.call_conv)
+    }
+
+    /// Offscript: the register that holds the function's context throughout
+    /// (`machinst::context_home`).
+    pub fn context_home(&self) -> Option<RealReg> {
+        self.context_home
+    }
+
+    /// Offscript: reserve the register for that, before lowering.
+    pub fn reserve_context_home(&mut self) -> Option<RealReg> {
+        self.context_home = M::context_home_reg(&self.flags, self.call_conv);
+        self.context_home
     }
 
     /// The offsets of all sized stack slots (not spill slots) for debuginfo purposes.

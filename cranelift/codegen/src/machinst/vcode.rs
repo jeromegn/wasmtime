@@ -736,6 +736,10 @@ impl<I: VCodeInst> VCode<I> {
             }
         }
 
+        if let Some(home) = self.abi.context_home() {
+            clobbered.add(home.into());
+        }
+
         let clobbered_regs = clobbered
             .into_iter()
             .map(|preg| Writable::from_reg(RealReg::from(preg)))

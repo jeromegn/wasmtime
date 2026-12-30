@@ -1005,6 +1005,34 @@ impl ABIMachineSpec for X64ABIMachineSpec {
         regs
     }
 
+    fn context_home_reg(flags: &settings::Flags, call_conv: isa::CallConv) -> Option<RealReg> {
+        (call_conv == isa::CallConv::Tail && !flags.enable_pinned_reg())
+            .then(|| regs::pinned_reg().to_real_reg().unwrap())
+    }
+
+    fn get_context_home_machine_env(
+        _flags: &settings::Flags,
+        _call_conv: isa::CallConv,
+    ) -> &MachineEnv {
+        static MACHINE_ENV: MachineEnv = create_reg_env_systemv(true);
+        &MACHINE_ENV
+    }
+
+    fn gen_context_home_move(to: Writable<Reg>, from: Reg) -> Inst {
+        let preg = |reg: Reg| PReg::from(reg.to_real_reg().unwrap());
+        if from.is_virtual() {
+            Inst::MovToPReg {
+                src: Gpr::unwrap_new(from),
+                dst: preg(to.to_reg()),
+            }
+        } else {
+            Inst::MovFromPReg {
+                src: preg(from),
+                dst: to.map(Gpr::unwrap_new),
+            }
+        }
+    }
+
     fn get_regs_clobbered_by_call(
         call_conv_of_callee: isa::CallConv,
         is_exception: bool,

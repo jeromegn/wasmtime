@@ -548,6 +548,12 @@
 (rule 3 (to_amode flags addr offset)
       (if-let terms (segment_terms addr offset))
       (segment_amode flags terms))
+;; Offscript: the function's context, in the register that always holds it.
+(rule 4 (to_amode flags addr offset)
+      (if-let base (home_reg addr))
+      (Amode.ImmReg offset base flags))
+(decl pure partial home_reg (Value) Gpr)
+(extern constructor home_reg home_reg)
 (type SegmentTerms extern (enum))
 (decl pure partial segment_terms (Value Offset32) SegmentTerms)
 (extern constructor segment_terms segment_terms)

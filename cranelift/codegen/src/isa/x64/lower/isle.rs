@@ -713,6 +713,10 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
         XmmMem128::unwrap_new(RegMem::mem(self.sink_load(&load.0)))
     }
 
+    fn home_reg(&mut self, val: Value) -> Option<Gpr> {
+        self.lower_ctx.home_reg(val).map(Gpr::unwrap_new)
+    }
+
     fn segment_terms(&mut self, addr: Value, offset: Offset32) -> Option<SegmentTerms> {
         let base = self.lower_ctx.f.segment_base?;
         SegmentTerms::new(self.lower_ctx.dfg(), base, addr, offset.into())

@@ -693,7 +693,9 @@ macro_rules! isle_lower_prelude_methods {
                         ));
                     }
                     crate::ir::ExceptionTableItem::Context(ctx) => {
-                        let reg = self.put_in_reg(ctx);
+                        // The unwinder reads it from the stack.
+                        let regs = self.lower_ctx.put_value_in_own_regs(ctx);
+                        let reg = regs.only_reg().unwrap();
                         exception_handlers.push(crate::machinst::abi::TryCallHandler::Context(reg));
                     }
                 }

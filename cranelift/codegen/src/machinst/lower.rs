@@ -29,6 +29,7 @@ use core::fmt::Debug;
 use cranelift_control::ControlPlane;
 use smallvec::{SmallVec, smallvec};
 
+use super::context_home::ContextHome;
 use super::{VCodeBuildDirection, VRegAllocator};
 
 /// A vector of ValueRegs, used to represent the outputs of an instruction.
@@ -260,6 +261,10 @@ pub struct Lower<'func, I: VCodeInst> {
     /// The register to use for GetPinnedReg, if any, on this architecture.
     pinned_reg: Option<Reg>,
 
+    /// Offscript: what a register that holds the function's context
+    /// throughout needs, and that register (`machinst::context_home`).
+    context_home: Option<(ContextHome, Reg)>,
+
     /// Compilation flags.
     flags: Flags,
 }
@@ -394,12 +399,16 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
     /// Prepare a new lowering context for the given IR function.
     pub fn new(
         f: &'func Function,
-        abi: Callee<I::ABIMachineSpec>,
+        mut abi: Callee<I::ABIMachineSpec>,
         emit_info: I::Info,
         block_order: BlockLoweringOrder,
         sigs: SigSet,
         flags: Flags,
     ) -> CodegenResult<Self> {
+        let context_home = super::context_home::plan(f).and_then(|plan| {
+            abi.reserve_context_home()
+                .map(|reg| (plan, Reg::from(reg)))
+        });
         let constants = VCodeConstants::with_capacity(f.dfg.constants.len());
         let vcode = VCodeBuilder::new(
             sigs,
@@ -537,6 +546,7 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
             try_call_rets,
             try_call_payloads,
             pinned_reg: None,
+            context_home,
             flags,
         })
     }
@@ -570,6 +580,9 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
                     .into_iter()
                 {
                     self.emit(insn);
+                }
+                if self.home_reg(*param).is_some() {
+                    self.fill_context_home();
                 }
             }
             if let Some(insn) = self
@@ -1290,7 +1303,8 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
             match arg {
                 BlockArg::Value(arg) => {
                     debug_assert!(self.f.dfg.value_is_real(arg));
-                    let regs = self.put_value_in_regs(arg);
+                    // The branch cannot follow a copy from `context_home`.
+                    let regs = self.put_value_in_own_regs(arg);
                     buffer.extend_from_slice(regs.regs());
                 }
                 BlockArg::TryCallRet(i) => {
@@ -1380,6 +1394,12 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
             // Original block body.
             if let Some(bb) = lb.orig_block() {
                 self.lower_clif_block(backend, bb, ctrl_plane)?;
+                if let Some((plan, _)) = &self.context_home
+                    && plan.handlers.contains(&bb)
+                {
+                    self.fill_context_home();
+                    self.finish_ir_inst(Default::default());
+                }
                 self.emit_value_label_live_range_start_for_block_args(bb);
             }
 
@@ -1794,6 +1814,21 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
             assert!(!self.inst_sunk.contains(&inst));
         }
 
+        // A copy of its own for each use, so that the register allocator has
+        // no reason to keep the context anywhere else.
+        if let Some(home) = self.home_reg(val) {
+            let copy = self.alloc_tmp(self.f.dfg.value_type(val)).only_reg().unwrap();
+            self.emit(I::ABIMachineSpec::gen_context_home_move(copy, home));
+            self.value_lowered_uses[val] += 1;
+            return ValueRegs::one(copy.to_reg());
+        }
+
+        self.put_value_in_own_regs(val)
+    }
+
+    /// Offscript: `put_value_in_regs`, but for the function's context where
+    /// the register allocator has it instead of a copy of `home_reg`.
+    pub fn put_value_in_own_regs(&mut self, val: Value) -> ValueRegs<Reg> {
         let regs = self.value_regs[val];
         trace!(" -> regs {:?}", regs);
         assert!(regs.is_valid());
@@ -1807,6 +1842,23 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
 /// Codegen primitives: allocate temps, emit instructions, set result registers,
 /// ask for an input to be gen'd into a register.
 impl<'func, I: VCodeInst> Lower<'func, I> {
+    /// Offscript: the register that always holds `val`, for an address to use
+    /// directly (`machinst::context_home`).
+    pub fn home_reg(&self, val: Value) -> Option<Reg> {
+        self.context_home
+            .as_ref()
+            .and_then(|(plan, home)| (plan.context == val).then_some(*home))
+    }
+
+    /// Offscript: move the context to its home from where the register
+    /// allocator has it.
+    fn fill_context_home(&mut self) {
+        let (plan, home) = self.context_home.as_ref().unwrap();
+        let home = Writable::from_reg(*home);
+        let context = self.value_regs[plan.context].only_reg().unwrap();
+        self.emit(I::ABIMachineSpec::gen_context_home_move(home, context));
+    }
+
     /// Get a new temp.
     pub fn alloc_tmp(&mut self, ty: Type) -> ValueRegs<Writable<Reg>> {
         writable_value_regs(self.vregs.alloc_with_deferred_error(ty))

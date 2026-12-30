@@ -270,6 +270,7 @@ pub use lower::*;
 pub mod vcode;
 pub use vcode::*;
 pub mod compile;
+mod context_home;
 mod leaf_regs;
 pub use compile::*;
 pub mod blockorder;
