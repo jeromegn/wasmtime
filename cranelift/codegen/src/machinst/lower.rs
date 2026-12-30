@@ -171,6 +171,18 @@ pub(crate) fn offscript_cold_calls_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("OFFSCRIPT_COLD_PRESERVE_ALL").as_deref() != Ok("0"))
 }
 
+/// Offscript: a parameter that the caller passed on the stack.
+struct StackParam {
+    value: Value,
+    reg: Reg,
+    /// From the end of the argument area, where a tail callee's area ends too.
+    from_end: i64,
+    ty: Type,
+    extension: crate::ir::ArgumentExtension,
+    /// Whether a tail call left the parameter in its slot.
+    forwarded: bool,
+}
+
 /// Machine-independent lowering driver / machine-instruction container. Maintains a correspondence
 /// from original Inst to MachInsts.
 pub struct Lower<'func, I: VCodeInst> {
@@ -222,6 +234,10 @@ pub struct Lower<'func, I: VCodeInst> {
 
     /// Actual uses of each SSA value so far, incremented while lowering.
     value_lowered_uses: SecondaryMap<Value, u32>,
+
+    /// Offscript: this function's own stack parameters, listed at its first
+    /// tail call (`forwarded_stack_args`).
+    stack_params: Option<Vec<StackParam>>,
 
     /// "Opportunistic defs" of values: when lowering an instruction that
     /// incidentally computes another value (e.g., a branch that directly
@@ -540,6 +556,7 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
             side_effect_inst_entry_colors,
             value_ir_uses,
             value_lowered_uses: SecondaryMap::default(),
+            stack_params: None,
             opportunistic_defs: FxHashMap::default(),
             inst_sunk: FxHashSet::default(),
             last_sunk_inst: None,
@@ -571,7 +588,9 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
             );
 
             for (i, param) in self.f.dfg.block_params(entry_bb).iter().enumerate() {
-                if self.value_use_state(*param) == ValueUseState::Unused {
+                if self.value_use_state(*param) == ValueUseState::Unused
+                    || self.only_forwarded(*param)
+                {
                     continue;
                 }
                 let regs = writable_value_regs(self.value_regs[*param]);
@@ -678,6 +697,7 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
             sig,
             args,
             /* is_tail_call */ false,
+            /* in_place */ 0,
             &self.flags,
             &mut self.vregs,
         );
@@ -689,11 +709,13 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
 
     /// Likewise, but for a `return_call`.
     pub fn gen_return_call_args(&mut self, sig: Sig, args: &[ValueRegs<Reg>]) -> CallArgList {
+        let in_place = self.forwarded_stack_args(sig, args);
         let (uses, insts) = self.vcode.abi().gen_call_args(
             self.vcode.sigs(),
             sig,
             args,
             /* is_tail_call */ true,
+            in_place,
             &self.flags,
             &mut self.vregs,
         );
@@ -701,6 +723,64 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
             self.emit(insn);
         }
         uses
+    }
+
+    /// Offscript: the arguments of a tail call, one bit each, that are this
+    /// function's own stack parameters in the slots they arrived in. The
+    /// callee's argument area replaces this function's and both end at the
+    /// same address, and nothing else writes to it, so those need no store. A
+    /// parameter with no other use then needs no load either
+    /// (`only_forwarded`).
+    fn forwarded_stack_args(&mut self, sig: Sig, args: &[ValueRegs<Reg>]) -> u64 {
+        let own = self.vcode.abi().sig();
+        let sigs = self.vcode.sigs();
+        if self.stack_params.is_none() {
+            let space = i64::from(sigs[own].sized_stack_arg_space());
+            let entry = self.f.layout.entry_block().unwrap();
+            let params = self.f.dfg.block_params(entry);
+            let slots = sigs.args(own).iter().zip(params).filter_map(|(arg, &value)| {
+                let (offset, ty, extension) = arg.only_stack_slot()?;
+                Some(StackParam {
+                    value,
+                    reg: self.value_regs[value].only_reg()?,
+                    from_end: space - offset,
+                    ty,
+                    extension,
+                    forwarded: false,
+                })
+            });
+            self.stack_params = Some(slots.collect());
+        }
+        let space = i64::from(sigs[sig].sized_stack_arg_space());
+        let mut in_place = 0;
+        for (index, (arg, regs)) in sigs.args(sig).iter().zip(args).enumerate().take(64) {
+            let Some((offset, ty, extension)) = arg.only_stack_slot() else {
+                continue;
+            };
+            let param = self.stack_params.as_mut().unwrap().iter_mut().find(|param| {
+                param.from_end == space - offset
+                    && param.ty == ty
+                    && param.extension == extension
+                    && regs.only_reg() == Some(param.reg)
+            });
+            if let Some(param) = param {
+                param.forwarded = true;
+                self.value_lowered_uses[param.value] -= 1;
+                in_place |= 1 << index;
+            }
+        }
+        in_place
+    }
+
+    /// Offscript: whether every use of the parameter `value` was a tail call
+    /// that left it in its slot.
+    fn only_forwarded(&self, value: Value) -> bool {
+        self.value_lowered_uses[value] == 0
+            && self.stack_params.as_ref().is_some_and(|params| {
+                params
+                    .iter()
+                    .any(|param| param.forwarded && param.value == value)
+            })
     }
 
     /// Set up return values `outputs` for a call with signature `sig`.

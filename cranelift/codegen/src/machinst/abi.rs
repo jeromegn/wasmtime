@@ -241,6 +241,24 @@ impl ABIArg {
         }
     }
 
+    /// Offscript: the offset, type and extension of an argument that takes
+    /// exactly one stack slot.
+    pub(crate) fn only_stack_slot(&self) -> Option<(i64, ir::Type, ir::ArgumentExtension)> {
+        match self {
+            ABIArg::Slots { slots, .. } => match slots[..] {
+                [
+                    ABIArgSlot::Stack {
+                        offset,
+                        ty,
+                        extension,
+                    },
+                ] => Some((offset, ty, extension)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// Create an ABIArg from one stack slot.
     pub fn stack(
         offset: i64,
@@ -1606,6 +1624,11 @@ impl<M: ABIMachineSpec> Callee<M> {
         &self.ir_sig
     }
 
+    /// Offscript: the ABI signature of the function being compiled.
+    pub(crate) fn sig(&self) -> Sig {
+        self.sig
+    }
+
     /// Initialize. This is called after the Callee is constructed because it
     /// may allocate a temp vreg, which can only be allocated once the lowering
     /// context exists.
@@ -1944,12 +1967,16 @@ impl<M: ABIMachineSpec> Callee<M> {
     /// up all arguments, as well as a `CallArgList` list representing
     /// the arguments passed in registers.  The latter need to be added
     /// as constraints to the actual call instruction.
+    ///
+    /// Offscript: `in_place` has a bit for each argument that its stack slot
+    /// holds already (`Lower::forwarded_stack_args`).
     pub fn gen_call_args(
         &self,
         sigs: &SigSet,
         sig: Sig,
         args: &[ValueRegs<Reg>],
         is_tail_call: bool,
+        in_place: u64,
         flags: &settings::Flags,
         vregs: &mut VRegAllocator<M::I>,
     ) -> (CallArgList, SmallInstVec<M::I>) {
@@ -2028,6 +2055,9 @@ impl<M: ABIMachineSpec> Callee<M> {
 
         // Second pass: Handle everything except `StructArg` arguments.
         for (idx, from_regs) in args.iter().enumerate() {
+            if idx < 64 && in_place >> idx & 1 != 0 {
+                continue;
+            }
             match sigs.args(sig)[idx] {
                 ABIArg::Slots { ref slots, .. } => {
                     assert_eq!(from_regs.len(), slots.len());
