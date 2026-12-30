@@ -89,6 +89,12 @@ impl Metadata {
                     })
                     .ok()?;
             }
+            // Allocations and casts read a type's shared index from the
+            // instance's copy, whose place depends on the whole module.
+            if (root as u32) < m.num_type_ids {
+                let copy = ModuleInternedTypeIndex::from_u32(root as u32);
+                h.update(offsets.own_type_ids().at(copy).to_le_bytes());
+            }
             type_hashes.push(h.finalize().into());
         }
         // Signature values and global loads observe reference kind, nominal
@@ -143,6 +149,10 @@ impl Metadata {
                 let import_offset = m
                     .is_imported_function(i)
                     .then(|| offsets.imported_functions().at(i));
+                // A call can load the context from another import's slot.
+                let context_offset = t.imported_func_vmctx_representative[i]
+                    .expand()
+                    .map(|i| offsets.imported_functions().at(i));
                 let import_stub = t.known_imported_functions[i]
                     .as_ref()
                     .and_then(|k| match k {
@@ -159,6 +169,7 @@ impl Metadata {
                     f.preserve_all,
                     signatures[f.signature.unwrap_module_type_index().as_u32() as usize].unwrap(),
                     import_offset,
+                    context_offset,
                     import_stub,
                     search,
                     equal,
@@ -181,10 +192,12 @@ impl Metadata {
                     ),
                     None => (offsets.imported_globals().at(i), None),
                 };
+                let copy = m.copies_global(i).then(|| offsets.own_globals().at(i));
                 digest(&(
                     traced_digest(g, &headers),
                     m.defined_global_index(i),
                     offset,
+                    copy,
                     initial,
                     m.is_exported_global(i),
                 ))
@@ -411,7 +424,7 @@ pub(crate) fn engine_key(compiler: &Compiler, emit_debug_checks: bool) -> Key {
     crate::func_environ::offscript_codec_bulk_enabled().hash(&mut hash);
     crate::func_environ::offscript_byte_scans_enabled().hash(&mut hash);
     // A separate namespace and exact vendored compiler/runtime ABI revision.
-    hash.write(b"offscript.pretranslation.v2\0");
+    hash.write(b"offscript.pretranslation.v3\0");
     hash.write(include_bytes!(concat!(
         env!("OUT_DIR"),
         "/offscript-cache-build-key"
