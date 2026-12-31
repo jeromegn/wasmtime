@@ -334,10 +334,7 @@ impl<T> Store<T> {
     /// counts: `(nursery_used, nursery_capacity, old_used, capacity,
     /// minor_collections, full_collections)`.
     pub fn gc_heap_quick_stats(&self) -> (u32, u32, u32, u32, u64, u64) {
-        self.inner
-            .gc_store
-            .as_ref()
-            .map_or((0, 0, 0, 0, 0, 0), |gc| gc.gc_heap.quick_stats())
+        crate::AsContext::as_context(self).gc_heap_quick_stats()
     }
 
     /// Returns the current capacity of the GC heap in bytes, or 0 if the GC
@@ -539,6 +536,14 @@ impl<T> Store<T> {
 }
 
 impl<T> crate::StoreContext<'_, T> {
+    /// See [`Store::gc_heap_quick_stats`].
+    pub fn gc_heap_quick_stats(&self) -> (u32, u32, u32, u32, u64, u64) {
+        self.0
+            .gc_store
+            .as_ref()
+            .map_or((0, 0, 0, 0, 0, 0), |gc| gc.gc_heap.quick_stats())
+    }
+
     /// The GC backing mapping (base address, logical byte capacity), for
     /// resident-page estimates. No permission to access its bytes is granted.
     pub fn gc_heap_memory_range(&self) -> (usize, usize) {

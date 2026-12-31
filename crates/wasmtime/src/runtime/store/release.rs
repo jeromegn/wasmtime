@@ -21,12 +21,13 @@
 //!   the module's code;
 //! - another instance of the same module.
 
+use crate::bail_bug;
 use crate::offscript::StructI32Query;
 use crate::module::RegisteredModuleId;
 use crate::prelude::*;
 use crate::store::{StoreInstanceKind, StoreOpaque};
-use crate::vm::{Backtrace, InstanceAllocator, OnDemandInstanceAllocator};
-use crate::{Instance, Result, StorageType, StructType, Table, ValType};
+use crate::vm::{Backtrace, InstanceAllocator, OnDemandInstanceAllocator, VMGcRef};
+use crate::{ArrayRef, Instance, Result, Rooted, StorageType, StructType, Table, ValType};
 use alloc::vec::Vec;
 use core::ops::{ControlFlow, Range};
 use smallvec::SmallVec;
@@ -47,6 +48,11 @@ struct CensusField<'visit> {
     visit: &'visit mut dyn FnMut(i32),
 }
 
+/// The 32-bit word at `at` of the GC heap.
+fn read_word(heap: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(heap.get(at..at + 4)?.try_into().ok()?))
+}
+
 impl StoreOpaque {
     /// See `crate::offscript::gc_heap_struct_i32_queries`.
     pub(crate) fn offscript_struct_i32_queries(
@@ -54,16 +60,7 @@ impl StoreOpaque {
         queries: &mut [StructI32Query<'_, '_>],
     ) -> Result<bool> {
         for (ty, field, _) in queries.iter() {
-            ensure!(
-                ty.comes_from_same_engine(self.engine()),
-                "struct type from another engine"
-            );
-            ensure!(
-                ty.field(*field).is_some_and(|f| {
-                    matches!(f.element_type(), StorageType::ValType(ValType::I32))
-                }),
-                "field {field} is not an i32 field"
-            );
+            self.offscript_check_i32_field(ty, *field)?;
         }
         let Some(gc) = self.gc_store.as_ref() else {
             return Ok(true);
@@ -150,6 +147,95 @@ impl StoreOpaque {
             }
         })?;
         Ok(walked.then_some(addresses))
+    }
+
+    /// Require `field` of `ty`, a type of this engine, to be an `i32`.
+    fn offscript_check_i32_field(&self, ty: &StructType, field: usize) -> Result<()> {
+        ensure!(ty.comes_from_same_engine(self.engine()), "struct type from another engine");
+        ensure!(
+            ty.field(field).is_some_and(|f| {
+                matches!(f.element_type(), StorageType::ValType(ValType::I32))
+            }),
+            "field {field} is not an i32 field"
+        );
+        Ok(())
+    }
+
+    /// The offset of `field`, an `i32` field, in objects of `ty`.
+    fn offscript_i32_field_offset(&self, ty: &StructType, field: usize) -> Result<usize> {
+        self.offscript_check_i32_field(ty, field)?;
+        match self.engine().signatures().layout(ty.type_index()) {
+            Some(wasmtime_environ::GcLayout::Struct(layout)) => Ok(layout.fields[field].offset as usize),
+            _ => bail!("struct type without a struct layout"),
+        }
+    }
+
+    /// See `crate::offscript::gc_heap_exact_struct_refs_where`.
+    pub(crate) fn offscript_exact_struct_addresses_where(
+        &self,
+        ty: &StructType,
+        field: usize,
+        wanted: &mut dyn FnMut(i32) -> bool,
+    ) -> Result<Option<Vec<u32>>> {
+        let offset = self.offscript_i32_field_offset(ty, field)?;
+        let mut addresses = Vec::new();
+        let Some(gc) = self.gc_store.as_ref() else {
+            return Ok(Some(addresses));
+        };
+        let target = ty.type_index();
+        let heap = gc.gc_heap.heap_slice();
+        let mut out_of_bounds = false;
+        let walked = gc.gc_heap.visit_objects(&mut |at, object_ty| {
+            if object_ty != Some(target) {
+                return;
+            }
+            match read_word(heap, at as usize + offset) {
+                Some(value) if wanted(value as i32) => addresses.push(at),
+                Some(_) => {}
+                None => out_of_bounds = true,
+            }
+        })?;
+        if out_of_bounds {
+            bail_bug!("struct field outside the GC heap");
+        }
+        Ok(walked.then_some(addresses))
+    }
+
+    /// See `crate::offscript::gc_array_struct_i32_values`.
+    pub(crate) fn offscript_array_struct_i32_values(
+        &self,
+        array: &Rooted<ArrayRef>,
+        ty: &StructType,
+        field: usize,
+        visit: &mut dyn FnMut(u32, i32),
+    ) -> Result<()> {
+        let offset = self.offscript_i32_field_offset(ty, field)?;
+        ensure!(array.comes_from_same_store(self), "array from another store");
+        let array_ty = array._ty(self)?;
+        let layout = match self.engine().signatures().layout(array_ty.type_index()) {
+            Some(wasmtime_environ::GcLayout::Array(layout)) if layout.elems_are_gc_refs => layout,
+            _ => bail!("array elements are not references"),
+        };
+        let gc_ref = array.try_gc_ref(self)?;
+        let len = gc_ref.as_arrayref_unchecked().len(self)?;
+        let start = gc_ref.heap_index()?.get() as usize + layout.base_size as usize;
+        let target = ty.type_index();
+        let gc = self.require_gc_store()?;
+        let heap = gc.gc_heap.heap_slice();
+        for index in 0..len {
+            let Some(raw) = read_word(heap, start + index as usize * layout.elem_size as usize) else {
+                bail_bug!("array element outside the GC heap");
+            };
+            let Some(element) = VMGcRef::from_raw_u32(raw) else { continue };
+            if element.is_i31() || gc.gc_heap.header(&element)?.ty() != Some(target) {
+                continue;
+            }
+            let Some(value) = read_word(heap, element.heap_index()?.get() as usize + offset) else {
+                bail_bug!("struct field outside the GC heap");
+            };
+            visit(index, value as i32);
+        }
+        Ok(())
     }
 
     /// See `crate::offscript::instances_on_stack`.

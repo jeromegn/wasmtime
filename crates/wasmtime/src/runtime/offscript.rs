@@ -1,7 +1,7 @@
 //! Offscript additions to the embedding API: a census of the GC heap and
 //! releasing instances before their store is dropped (`store/release.rs`).
 
-use crate::{AsContext, AsContextMut, Instance, Result, StructType, Table};
+use crate::{ArrayRef, AsContext, AsContextMut, Instance, Result, Rooted, StructType, Table};
 use alloc::{vec::Vec,string::String};
 
 /// Call `visit` with the value of the `i32` field `field` of every object in
@@ -47,6 +47,41 @@ pub fn gc_heap_exact_struct_refs(
     Ok(Some(addresses.into_iter().map(|at| {
         crate::Val::AnyRef(crate::AnyRef::from_raw(&mut store, at))
     }).collect()))
+}
+
+/// [`gc_heap_exact_struct_refs`] restricted to the objects whose `i32` field
+/// `field` satisfies `wanted`. Objects that do not match are neither rooted
+/// nor resolved to a host type, so a search for a few of them costs one heap
+/// walk and never touches the engine's type registry, which every thread
+/// that shares the engine locks.
+pub fn gc_heap_exact_struct_refs_where(
+    mut store: impl AsContextMut,
+    ty: &StructType,
+    field: usize,
+    mut wanted: impl FnMut(i32) -> bool,
+) -> Result<Option<Vec<crate::Val>>> {
+    let mut store = store.as_context_mut();
+    let Some(addresses) = store.0.offscript_exact_struct_addresses_where(ty, field, &mut wanted)? else {
+        return Ok(None);
+    };
+    Ok(Some(addresses.into_iter().map(|at| {
+        crate::Val::AnyRef(crate::AnyRef::from_raw(&mut store, at))
+    }).collect()))
+}
+
+/// Call `visit` with the index and the value of the `i32` field `field` of
+/// every element of `array` whose type is exactly `ty`, in index order. Null,
+/// unboxed and other elements are skipped. This reads the heap directly:
+/// `ArrayRef::get` and `StructRef::field` root each element and look its type
+/// up in the engine's type registry.
+pub fn gc_array_struct_i32_values(
+    store: impl AsContext,
+    array: &Rooted<ArrayRef>,
+    ty: &StructType,
+    field: usize,
+    mut visit: impl FnMut(u32, i32),
+) -> Result<()> {
+    store.as_context().0.offscript_array_struct_i32_values(array, ty, field, &mut visit)
 }
 
 /// Release each of `instances` that nothing Wasmtime can inspect refers to,
